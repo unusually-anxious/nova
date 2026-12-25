@@ -1605,6 +1605,14 @@ def create_app() -> FastAPI:
 
         return EventSourceResponse(generator(), ping=15)
 
+    # -- developer experience (Phase 7): jobs/diffs/logs/approvals/curation/
+    # routing/costs/compute/explorer/terminal/history.  Session + step-up
+    # dependencies are injected so auth semantics stay single-sourced here.
+    from nova.dev_dashboard import register_dev_routes
+    register_dev_routes(
+        app, get_actor=get_actor, get_core=get_core, get_auth=get_auth,
+        stepup_header=_stepup, emergency_active=_emergency_active)
+
     return app
 
 

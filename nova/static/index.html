@@ -68,6 +68,32 @@
   .dialog { background: var(--panel); border: 1px solid var(--line);
             border-radius: var(--radius); padding: 20px; width: min(400px, 92vw); }
   .dialog h3 { margin-top: 0; }
+  /* Phase 7 developer views */
+  button:focus-visible, input:focus-visible, select:focus-visible,
+  textarea:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  .table-wrap { overflow-x: auto; }
+  table.dev { border-collapse: collapse; width: 100%; font-size: 13px; }
+  table.dev th, table.dev td { text-align: left; padding: 6px 8px;
+    border-bottom: 1px solid var(--line); vertical-align: top; }
+  table.dev th { color: var(--dim); font-weight: 600; }
+  .diff-line { font-family: ui-monospace, Menlo, Consolas, monospace;
+    font-size: 12px; white-space: pre-wrap; word-break: break-all;
+    padding: 1px 8px; }
+  .diff-add { background: rgba(88,214,141,.12); color: #b9f4d2; }
+  .diff-del { background: rgba(255,107,107,.12); color: #ffc9c9; }
+  .diff-hunk { color: var(--accent); background: var(--panel); }
+  .diff-meta { color: var(--dim); }
+  .meter { height: 8px; background: var(--panel); border-radius: 99px;
+    overflow: hidden; border: 1px solid var(--line); }
+  .meter > div { height: 100%; background: var(--accent); }
+  .meter.warn > div { background: var(--warn); }
+  .meter.bad > div { background: var(--bad); }
+  .log-box { max-height: 320px; overflow-y: auto; }
+  @media (max-width: 640px) {
+    main { padding: 12px; }
+    .row { flex-direction: column; align-items: stretch; }
+    header { flex-wrap: wrap; }
+  }
 </style>
 </head>
 <body>
@@ -122,6 +148,7 @@
     <button data-tab="activity">Activity</button>
     <button data-tab="ops">Reviews</button>
     <button data-tab="tools">Tools</button>
+    <button data-tab="dev">Dev</button>
     <button data-tab="settings">Settings</button>
   </nav>
   <main>
@@ -266,6 +293,89 @@
         <p class="muted">Changing tool permissions is a sensitive action and asks for
           fresh re-authentication.</p>
         <div id="tools-list"></div></div>
+    </section>
+
+    <section id="tab-dev" class="hidden" aria-label="Developer experience">
+      <div class="card"><h3>Developer overview</h3>
+        <div id="dev-overview"></div>
+        <p class="row">
+          <button id="dev-refresh">Refresh</button>
+          <button id="dev-seed-btn">Seed demo data (step-up)</button>
+        </p>
+        <p class="muted">Repo, model, lesson and log content is untrusted data:
+          rendered as text only, redacted server-side.</p>
+      </div>
+
+      <div class="card"><h3>Coding jobs</h3>
+        <div class="row">
+          <input id="dev-job-task" placeholder="task, e.g. Fix the off-by-one in calc.py" aria-label="Job task">
+          <input id="dev-job-workspace" placeholder="workspace path" aria-label="Workspace path">
+          <input id="dev-job-project" placeholder="project id (optional)" aria-label="Project id" style="max-width:180px">
+          <button class="primary" id="dev-job-submit" style="flex:0 0 auto">Queue job</button>
+        </div>
+        <p class="muted">Queuing never spends model budget; a worker/CLI run executes the job.</p>
+        <div id="dev-job-list"></div>
+        <div id="dev-job-detail"></div>
+      </div>
+
+      <div class="card"><h3>Approvals &amp; policy</h3>
+        <div id="dev-approvals"></div>
+        <div id="dev-policy"></div>
+        <p class="muted">Approve/decline pending operations in the Reviews tab
+          (step-up). Emergency stop and tool permissions live in Settings/Tools.</p>
+      </div>
+
+      <div class="card"><h3>Developer memory curation</h3>
+        <div class="row">
+          <select id="dev-lesson-state" aria-label="Lesson state">
+            <option value="quarantined">Quarantined (review queue)</option>
+            <option value="active">Active</option>
+            <option value="">All</option>
+          </select>
+          <input id="dev-lesson-q" placeholder="search lessons..." aria-label="Search lessons">
+        </div>
+        <div id="dev-lesson-list" style="margin-top:10px"></div>
+      </div>
+
+      <div class="card"><h3>Model routing (shadow first)</h3>
+        <div id="dev-routing"></div>
+        <div class="row">
+          <input id="dev-pin-scope" placeholder="pin scope: task type or project" aria-label="Pin scope">
+          <input id="dev-pin-model" placeholder="model (blank clears pin)" aria-label="Pin model">
+          <button id="dev-pin-btn" style="flex:0 0 auto">Set pin (step-up)</button>
+        </div>
+      </div>
+
+      <div class="card"><h3>Costs vs envelopes</h3><div id="dev-costs"></div></div>
+
+      <div class="card"><h3>Compute backends</h3><div id="dev-compute"></div></div>
+
+      <div class="card"><h3>File explorer (jailed, read-only)</h3>
+        <div class="row">
+          <select id="dev-ws-select" aria-label="Workspace"></select>
+          <button id="dev-ws-load" style="flex:0 0 auto">List files</button>
+        </div>
+        <div id="dev-file-list" style="margin-top:10px"></div>
+        <div id="dev-file-view"></div>
+        <h3 style="margin-top:16px">Edit proposal (approval-gated)</h3>
+        <p><input id="dev-edit-path" placeholder="path inside workspace" aria-label="Edit path"></p>
+        <p><textarea id="dev-edit-old" rows="2" placeholder="exact existing text (must match once)" aria-label="Existing text"></textarea></p>
+        <p><textarea id="dev-edit-new" rows="2" placeholder="replacement text" aria-label="Replacement text"></textarea></p>
+        <button id="dev-edit-propose">Propose edit</button>
+        <div id="dev-proposal-list" style="margin-top:10px"></div>
+      </div>
+
+      <div class="card"><h3>Structured command runner (no shell)</h3>
+        <p class="muted">Classified argv only, allowlisted programs, scrubbed
+          environment, step-up required. There is no raw shell.</p>
+        <div class="row">
+          <input id="dev-term-argv" placeholder='argv as JSON, e.g. ["python3","-m","pytest","-q"]' aria-label="Command argv JSON">
+          <button id="dev-term-run" style="flex:0 0 auto">Run (step-up)</button>
+        </div>
+        <div id="dev-term-out" style="margin-top:10px"></div>
+      </div>
+
+      <div class="card"><h3>History &amp; benchmarks</h3><div id="dev-history"></div></div>
     </section>
 
     <section id="tab-settings" class="hidden">
@@ -426,6 +536,7 @@ function showApp() {
   loadHealth(); loadBriefing(); loadMemories(); loadContradictions();
   loadGoals(); loadProposals(); loadPreferences(); loadReminders();
   loadActivity(); loadOps(); loadTools(); loadPersonality(); loadTopics();
+  loadDev();
   connectEvents();
 }
 
@@ -981,6 +1092,388 @@ async function clearStop() {
   } catch (e) { reportError(e); }
 }
 
+/* ---- Phase 7 developer views (textContent only, like everything else) ---- */
+let devJobPoll = null;
+let devSelectedJob = null;
+let devLastEventId = 0;
+
+function kv(parent, key, value) {
+  const row = el("div", "kv");
+  row.append(el("span", "muted", key), el("b", "", value === null || value === undefined ? "—" : value));
+  parent.appendChild(row);
+}
+function devTable(headers, rows) {
+  const wrap = el("div", "table-wrap");
+  const table = el("table", "dev");
+  const head = el("tr", "");
+  headers.forEach((h) => head.appendChild(el("th", "", h)));
+  table.appendChild(head);
+  rows.forEach((cells) => {
+    const tr = el("tr", "");
+    cells.forEach((c) => tr.appendChild(el("td", "", c === null || c === undefined ? "—" : c)));
+    table.appendChild(tr);
+  });
+  wrap.appendChild(table);
+  return wrap;
+}
+function money(v) { return "$" + Number(v || 0).toFixed(6); }
+
+async function loadDev() {
+  try {
+    const [overview, jobs, approvals, policy, routing, costs, compute, history] =
+      await Promise.all([
+        api("/api/dev/overview"), api("/api/dev/jobs?limit=50"),
+        api("/api/dev/approvals"), api("/api/dev/policy"),
+        api("/api/dev/routing"), api("/api/dev/costs"),
+        api("/api/dev/compute"), api("/api/dev/history")]);
+    renderDevOverview(overview);
+    renderDevJobs(jobs.jobs);
+    renderDevApprovals(approvals, policy);
+    renderDevRouting(routing);
+    renderDevCosts(costs);
+    renderDevCompute(compute);
+    renderDevHistory(history);
+    loadDevLessons();
+    loadDevWorkspaces(overview.workspaces);
+    loadDevProposals();
+  } catch (e) { reportError(e); }
+}
+
+function renderDevOverview(o) {
+  const root = $("dev-overview"); clear(root);
+  kv(root, "Jobs", o.jobs_total + " (" + Object.entries(o.jobs_by_state)
+    .map(([k, v]) => k + ": " + v).join(", ") + ")");
+  kv(root, "Pending operation approvals", o.awaiting_approval_ops);
+  kv(root, "Jobs awaiting approval", o.jobs_awaiting_approval);
+  kv(root, "Lessons quarantined / active / flagged",
+     o.lessons.quarantined + " / " + o.lessons.active + " / " + o.lessons.flagged);
+  kv(root, "Emergency stop", o.emergency_stop ? "ENGAGED" : "off");
+}
+
+function renderDevJobs(jobs) {
+  const root = $("dev-job-list"); clear(root);
+  if (!jobs.length) { emptyNote(root, "No coding jobs yet. Queue one above or seed demo data."); return; }
+  jobs.forEach((job) => {
+    const d = item();
+    d.append(el("b", "", job.task),
+      tag(job.state, job.state === "done" ? "ok" : job.state === "failed" ? "bad" : "warn"));
+    if (job.verdict) d.appendChild(tag("verdict: " + job.verdict, job.verdict === "pass" ? "ok" : "bad"));
+    if (job.defects) d.appendChild(tag(job.defects + " defect(s)", "warn"));
+    d.append(el("div", "muted",
+      (job.project_id || "no project") + " · autonomy " + job.autonomy_level +
+      (job.trusted ? " (trusted)" : "") + " · " + money(job.cost_usd) +
+      " · " + (job.created_at || "")));
+    d.append(button("Inspect", () => inspectDevJob(job.id)),
+      button("Cancel", async () => {
+        try { await api("/api/dev/jobs/" + encodeURIComponent(job.id) + "/cancel", "POST"); loadDev(); }
+        catch (e) { reportError(e); }
+      }));
+    root.appendChild(d);
+  });
+}
+
+async function inspectDevJob(jobId) {
+  devSelectedJob = jobId; devLastEventId = 0;
+  if (devJobPoll) { clearInterval(devJobPoll); devJobPoll = null; }
+  try {
+    const job = await api("/api/dev/jobs/" + encodeURIComponent(jobId));
+    renderDevJobDetail(job);
+    devLastEventId = job.events.length ? job.events[job.events.length - 1].id : 0;
+    devJobPoll = setInterval(pollDevJobEvents, 3000);
+  } catch (e) { reportError(e); }
+}
+
+async function pollDevJobEvents() {
+  if (!devSelectedJob) return;
+  try {
+    const out = await api("/api/dev/jobs/" + encodeURIComponent(devSelectedJob) +
+      "/events?after=" + devLastEventId);
+    if (out.events.length) {
+      devLastEventId = out.last_id;
+      const log = $("dev-job-log");
+      if (log) out.events.forEach((ev) => log.appendChild(
+        el("div", "diff-line", "#" + ev.id + " " + ev.kind + " " +
+           JSON.stringify(ev.detail))));
+    }
+  } catch (e) { /* transient; next poll retries */ }
+}
+
+function renderDevJobDetail(job) {
+  const root = $("dev-job-detail"); clear(root);
+  const d = item();
+  d.append(el("b", "", job.task), tag(job.state));
+  kv(d, "Workspace", job.workspace_root);
+  kv(d, "Plan", job.plan ? (job.plan.summary || JSON.stringify(job.plan.steps || [])) : null);
+  kv(d, "Tests", job.test_result ? JSON.stringify(job.test_result) : null);
+  kv(d, "Model calls", (job.model_calls || []).map((c) =>
+    (c.role || "?") + ":" + (c.model || "?") + " " + money(c.cost_usd)).join(", ") || null);
+  kv(d, "Cost", money(job.cost_usd));
+  if (job.verdict_detail && job.verdict_detail.verdict) {
+    kv(d, "Verifier verdict", job.verdict_detail.verdict);
+  }
+  (job.defects_detail || []).forEach((defect) => {
+    d.appendChild(el("div", "muted", "Defect [" + (defect.severity || "?") + "] " +
+      (defect.title || JSON.stringify(defect))));
+  });
+  if (job.pending_op) {
+    d.appendChild(el("div", "muted", "Awaiting approval for op " +
+      (job.pending_op.op_id || "") + " — approve in Reviews, then resume via worker."));
+  }
+  const diff = job.diff || { files: [] };
+  d.appendChild(el("h4", "", "Diff (" + diff.file_count + " file(s), +" +
+    diff.additions + " / -" + diff.deletions + ")"));
+  diff.files.forEach((file) => {
+    d.appendChild(el("b", "", file.path + " (+" + file.additions + "/-" + file.deletions + ")"));
+    const box = el("div", "log-box");
+    file.lines.forEach((line) => box.appendChild(
+      el("div", "diff-line diff-" + line.kind, line.text)));
+    d.appendChild(box);
+  });
+  d.appendChild(el("h4", "", "Live log (polling)"));
+  const log = el("div", "log-box"); log.id = "dev-job-log";
+  (job.events || []).forEach((ev) => log.appendChild(
+    el("div", "diff-line", "#" + ev.id + " " + ev.kind + " " + JSON.stringify(ev.detail))));
+  d.appendChild(log);
+  d.append(
+    button("Rollback edits (step-up)", async () => {
+      try {
+        const out = await sensitiveApi("/api/dev/jobs/" +
+          encodeURIComponent(job.id) + "/rollback", "POST");
+        toast("Rolled back " + out.undone + " edit(s)"); loadDev();
+      } catch (e) { reportError(e); }
+    }),
+    button("Export evidence (step-up)", async () => {
+      try {
+        const bundle = await sensitiveApi("/api/dev/jobs/" +
+          encodeURIComponent(job.id) + "/evidence", "POST");
+        const blob = new Blob([JSON.stringify(bundle, null, 2)],
+          { type: "application/json" });
+        const a = document.createElement("a");
+        a.href = URL.createObjectURL(blob);
+        a.download = "job-evidence.json";
+        a.click();
+        URL.revokeObjectURL(a.href);
+      } catch (e) { reportError(e); }
+    }));
+  root.appendChild(d);
+}
+
+function renderDevApprovals(data, policy) {
+  const root = $("dev-approvals"); clear(root);
+  if (!data.operations.length && !data.jobs_awaiting_approval.length) {
+    emptyNote(root, "Nothing awaiting approval.");
+  }
+  data.operations.forEach((op) => {
+    const d = item();
+    d.append(el("b", "", op.tool_name), tag(op.risk_class || "?", "warn"),
+      el("pre", "", op.args_json || ""),
+      el("div", "muted", "Approve/decline in the Reviews tab (step-up)."));
+    root.appendChild(d);
+  });
+  data.jobs_awaiting_approval.forEach((job) => {
+    const d = item();
+    d.append(el("b", "", job.task), tag("job awaiting approval", "warn"));
+    root.appendChild(d);
+  });
+  const pol = $("dev-policy"); clear(pol);
+  const p = policy.approval_policy;
+  kv(pol, "Approval policy", "autonomy " + p.default_autonomy + " default / " +
+    p.trusted_autonomy + " trusted (" + (p.trusted_projects.join(", ") || "none") +
+    "); sensitive always step-up; push/install off");
+  kv(pol, "Emergency stop", policy.emergency_stop ? "ENGAGED" : "off");
+}
+
+async function loadDevLessons() {
+  try {
+    const state = $("dev-lesson-state").value;
+    const q = encodeURIComponent($("dev-lesson-q").value || "");
+    const data = await api("/api/dev/lessons?state=" + encodeURIComponent(state) + "&q=" + q);
+    const root = $("dev-lesson-list"); clear(root);
+    if (!data.lessons.length) { emptyNote(root, "No lessons in this view."); return; }
+    data.lessons.forEach((lesson) => {
+      const d = item();
+      d.append(el("b", "", lesson.title), tag(lesson.category),
+        tag(lesson.state, lesson.state === "active" ? "ok" : "warn"));
+      if (lesson.flagged) {
+        d.appendChild(tag("FLAGGED control-weakening — unapprovable", "bad"));
+        d.appendChild(el("div", "muted", lesson.flagged));
+      }
+      d.append(el("div", "muted",
+        (lesson.body || lesson.root_cause || "") +
+        (lesson.fix ? " Fix: " + lesson.fix : "")));
+      d.append(el("div", "muted", "origin " + lesson.origin_class +
+        " · " + lesson.verification_state + " · confidence " + lesson.confidence +
+        (lesson.retrievable ? " · retrievable" : "")));
+      const act = (label, action) => button(label, async () => {
+        try {
+          await sensitiveApi("/api/dev/lessons/" +
+            encodeURIComponent(lesson.id) + "/" + action, "POST");
+          loadDev();
+        } catch (e) { reportError(e); }
+      });
+      if (lesson.state === "quarantined" && lesson.approvable) {
+        d.appendChild(act("Approve (step-up)", "approve"));
+      }
+      d.append(act("Reject (step-up)", "reject"),
+        act(lesson.pinned ? "Unpin" : "Pin", "pin"),
+        act(lesson.disabled ? "Enable" : "Disable", "disable"),
+        act("Delete (step-up)", "delete"));
+      root.appendChild(d);
+    });
+  } catch (e) { reportError(e); }
+}
+
+function renderDevRouting(data) {
+  const root = $("dev-routing"); clear(root);
+  kv(root, "Mode", data.config.mode + " (active types: " +
+    (data.config.active_task_types.join(", ") || "none") + ")");
+  kv(root, "Exploration cap", data.config.exploration_cap);
+  kv(root, "Pins", JSON.stringify(data.config.pins));
+  const cells = (data.report && data.report.cells) || [];
+  if (cells.length) {
+    root.appendChild(devTable(
+      ["Model", "Task", "n", "Success", "Wilson LB", "Cost"],
+      cells.map((c) => [c.model, c.task_type, c.n,
+        c.success_rate !== undefined ? Number(c.success_rate).toFixed(2) : null,
+        c.wilson_lb !== undefined ? Number(c.wilson_lb).toFixed(3) : null,
+        money(c.cost_usd)])));
+  } else {
+    root.appendChild(el("p", "muted", "No graded outcomes yet — ledger starts empty, cold-start defaults apply."));
+  }
+  (data.decisions || []).slice(0, 10).forEach((dec) => {
+    const d = item();
+    d.append(el("b", "", dec.task_type + " · " + dec.mode),
+      el("div", "muted", "chosen " + (dec.chosen_model || "?") +
+        " · would-choose " + (dec.would_model || "?") +
+        (dec.exploration ? " · exploration" : "") + (dec.pinned ? " · pinned" : "")),
+      button("Explain", async () => {
+        try {
+          const out = await api("/api/dev/routing/decisions/" +
+            encodeURIComponent(dec.id) + "/explain");
+          d.appendChild(el("pre", "", out.explain));
+        } catch (e) { reportError(e); }
+      }));
+    root.appendChild(d);
+  });
+}
+
+function renderDevCosts(data) {
+  const root = $("dev-costs"); clear(root);
+  [["Day", data.jobs.day], ["Month", data.jobs.month]].forEach(([label, env]) => {
+    kv(root, label + " spend", money(env.spent_usd) + " / " +
+      (env.limit_usd === null ? "no envelope" : money(env.limit_usd)) +
+      (env.pct === null ? "" : " (" + env.pct + "%)") +
+      (env.alert ? " — " + env.alert.toUpperCase() : ""));
+    const meter = el("div", "meter" + (env.alert === "exceeded" ? " bad" :
+      env.alert === "warning" ? " warn" : ""));
+    const fill = el("div", "");
+    fill.style.width = Math.min(100, env.pct || 0) + "%";
+    meter.appendChild(fill);
+    root.appendChild(meter);
+  });
+  kv(root, "All-time job spend", money(data.jobs.all_time_usd));
+  kv(root, "Tokens (jobs)", data.jobs.tokens_total);
+  kv(root, "Ledger outcomes day/month (overlaps jobs)",
+     money(data.ledger_outcomes.day_usd) + " / " + money(data.ledger_outcomes.month_usd));
+  if (data.jobs.top_jobs.length) {
+    root.appendChild(devTable(["Job", "State", "Cost"],
+      data.jobs.top_jobs.map((j) => [j.task, j.state, money(j.cost_usd)])));
+  }
+}
+
+function renderDevCompute(data) {
+  const root = $("dev-compute"); clear(root);
+  kv(root, "Placement policy", data.default_policy + " of " +
+    data.placement_policies.join(", "));
+  root.appendChild(devTable(["Backend", "Tier", "Status", "Detail"],
+    data.backends.map((b) => [b.label, b.tier, b.status, b.detail])));
+  kv(root, "Cloud spending", data.quotas.cloud_spending);
+}
+
+function renderDevHistory(data) {
+  const root = $("dev-history"); clear(root);
+  kv(root, "Outcomes by grader", JSON.stringify(data.outcomes_by_grader));
+  root.appendChild(devTable(["Phase", "Benchmark fixture"],
+    data.benchmark_catalogue.map((b) => [b.phase, b.id])));
+  root.appendChild(el("p", "muted", data.note));
+  if (data.jobs.length) {
+    root.appendChild(devTable(["Task", "State", "Verdict", "Cost"],
+      data.jobs.slice(0, 20).map((j) => [j.task, j.state, j.verdict, money(j.cost_usd)])));
+  }
+}
+
+function loadDevWorkspaces(workspaces) {
+  const select = $("dev-ws-select");
+  const current = select.value;
+  clear(select);
+  (workspaces || []).forEach((ws) => {
+    const opt = el("option", "", ws.name + " — " + ws.root + " (" + ws.source + ")");
+    opt.value = ws.root;
+    select.appendChild(opt);
+  });
+  if (current) select.value = current;
+  if (!$("dev-job-workspace").value && workspaces && workspaces.length) {
+    $("dev-job-workspace").value = workspaces[0].root;
+  }
+}
+
+async function loadDevFiles() {
+  const root = $("dev-ws-select").value;
+  if (!root) { toast("No allowlisted workspace yet", true); return; }
+  try {
+    const data = await api("/api/dev/explorer?workspace_root=" + encodeURIComponent(root));
+    const list = $("dev-file-list"); clear(list);
+    data.entries.forEach((entry) => {
+      const d = item();
+      d.append(el("b", "", entry.path), tag(entry.type),
+        el("span", "muted", " " + entry.size + " B"));
+      if (entry.type === "file") {
+        d.appendChild(button("View", () => viewDevFile(root, entry.path)));
+      }
+      list.appendChild(d);
+    });
+    if (data.truncated) list.appendChild(el("p", "muted", "Listing truncated."));
+  } catch (e) { reportError(e); }
+}
+
+async function viewDevFile(root, path) {
+  try {
+    const data = await api("/api/dev/explorer/file?workspace_root=" +
+      encodeURIComponent(root) + "&path=" + encodeURIComponent(path));
+    const view = $("dev-file-view"); clear(view);
+    const d = item();
+    d.append(el("b", "", data.path), tag("untrusted repo content", "warn"),
+      el("pre", "", data.binary ? "[binary file omitted]" : data.content));
+    view.appendChild(d);
+    $("dev-edit-path").value = data.path;
+  } catch (e) { reportError(e); }
+}
+
+async function loadDevProposals() {
+  try {
+    const data = await api("/api/dev/explorer/proposals");
+    const root = $("dev-proposal-list"); clear(root);
+    data.proposals.slice().reverse().forEach((p) => {
+      const d = item();
+      d.append(el("b", "", p.path), tag(p.status,
+        p.status === "applied" ? "ok" : p.status === "pending" ? "warn" : "bad"),
+        el("pre", "", p.preview_diff || ""));
+      if (p.status === "pending") {
+        const decide = (label, approve) => button(label, async () => {
+          try {
+            await sensitiveApi("/api/dev/explorer/proposals/" +
+              encodeURIComponent(p.id) + "/decide?approve=" + approve, "POST");
+            loadDev();
+          } catch (e) { reportError(e); }
+        });
+        d.append(decide("Apply edit (step-up)", "true"),
+          decide("Reject (step-up)", "false"));
+      }
+      root.appendChild(d);
+    });
+  } catch (e) { /* proposals are optional */ }
+}
+
 /* ---- wiring ---- */
 $("login-btn").addEventListener("click", login);
 $("login-token").addEventListener("keydown", (e) => { if (e.key === "Enter") login(); });
@@ -1014,6 +1507,55 @@ $("ops-refresh").addEventListener("click", loadOps);
 $("autonomy-apply-btn").addEventListener("click", setAutonomy);
 $("emergency-stop-btn").addEventListener("click", emergencyStop);
 $("emergency-clear-btn").addEventListener("click", clearStop);
+$("dev-refresh").addEventListener("click", loadDev);
+$("dev-seed-btn").addEventListener("click", async () => {
+  try {
+    await sensitiveApi("/api/dev/demo/seed", "POST");
+    toast("Demo data seeded"); loadDev();
+  } catch (e) { reportError(e); }
+});
+$("dev-job-submit").addEventListener("click", async () => {
+  try {
+    const job = await api("/api/dev/jobs", "POST", {
+      task: $("dev-job-task").value,
+      workspace_root: $("dev-job-workspace").value,
+      project_id: $("dev-job-project").value || null });
+    toast("Job queued: " + job.id.slice(0, 8)); loadDev();
+  } catch (e) { reportError(e); }
+});
+$("dev-lesson-state").addEventListener("change", loadDevLessons);
+$("dev-lesson-q").addEventListener("input", loadDevLessons);
+$("dev-pin-btn").addEventListener("click", async () => {
+  try {
+    await sensitiveApi("/api/dev/routing/pins", "POST", {
+      scope: $("dev-pin-scope").value,
+      model: $("dev-pin-model").value || null });
+    toast("Pin updated"); loadDev();
+  } catch (e) { reportError(e); }
+});
+$("dev-ws-load").addEventListener("click", loadDevFiles);
+$("dev-edit-propose").addEventListener("click", async () => {
+  try {
+    await api("/api/dev/explorer/edit-proposal", "POST", {
+      workspace_root: $("dev-ws-select").value,
+      path: $("dev-edit-path").value,
+      old: $("dev-edit-old").value,
+      new: $("dev-edit-new").value });
+    toast("Edit proposed; approval required to apply"); loadDevProposals();
+  } catch (e) { reportError(e); }
+});
+$("dev-term-run").addEventListener("click", async () => {
+  let argv;
+  try { argv = JSON.parse($("dev-term-argv").value); }
+  catch (e) { toast("argv must be a JSON list", true); return; }
+  try {
+    const out = await sensitiveApi("/api/dev/terminal/run", "POST", {
+      workspace_root: $("dev-ws-select").value, argv: argv });
+    const box = $("dev-term-out"); clear(box);
+    box.appendChild(el("pre", "", "exit " + out.exit_code + "\n" +
+      (out.stdout_excerpt || "") + (out.stderr_excerpt || "")));
+  } catch (e) { reportError(e); }
+});
 
 /* Resume an existing cookie session if one is still valid. */
 fetch("/api/settings", { credentials: "same-origin" })
