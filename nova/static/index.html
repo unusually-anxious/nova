@@ -131,6 +131,8 @@
           border-radius: var(--radius); padding: 18px; margin-bottom: 14px; }
   .card h3 { margin: 0 0 12px; font-size: 13px; font-weight: 650;
              color: var(--dim); text-transform: uppercase; letter-spacing: 1px; }
+  .button-like { display:inline-flex; align-items:center; padding:8px 14px; border:1px solid var(--border,#263247); border-radius:10px; cursor:pointer; color:var(--accent,#6EA8FE); text-decoration:none; }
+  .artifact-card { margin:10px 0; }
   .row { display: flex; gap: 10px; align-items: center; }
   .row > * { flex: 1; min-width: 0; }
   .list-item { padding: 12px 14px; border: 1px solid var(--line);
@@ -387,6 +389,7 @@
         <button data-tab="activity"><span class="nav-icon" aria-hidden="true">≡</span>Activity</button>
         <button data-tab="ops"><span class="nav-icon" aria-hidden="true">✓</span>Reviews</button>
         <button data-tab="tools"><span class="nav-icon" aria-hidden="true">⚒</span>Tools</button>
+        <button data-tab="files"><span class="nav-icon" aria-hidden="true">▤</span>Files</button>
         <button data-tab="dev"><span class="nav-icon" aria-hidden="true">⌘</span>Dev</button>
         <button data-tab="settings"><span class="nav-icon" aria-hidden="true">◐</span>Settings</button>
     </nav>
@@ -589,6 +592,26 @@
         <div id="tools-list"></div></div>
     </section>
 
+    <section id="tab-files" class="hidden page" aria-label="Files and projects">
+      <h2>Files</h2><p class="lede">Project workspaces, import, export and downloadable artifacts.</p>
+      <div class="card"><h3>Projects</h3>
+        <p class="row"><input id="files-new-name" placeholder="New project name" aria-label="New project name">
+        <button id="files-create">Create project</button>
+        <button id="files-create-fastapi">Create FastAPI project</button>
+        <label class="button-like">Import ZIP <input id="files-import-zip" type="file" accept=".zip" class="hidden"></label></p>
+        <div id="files-projects"></div>
+        <p id="files-status" class="muted" role="status"></p></div>
+      <div class="card"><h3>Explorer</h3>
+        <p class="row"><button id="files-refresh">Refresh</button>
+        <button id="files-export">Export project ZIP</button>
+        <label class="button-like">Upload file <input id="files-upload" type="file" class="hidden"></label>
+        <input id="files-search-q" placeholder="Search files" aria-label="Search files">
+        <button id="files-search">Search</button></p>
+        <div id="files-tree"></div>
+        <h3>Preview</h3><pre id="files-preview" class="code-block">Select a file to preview.</pre></div>
+      <div class="card"><h3>Artifacts</h3><div id="files-artifacts"></div></div>
+    </section>
+
     <section id="tab-dev" class="hidden page" aria-label="Developer experience">
       <h2>Developer</h2><p class="lede">Coding jobs, verification, routing, costs and compute.</p>
       <div class="card"><h3>Developer overview</h3>
@@ -776,7 +799,17 @@ let stepupParams = {};
 let stepupWorkspace = "default";
 let stepupCeiling = null;
 
-function requireStepup(method, resource, params, workspaceId, ceiling) {
+let autoSession = null;
+async function isAutoSession() {
+  if (autoSession === null) {
+    try { autoSession = !!(await api("/api/settings")).auto_session; }
+    catch (e) { autoSession = false; }
+  }
+  return autoSession;
+}
+async function requireStepup(method, resource, params, workspaceId, ceiling) {
+  // Loopback auto-session: no token popup at all (backend audits instead).
+  if (await isAutoSession()) return null;
   stepupMethod = method;
   stepupResource = resource;
   stepupParams = params || {};
@@ -822,6 +855,15 @@ async function sensitiveApi(path, method, body, paramsOverride) {
   if (body && body.timeout_seconds !== undefined) ceiling = body.timeout_seconds;
   const nonce = await requireStepup(method, path, params, workspaceId, ceiling);
   return api(path, method, body, nonce);
+}
+function inlineConfirm(btn, label) {
+  if (!btn) return true;
+  if (btn.dataset.armed === "1") { btn.dataset.armed = ""; return true; }
+  btn.dataset.armed = "1";
+  const original = btn.textContent;
+  btn.textContent = label || "Click again to confirm";
+  setTimeout(() => { btn.dataset.armed = ""; btn.textContent = original; }, 5000);
+  return false;
 }
 function reportError(e) { if (e.message !== "cancelled") toast(e.message, true); }
 
@@ -950,6 +992,7 @@ async function sendChat() {
     renderMessage(out.crisis ? "crisis" : "assistant",
       (out.reply && out.reply.trim()) ? out.reply
         : "(empty reply — refresh to check saved history)");
+    if (out.artifacts) out.artifacts.forEach(renderArtifactCard);
     if (out.goal_proposal) {
       renderMessage("assistant",
         "Goal proposal created: " + out.goal_proposal.title +
@@ -1158,8 +1201,8 @@ async function loadContradictions() {
       d.appendChild(el("pre", "", JSON.stringify(c, null, 1)));
     }
     d.append(
-      button("Accept new (replace existing)", async () => {
-        if (!confirm("Replace the existing memory with the proposed one?\n\nExisting: " + existing + "\n\nProposed: " + proposed)) return;
+      button("Accept new (replace existing)", async (ev) => {
+        if (!inlineConfirm(ev.currentTarget, "Replace existing? Click again")) return;
         try {
           await sensitiveApi("/api/memories/contradictions/" + c.id + "/resolve",
             "POST", { accept: true });
@@ -1188,8 +1231,8 @@ async function exportMemories() {
     URL.revokeObjectURL(a.href);
   } catch (e) { reportError(e); }
 }
-async function purgeMemories() {
-  if (!confirm("Hard-delete ALL memories, including superseded and deleted?")) return;
+async function purgeMemories(ev) {
+  if (!inlineConfirm(ev && ev.currentTarget, "Hard-delete ALL? Click again")) return;
   try {
     await sensitiveApi("/api/memories", "DELETE");
     loadMemories(); loadContradictions(); toast("All memories hard-deleted");
@@ -2247,6 +2290,7 @@ function switchTab(name) {
     s.classList.toggle("hidden", s.id !== "tab-" + name));
   document.querySelector(".shell").classList.remove("drawer-open");
   if (name === "dash") loadOverview();
+  if (name === "files") loadFiles();
   if (name === "chat") scrollChat(false);
 }
 
@@ -2464,6 +2508,141 @@ wireRedesign();
 fetch("/api/settings", { credentials: "same-origin" })
   .then((resp) => { if (resp.ok) showApp(); })
   .catch(() => { /* stay on login */ });
+
+/* ---- Files: projects, explorer, import/export, artifacts ---- */
+let filesActiveProject = null;
+function filesStatus(msg, isErr) {
+  const n = $("files-status"); if (n) { n.textContent = msg; n.className = isErr ? "error" : "muted"; }
+}
+function fmtBytes(n) {
+  if (n === null || n === undefined) return "";
+  if (n < 1024) return n + " B";
+  if (n < 1048576) return (n/1024).toFixed(1) + " KiB";
+  return (n/1048576).toFixed(1) + " MiB";
+}
+function renderArtifactCard(a) {
+  const log = $("chat-log"); if (!log || !a) return;
+  const card = el("div", "card artifact-card");
+  card.appendChild(el("strong", "", a.name || a.path || "artifact"));
+  card.appendChild(el("div", "muted",
+    [a.type, fmtBytes(a.size_bytes), a.status,
+     a.file_count ? a.file_count + " files" : ""].filter(Boolean).join(" · ")));
+  const url = a.download_url ||
+    (a.artifact_id ? "/api/files/artifacts/" + a.artifact_id + "/download" : null);
+  if (url) {
+    const link = el("a", "button-like", "Download");
+    link.href = url; link.setAttribute("download", "");
+    card.appendChild(link);
+  }
+  log.appendChild(card); scrollChat(false);
+}
+async function loadFiles() {
+  try {
+    const data = await api("/api/files/projects");
+    const box = $("files-projects"); clear(box);
+    if (!data.projects.length) box.appendChild(el("p", "muted", "No projects yet. Create one above."));
+    data.projects.forEach((proj) => {
+      const row = el("div", "row");
+      row.appendChild(el("strong", "", proj.name + (proj.active ? " (active)" : "")));
+      row.appendChild(el("span", "muted", proj.file_count + " files · " + fmtBytes(proj.size_bytes)));
+      const open = el("button", "", "Open");
+      open.onclick = async () => { await api("/api/files/projects/" + proj.id + "/activate", "POST", {});
+        filesActiveProject = proj.id; loadFiles(); };
+      const exp = el("button", "", "Export ZIP");
+      exp.onclick = async () => { const a = await api("/api/files/projects/" + proj.id + "/export", "POST", {path: "."});
+        filesStatus("Exported " + a.name); loadFiles(); };
+      const del = el("button", "", "Delete");
+      del.onclick = async () => {
+        if (!inlineConfirm(del, "Delete forever? Click again")) return;
+        const nonce = await requireStepup("DELETE", "files/projects/" + proj.id, {project_id: proj.id});
+        await api("/api/files/projects/" + proj.id, "DELETE", undefined, nonce);
+        filesStatus("Deleted " + proj.name); loadFiles(); };
+      row.append(open, exp, del); box.appendChild(row);
+      if (proj.active) filesActiveProject = proj.id;
+    });
+    if (filesActiveProject) await loadFileTree(filesActiveProject);
+    const arts = await api("/api/files/artifacts");
+    const abox = $("files-artifacts"); clear(abox);
+    if (!arts.artifacts.length) abox.appendChild(el("p", "muted", "No artifacts yet."));
+    arts.artifacts.slice(0, 20).forEach((a) => {
+      const row = el("div", "row");
+      row.appendChild(el("span", "", a.name || a.path));
+      row.appendChild(el("span", "muted", [a.type, fmtBytes(a.size_bytes), a.status].filter(Boolean).join(" · ")));
+      const link = el("a", "button-like", "Download");
+      link.href = a.download_url || ("/api/files/artifacts/" + a.id + "/download");
+      link.setAttribute("download", ""); row.appendChild(link); abox.appendChild(row);
+    });
+  } catch (e) { filesStatus("Error: " + e.message, true); }
+}
+async function loadFileTree(pid) {
+  const tree = await api("/api/files/projects/" + pid + "/tree");
+  const box = $("files-tree"); clear(box);
+  if (!tree.entries.length) { box.appendChild(el("p", "muted", "Empty project.")); return; }
+  tree.entries.forEach((entry) => {
+    const depth = entry.path.split("/").length - 1;
+    const row = el("div", "row");
+    row.style.paddingLeft = (depth * 18) + "px";
+    row.appendChild(el("span", "", (entry.kind === "directory" ? "▸ " : "") + entry.name));
+    if (entry.kind === "file") {
+      row.appendChild(el("span", "muted", fmtBytes(entry.size_bytes)));
+      const prev = el("button", "", "Preview");
+      prev.onclick = async () => {
+        try { const f = await api("/api/files/projects/" + pid + "/file?path=" + encodeURIComponent(entry.path));
+          $("files-preview").textContent = f.binary ? "(binary file)" : f.content; }
+        catch (e) { filesStatus("Error: " + e.message, true); } };
+      const dl = el("a", "button-like", "Download");
+      dl.href = "/api/files/projects/" + pid + "/download?path=" + encodeURIComponent(entry.path);
+      dl.setAttribute("download", "");
+      row.append(prev, dl);
+    }
+    box.appendChild(row);
+  });
+}
+async function uploadRaw(url, file) {
+  const resp = await fetch(url, {method: "POST", credentials: "same-origin", body: file});
+  if (!resp.ok) { const d = await resp.json().catch(() => ({}));
+    throw new Error(errText(d, resp.statusText)); }
+  return resp.json();
+}
+document.addEventListener("DOMContentLoaded", () => {
+  const on = (id, ev, fn) => { const n = $(id); if (n) n.addEventListener(ev, fn); };
+  on("files-create", "click", async () => {
+    try { await api("/api/files/projects", "POST", {name: $("files-new-name").value});
+      filesStatus("Project created."); loadFiles(); }
+    catch (e) { filesStatus("Error: " + e.message, true); } });
+  on("files-create-fastapi", "click", async () => {
+    try { const r = await api("/api/files/projects", "POST",
+        {name: $("files-new-name").value || "FastAPI Project", template: "fastapi"});
+      filesStatus("Generated " + r.project.name + " — ZIP artifact ready."); loadFiles(); }
+    catch (e) { filesStatus("Error: " + e.message, true); } });
+  on("files-refresh", "click", loadFiles);
+  on("files-export", "click", async () => {
+    if (!filesActiveProject) return;
+    try { const a = await api("/api/files/projects/" + filesActiveProject + "/export", "POST", {path: "."});
+      filesStatus("Exported " + a.name); loadFiles(); }
+    catch (e) { filesStatus("Error: " + e.message, true); } });
+  on("files-upload", "change", async (ev) => {
+    const f = ev.target.files[0]; if (!f || !filesActiveProject) return;
+    try { await uploadRaw("/api/files/projects/" + filesActiveProject +
+        "/upload?filename=" + encodeURIComponent(f.name), f);
+      filesStatus("Uploaded " + f.name); loadFiles(); }
+    catch (e) { filesStatus("Error: " + e.message, true); } });
+  on("files-import-zip", "change", async (ev) => {
+    const f = ev.target.files[0]; if (!f) return;
+    try { const r = await uploadRaw("/api/files/import-zip?name=" +
+        encodeURIComponent(f.name.replace(/\.zip$/i, "")), f);
+      filesStatus("Imported " + r.files.length + " files into " + r.project.name); loadFiles(); }
+    catch (e) { filesStatus("Error: " + e.message, true); } });
+  on("files-search", "click", async () => {
+    if (!filesActiveProject) return;
+    try { const r = await api("/api/files/projects/" + filesActiveProject +
+        "/search?q=" + encodeURIComponent($("files-search-q").value));
+      $("files-preview").textContent = r.results.map((x) => x.path +
+        (x.matches.length ? " (lines " + x.matches.map((m) => m.line).join(",") + ")" : "")).join("\n")
+        || "No matches."; }
+    catch (e) { filesStatus("Error: " + e.message, true); } });
+});
+
 </script>
 </body>
 </html>

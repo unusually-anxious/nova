@@ -98,6 +98,9 @@ class AgentCore:
                                          self.conversation)
         self.tools = ToolRegistry(self.config, self.db)
         self.tools.register_builtins()
+        from nova.files import FileManager, register_file_tools
+        self.files = FileManager(Path(self.config.data_dir) / "files")
+        register_file_tools(self.tools, self.files)
         self.mcp = McpBridge(self.tools)
         self.autonomy = DeliberationEngine(self.db, self.config, self.tools,
                                            self.model)
