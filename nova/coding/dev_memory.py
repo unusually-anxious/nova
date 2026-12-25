@@ -35,6 +35,20 @@ recognition_signature / applicability_limits / provenance, auto-drafted
 from Phase 2-4 job failure capture, retrieved at planning time.
 This changes memory and prompts only -- never model weights, security
 controls, approval policy, or budgets.
+
+Retrieval indexing (v1.2 remediation, Phase 8 finding P1): candidate
+selection is done in SQL, not by scanning/tokenising every lesson in
+Python.  A derived token table (``dev_entry_tokens``: signature/tag,
+body, and file tokens, maintained on every save and backfilled
+idempotently when an older database is opened) plus indexes on
+project/state/category/pinned/disabled/flagged let SQLite return only
+lessons with a relevance signal (token/file overlap or pinned).  The
+exact pre-existing ranking arithmetic (signature/error/task/file
+overlap, confidence, pin bonus, recency decay, budget, citations) is
+then applied to those candidates only.  There is no candidate cap:
+``retrieve`` takes explicit ``limit``/``offset`` pagination and the
+returned list carries ``total``/``truncated``/``next_offset`` so
+truncation is never silent (see also ``retrieve_page``).
 """
 from __future__ import annotations
 
@@ -53,7 +67,11 @@ from typing import Any, Iterable, Mapping, Optional, Sequence, Union
 from nova.compute.evidence import (
     FailureRecord, FailureStore, cap_excerpt, redact_secrets)
 
-SCHEMA_VERSION = 2
+# v3 (remediation P1): derived retrieval columns (pinned/disabled/
+# flagged/confidence) + dev_entry_tokens index table.  Payload format
+# is unchanged; older databases are migrated in place on open.
+SCHEMA_VERSION = 3
+_TOKEN_INDEX_VERSION = 1
 PathLike = Union[str, Path]
 
 CATEGORIES = (
@@ -148,6 +166,54 @@ def _tokens(text: Any) -> set:
         return set()
     return {t for t in _TOKEN_RE.findall(str(text).lower())
             if t not in _STOPWORDS and len(t) > 2}
+
+
+class PagedList(list):
+    """A list page that surfaces its pagination metadata.
+
+    Behaves exactly like the plain ``list`` callers already expect
+    (iteration, indexing, equality, JSON serialisation), and adds
+    ``total`` (matching rows before limit/offset/budget),
+    ``truncated`` (True when more matching rows exist beyond this
+    page), ``limit``, ``offset`` and ``next_offset`` (offset to pass
+    for the next page, or None when there is none / no progress was
+    made, e.g. ``limit=0``).  Truncation is therefore never silent.
+    """
+
+    total: int = 0
+    truncated: bool = False
+    limit: Optional[int] = None
+    offset: int = 0
+    next_offset: Optional[int] = None
+
+
+def _confidence_value(value: Any) -> float:
+    try:
+        return float(value or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _entry_token_map(entry: "DevMemoryEntry") -> dict:
+    """Derived index tokens for one entry, mirroring retrieval exactly.
+
+    ``sig``  -- recognition_signature + tags (signature/error overlap)
+    ``body`` -- title + root_cause + fix + body (topic overlap)
+    ``file`` -- full lower-cased file names (file-match is an exact
+                membership test against query file tokens, so the
+                indexed token is the whole name, not its parts)
+    """
+    tags = entry.tags if isinstance(entry.tags, (list, tuple)) \
+        else ([entry.tags] if entry.tags else [])
+    files = entry.files if isinstance(entry.files, (list, tuple)) \
+        else ([entry.files] if entry.files else [])
+    return {
+        "sig": _tokens(entry.recognition_signature)
+        | _tokens(" ".join(str(t) for t in tags)),
+        "body": _tokens(entry.title) | _tokens(entry.root_cause)
+        | _tokens(entry.fix) | _tokens(entry.body),
+        "file": {str(f).lower() for f in files},
+    }
 
 
 def _canonical(obj: Any) -> str:
@@ -294,7 +360,13 @@ CREATE TABLE IF NOT EXISTS dev_entries (
     source_id TEXT UNIQUE,
     payload TEXT NOT NULL,
     created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
+    updated_at TEXT NOT NULL,
+    -- Derived retrieval columns (v3), mirrored from payload on every
+    -- save / backfilled on migration; payload stays authoritative.
+    pinned INTEGER NOT NULL DEFAULT 0,
+    disabled INTEGER NOT NULL DEFAULT 0,
+    flagged INTEGER NOT NULL DEFAULT 0,
+    confidence REAL NOT NULL DEFAULT 0.5
 );
 CREATE INDEX IF NOT EXISTS idx_dev_project_state
     ON dev_entries(project_id, state);
@@ -302,6 +374,20 @@ CREATE INDEX IF NOT EXISTS idx_dev_signature
     ON dev_entries(signature_key);
 CREATE INDEX IF NOT EXISTS idx_dev_dedupe
     ON dev_entries(dedupe_key);
+-- Derived token index for SQL candidate selection (v3).  The PK
+-- prefix serves per-entry reindexing; the lookup index serves
+-- (kind, token) -> entries.  Indexes on the derived columns above
+-- are created in _migrate_locked, after ALTER TABLE adds those
+-- columns to pre-v3 databases (creating them here would fail on an
+-- existing table that lacks the columns).
+CREATE TABLE IF NOT EXISTS dev_entry_tokens (
+    entry_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    token TEXT NOT NULL,
+    PRIMARY KEY (entry_id, kind, token)
+);
+CREATE INDEX IF NOT EXISTS idx_dev_tokens_lookup
+    ON dev_entry_tokens(kind, token, entry_id);
 CREATE TABLE IF NOT EXISTS dev_audit (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
     entry_id TEXT,
@@ -340,10 +426,116 @@ class DeveloperMemoryStore:
             self._conn.execute("PRAGMA journal_mode=WAL")
             self._conn.execute("PRAGMA busy_timeout=5000")
             self._conn.executescript(_SCHEMA)
-            self._conn.execute(
-                "INSERT OR IGNORE INTO dev_meta(key, value) VALUES(?, ?)",
-                ("schema_version", str(SCHEMA_VERSION)))
+            self._migrate_locked()
             self._conn.commit()
+
+    def _migrate_locked(self) -> None:
+        """Idempotent in-place migration to the indexed schema.
+
+        Pre-v3 databases gain the derived columns (ALTER TABLE), the
+        token table + indexes (CREATE ... IF NOT EXISTS, in _SCHEMA /
+        below), and a one-time backfill of derived columns + tokens
+        from the authoritative payloads.  Payloads and all other data
+        are preserved untouched; re-running is a no-op once the
+        ``token_index_version`` marker is set, and an interrupted
+        backfill simply re-runs (per-entry token rebuild is
+        delete+insert).  A row whose payload cannot be parsed is kept
+        but marked flagged in the derived column so it can never be
+        surfaced by indexed retrieval.
+        """
+        columns = {row[1] for row in self._conn.execute(
+            "PRAGMA table_info(dev_entries)")}
+        added = False
+        for name, ddl in (
+                ("pinned", "INTEGER NOT NULL DEFAULT 0"),
+                ("disabled", "INTEGER NOT NULL DEFAULT 0"),
+                ("flagged", "INTEGER NOT NULL DEFAULT 0"),
+                ("confidence", "REAL NOT NULL DEFAULT 0.5")):
+            if name not in columns:
+                self._conn.execute(
+                    "ALTER TABLE dev_entries ADD COLUMN %s %s"
+                    % (name, ddl))
+                added = True
+        # Column order matters: (project, state, pinned, disabled,
+        # flagged) lets the pinned-candidate branch seek directly;
+        # category rides along for the final filter.
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_dev_retrievable"
+            " ON dev_entries(project_id, state, pinned, disabled,"
+            " flagged, category)")
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_dev_project_category"
+            " ON dev_entries(project_id, category, created_at)")
+        # Covering index for the retrieval candidate join: every
+        # column candidate selection/scoring reads, keyed by id, so
+        # scoring thousands of matches never touches payload pages.
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_dev_entry_lookup"
+            " ON dev_entries(id, project_id, state, pinned, disabled,"
+            " flagged, category, verification_state, origin_class,"
+            " created_at, confidence)")
+        meta = dict(self._conn.execute(
+            "SELECT key, value FROM dev_meta").fetchall())
+        try:
+            version = int(meta.get("schema_version") or 0)
+        except ValueError:
+            version = 0
+        needs_backfill = (
+            added or version < SCHEMA_VERSION
+            or meta.get("token_index_version")
+            != str(_TOKEN_INDEX_VERSION))
+        if needs_backfill:
+            rows = self._conn.execute(
+                "SELECT id, payload, created_at FROM dev_entries"
+            ).fetchall()
+            for row in rows:
+                try:
+                    entry = DevMemoryEntry.from_dict(
+                        json.loads(row["payload"]))
+                    if not isinstance(entry.id, str) or not entry.id:
+                        raise ValueError("payload without entry id")
+                except (ValueError, TypeError, AttributeError):
+                    self._conn.execute(
+                        "UPDATE dev_entries SET flagged = 1"
+                        " WHERE id = ?", (row["id"],))
+                    self._conn.execute(
+                        "DELETE FROM dev_entry_tokens"
+                        " WHERE entry_id = ?", (row["id"],))
+                    continue
+                created = entry.created_at \
+                    if isinstance(entry.created_at, str) \
+                    and entry.created_at else row["created_at"]
+                self._conn.execute(
+                    "UPDATE dev_entries SET pinned = ?, disabled = ?,"
+                    " flagged = ?, confidence = ?, created_at = ?"
+                    " WHERE id = ?",
+                    (1 if entry.pinned else 0,
+                     1 if entry.disabled else 0,
+                     1 if entry.flagged else 0,
+                     _confidence_value(entry.confidence),
+                     created, row["id"]))
+                self._index_tokens_locked(row["id"],
+                                          _entry_token_map(entry))
+        if version < SCHEMA_VERSION:
+            self._conn.execute(
+                "INSERT INTO dev_meta(key, value) VALUES(?, ?)"
+                " ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                ("schema_version", str(SCHEMA_VERSION)))
+        self._conn.execute(
+            "INSERT INTO dev_meta(key, value) VALUES(?, ?)"
+            " ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            ("token_index_version", str(_TOKEN_INDEX_VERSION)))
+
+    def _index_tokens_locked(self, entry_id: str, token_map: dict) -> None:
+        self._conn.execute(
+            "DELETE FROM dev_entry_tokens WHERE entry_id = ?",
+            (entry_id,))
+        self._conn.executemany(
+            "INSERT OR IGNORE INTO dev_entry_tokens"
+            "(entry_id, kind, token) VALUES(?,?,?)",
+            [(entry_id, kind, token)
+             for kind, tokens in token_map.items()
+             for token in tokens])
 
     def close(self) -> None:
         with self._lock:
@@ -372,20 +564,34 @@ class DeveloperMemoryStore:
         self._conn.execute(
             "INSERT INTO dev_entries(id, project_id, category, state,"
             " verification_state, origin_class, dedupe_key, signature_key,"
-            " source_id, payload, created_at, updated_at)"
-            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?)"
+            " source_id, payload, created_at, updated_at,"
+            " pinned, disabled, flagged, confidence)"
+            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
             " ON CONFLICT(id) DO UPDATE SET project_id=excluded.project_id,"
             " category=excluded.category, state=excluded.state,"
             " verification_state=excluded.verification_state,"
             " origin_class=excluded.origin_class,"
             " dedupe_key=excluded.dedupe_key,"
             " signature_key=excluded.signature_key,"
-            " payload=excluded.payload, updated_at=excluded.updated_at",
+            " payload=excluded.payload, updated_at=excluded.updated_at,"
+            # created_at column mirrors the payload (ranking decay /
+            # tie-break read it from the column now); previously an
+            # update that changed payload created_at left the column
+            # stale.
+            " created_at=excluded.created_at,"
+            " pinned=excluded.pinned, disabled=excluded.disabled,"
+            " flagged=excluded.flagged, confidence=excluded.confidence",
             (entry.id, entry.project_id, entry.category, entry.state,
              entry.verification_state, entry.origin_class,
              dedupe_key, signature_key, entry.source_id,
              _canonical(entry.to_dict()), entry.created_at,
-             entry.updated_at))
+             entry.updated_at,
+             1 if entry.pinned else 0,
+             1 if entry.disabled else 0,
+             1 if entry.flagged else 0,
+             _confidence_value(entry.confidence)))
+        # Keep the derived token index in the same transaction.
+        self._index_tokens_locked(entry.id, _entry_token_map(entry))
 
     def _row_entry(self, row: sqlite3.Row) -> DevMemoryEntry:
         return DevMemoryEntry.from_dict(json.loads(row["payload"]))
@@ -516,28 +722,55 @@ class DeveloperMemoryStore:
                      state: Optional[str] = None,
                      category: Optional[str] = None,
                      include_deleted: bool = False,
-                     limit: int = 200) -> list:
-        query = "SELECT payload FROM dev_entries WHERE 1=1"
+                     limit: Optional[int] = 200,
+                     offset: int = 0) -> PagedList:
+        """List entries newest-first with explicit pagination.
+
+        ``limit`` defaults to 200; pass ``limit=None`` for all
+        matching entries.  There is no hidden cap (the old silent
+        1,000-row ceiling is gone): the returned :class:`PagedList`
+        carries ``total``/``truncated``/``next_offset``.  Ordering is
+        ``created_at DESC, id ASC`` so pages are stable.
+        """
+        where = " WHERE 1=1"
         args: list = []
         if project_id:
-            query += " AND project_id = ?"
+            where += " AND project_id = ?"
             args.append(project_id)
         if state:
-            query += " AND state = ?"
+            where += " AND state = ?"
             args.append(state)
         elif not include_deleted:
-            query += " AND state != 'deleted'"
+            where += " AND state != 'deleted'"
         if category:
-            query += " AND category = ?"
+            where += " AND category = ?"
             args.append(category)
-        query += " ORDER BY created_at DESC LIMIT ?"
-        args.append(max(1, min(int(limit), 1000)))
+        page_limit = None if limit is None else max(0, int(limit))
+        page_offset = max(0, int(offset))
+        query = ("SELECT payload FROM dev_entries" + where
+                 + " ORDER BY created_at DESC, id ASC LIMIT ? OFFSET ?")
         with self._lock:
-            return [self._row_entry(r)
-                    for r in self._conn.execute(query, args)]
+            total = self._conn.execute(
+                "SELECT COUNT(*) FROM dev_entries" + where,
+                args).fetchone()[0]
+            rows = self._conn.execute(
+                query,
+                args + [-1 if page_limit is None else page_limit,
+                        page_offset]).fetchall()
+        result = PagedList(self._row_entry(r) for r in rows)
+        result.total = int(total)
+        result.limit = page_limit
+        result.offset = page_offset
+        result.truncated = page_offset + len(result) < result.total
+        result.next_offset = (page_offset + len(result)
+                              if result.truncated and result else None)
+        return result
 
-    def review_queue(self, project_id: Optional[str] = None) -> list:
-        return self.list_entries(project_id, state="quarantined")
+    def review_queue(self, project_id: Optional[str] = None, *,
+                     limit: Optional[int] = 200,
+                     offset: int = 0) -> PagedList:
+        return self.list_entries(project_id, state="quarantined",
+                                 limit=limit, offset=offset)
 
     def approve(self, entry_id: str, *, actor: str = "user") -> DevMemoryEntry:
         """Reviewer approval: quarantined -> active.  Guardrail-flagged
@@ -620,13 +853,28 @@ class DeveloperMemoryStore:
             self._conn.commit()
             return entry
 
-    def audit_log(self, limit: int = 200) -> list:
+    def audit_log(self, limit: Optional[int] = 200,
+                  offset: int = 0) -> PagedList:
+        """Audit rows newest-first; explicit pagination, no hidden cap
+        (see :meth:`list_entries`)."""
+        page_limit = None if limit is None else max(0, int(limit))
+        page_offset = max(0, int(offset))
         with self._lock:
+            total = self._conn.execute(
+                "SELECT COUNT(*) FROM dev_audit").fetchone()[0]
             rows = self._conn.execute(
                 "SELECT seq, entry_id, actor, action, detail, created_at"
-                " FROM dev_audit ORDER BY seq DESC LIMIT ?",
-                (max(1, min(int(limit), 1000)),)).fetchall()
-            return [dict(r) for r in rows]
+                " FROM dev_audit ORDER BY seq DESC LIMIT ? OFFSET ?",
+                (-1 if page_limit is None else page_limit,
+                 page_offset)).fetchall()
+        result = PagedList(dict(r) for r in rows)
+        result.total = int(total)
+        result.limit = page_limit
+        result.offset = page_offset
+        result.truncated = page_offset + len(result) < result.total
+        result.next_offset = (page_offset + len(result)
+                              if result.truncated and result else None)
+        return result
 
     def inventory(self, project_id: Optional[str] = None) -> dict:
         """Kai-visible inventory: counts by state/category."""
@@ -651,82 +899,257 @@ class DeveloperMemoryStore:
     def retrieve(self, project_id: str, *, task: str = "",
                  error_text: str = "", files: Sequence[str] = (),
                  categories: Optional[Sequence[str]] = None,
-                 limit: int = 5, max_chars: int = 6000,
-                 now: Optional[_dt.datetime] = None) -> list:
+                 limit: int = 5, offset: int = 0,
+                 max_chars: int = 6000,
+                 now: Optional[_dt.datetime] = None) -> PagedList:
         """Planning-time retrieval: ranked, budgeted, cited lessons.
 
         Only retrievable entries (active + verified/user-decision, not
-        disabled/flagged) are ever returned.  Ranking: signature/error
-        token overlap (highest), task overlap, file overlap, category
-        match, confidence, pin bonus, recency decay.  Returns a list
-        of dicts {entry, score, reasons, citation}.
+        disabled/flagged -- quarantined, superseded, deleted, flagged
+        and hypothesis entries are excluded in SQL) are ever returned.
+        Ranking is unchanged from the pre-index implementation:
+        signature token overlap x3, error-token overlap x2 (additional),
+        body/topic overlap x1, file match +2, pin +1.5, plus
+        confidence, all scaled by recency decay exp(-age_days/180);
+        ties break on ``created_at`` ascending.  An entry needs at
+        least one relevance signal (overlap, file match, or pinned).
+
+        Pagination is explicit: ``limit`` (default 5) and ``offset``
+        (default 0) page over the full ranked result set -- there is
+        no candidate cap.  ``max_chars`` (default 6000) budgets the
+        rendered lessons in the page; the first lesson of a page is
+        always included even if it alone exceeds the budget.  The
+        returned :class:`PagedList` of dicts
+        ``{entry, score, reasons, citation, rendered}`` carries
+        ``total``/``truncated``/``next_offset`` so a cut page (by
+        limit or budget) is never silent; pass ``next_offset`` as
+        ``offset`` for the following page.  See :meth:`retrieve_page`
+        for the same data as a plain dict.
         """
+        return self._retrieve_locked(
+            project_id, task=task, error_text=error_text, files=files,
+            categories=categories, limit=limit, offset=offset,
+            max_chars=max_chars, now=now)
+
+    def retrieve_page(self, project_id: str, *, task: str = "",
+                      error_text: str = "",
+                      files: Sequence[str] = (),
+                      categories: Optional[Sequence[str]] = None,
+                      limit: int = 5, offset: int = 0,
+                      max_chars: int = 6000,
+                      now: Optional[_dt.datetime] = None) -> dict:
+        """Dict form of :meth:`retrieve`:
+        ``{results, total, truncated, limit, offset, next_offset}``."""
+        results = self.retrieve(
+            project_id, task=task, error_text=error_text, files=files,
+            categories=categories, limit=limit, offset=offset,
+            max_chars=max_chars, now=now)
+        return {"results": results, "total": results.total,
+                "truncated": results.truncated,
+                "limit": results.limit, "offset": results.offset,
+                "next_offset": results.next_offset}
+
+    def _retrieve_locked(self, project_id: str, *, task: str,
+                         error_text: str, files: Sequence[str],
+                         categories: Optional[Sequence[str]],
+                         limit: int, offset: int, max_chars: int,
+                         now: Optional[_dt.datetime]) -> PagedList:
         query_tokens = _tokens(task) | _tokens(error_text)
         error_tokens = _tokens(error_text)
         file_tokens = set()
         for name in files or ():
             file_tokens |= _tokens(name)
             file_tokens.add(str(name).lower())
-        candidates = [e for e in self.list_entries(project_id, limit=1000)
-                      if e.is_retrievable
-                      and (not categories or e.category in categories)]
-        scored = []
+        page_limit = max(0, int(limit))
+        page_offset = max(0, int(offset))
+        category_list = list(categories) if categories else []
         moment = now or _dt.datetime.now(_dt.timezone.utc)
-        for entry in candidates:
-            reasons: list = []
-            score = 0.0
-            sig_tokens = _tokens(entry.recognition_signature) \
-                | _tokens(" ".join(entry.tags))
-            overlap = sig_tokens & query_tokens
-            if overlap:
-                score += 3.0 * len(overlap)
-                reasons.append("signature:%s" % ",".join(sorted(overlap)[:5]))
-            err_overlap = sig_tokens & error_tokens
-            if err_overlap:
-                score += 2.0 * len(err_overlap)
-                reasons.append("error-match")
-            body_tokens = _tokens(entry.title) | _tokens(entry.root_cause) \
-                | _tokens(entry.fix) | _tokens(entry.body)
-            body_overlap = body_tokens & query_tokens
-            if body_overlap:
-                score += 1.0 * len(body_overlap)
-                reasons.append("topic:%s"
-                               % ",".join(sorted(body_overlap)[:5]))
-            entry_files = {str(f).lower() for f in entry.files}
-            if entry_files & file_tokens:
-                score += 2.0
-                reasons.append("file-match")
-            if entry.pinned:
-                score += 1.5
-                reasons.append("pinned")
-            score += float(entry.confidence or 0.0)
+        with self._lock:
+            # Candidate selection in SQL: token-index joins yield the
+            # exact overlap counts the old Python scan computed
+            # (token rows are deduplicated by PK, and each query-token
+            # join matches at most one row, so counts are set-
+            # intersection sizes).  Pinned retrievable entries are
+            # candidates even with no overlap (pin is a relevance
+            # signal).  Query tokens go through a temp table so an
+            # arbitrarily long task/error text cannot hit SQLite's
+            # bound-parameter limit; the store lock makes the shared
+            # temp table safe.
+            self._conn.execute(
+                "CREATE TEMP TABLE IF NOT EXISTS _dev_query_tokens"
+                "(kind TEXT NOT NULL, token TEXT NOT NULL,"
+                " PRIMARY KEY (kind, token))")
+            self._conn.execute("DELETE FROM _dev_query_tokens")
             try:
-                created = _dt.datetime.fromisoformat(entry.created_at)
-                if created.tzinfo is None:
-                    created = created.replace(tzinfo=_dt.timezone.utc)
-                age_days = max(0.0, (moment - created).total_seconds()
-                               / 86400.0)
-                score *= math.exp(-age_days / 180.0)  # gentle decay
-            except ValueError:
-                pass
-            if score <= float(entry.confidence or 0.0) and not reasons:
-                continue  # no relevance signal at all
-            scored.append((score, entry, reasons))
-        scored.sort(key=lambda item: (-item[0], item[1].created_at))
-        results: list = []
-        used = 0
-        for score, entry, reasons in scored[:max(0, int(limit))]:
-            rendered = render_lesson(entry)
-            if used + len(rendered) > max_chars and results:
-                break
-            used += len(rendered)
-            results.append({
-                "entry": entry, "score": round(score, 3),
-                "reasons": reasons,
-                "citation": "devmem:%s" % entry.id[:12],
-                "rendered": rendered,
-            })
-        return results
+                self._conn.executemany(
+                    "INSERT OR IGNORE INTO _dev_query_tokens"
+                    "(kind, token) VALUES(?,?)",
+                    [("q", t) for t in query_tokens]
+                    + [("e", t) for t in error_tokens]
+                    + [("f", t) for t in file_tokens])
+                # One UNION ALL branch per token kind so each branch
+                # seeks the (kind, token, entry_id) covering index;
+                # a single OR-join over the token table scans it.
+                # CROSS JOIN pins the join order (aggregated
+                # candidates outer, entry lookup by PK) -- otherwise
+                # the planner scans every active entry in the project.
+                def retrievable(prefix: str) -> str:
+                    return (
+                        prefix + "state = 'active' AND "
+                        + prefix + "disabled = 0 AND "
+                        + prefix + "flagged = 0 AND ("
+                        + prefix + "verification_state = 'verified'"
+                        " OR " + prefix
+                        + "origin_class = 'user_decision')")
+                category_clause = ""
+                category_clause_e = ""
+                category_args: list = []
+                if category_list:
+                    marks = ",".join("?" * len(category_list))
+                    category_clause = " AND category IN (%s)" % marks
+                    category_clause_e = \
+                        " AND e.category IN (%s)" % marks
+                    category_args = list(category_list)
+                rows = self._conn.execute(
+                    "WITH matched AS ("
+                    " SELECT entry_id, 1 AS sig_n,"
+                    "  CASE WHEN token IN (SELECT token"
+                    "    FROM _dev_query_tokens WHERE kind = 'e')"
+                    "   THEN 1 ELSE 0 END AS err_n,"
+                    "  0 AS body_n, 0 AS file_match"
+                    " FROM dev_entry_tokens WHERE kind = 'sig'"
+                    "  AND token IN (SELECT token"
+                    "    FROM _dev_query_tokens WHERE kind = 'q')"
+                    " UNION ALL"
+                    " SELECT entry_id, 0, 0, 1, 0 FROM dev_entry_tokens"
+                    " WHERE kind = 'body'"
+                    "  AND token IN (SELECT token"
+                    "    FROM _dev_query_tokens WHERE kind = 'q')"
+                    " UNION ALL"
+                    " SELECT entry_id, 0, 0, 0, 1 FROM dev_entry_tokens"
+                    " WHERE kind = 'file'"
+                    "  AND token IN (SELECT token"
+                    "    FROM _dev_query_tokens WHERE kind = 'f')"
+                    " UNION ALL"
+                    " SELECT id, 0, 0, 0, 0 FROM dev_entries"
+                    " WHERE project_id = ? AND pinned = 1 AND "
+                    + retrievable("") + category_clause +
+                    "), agg AS ("
+                    " SELECT entry_id, SUM(sig_n) AS sig_n,"
+                    "  SUM(err_n) AS err_n, SUM(body_n) AS body_n,"
+                    "  MAX(file_match) AS file_match"
+                    " FROM matched GROUP BY entry_id)"
+                    " SELECT e.id AS id, e.created_at AS created_at,"
+                    " e.pinned AS pinned, e.confidence AS confidence,"
+                    " agg.sig_n AS sig_n, agg.err_n AS err_n,"
+                    " agg.body_n AS body_n,"
+                    " agg.file_match AS file_match"
+                    " FROM agg CROSS JOIN dev_entries e"
+                    "   ON e.id = agg.entry_id"
+                    " WHERE e.project_id = ? AND "
+                    + retrievable("e.") + category_clause_e,
+                    [project_id] + category_args
+                    + [project_id] + category_args).fetchall()
+            finally:
+                self._conn.execute("DELETE FROM _dev_query_tokens")
+            # Exact ranking arithmetic over candidates only, in the
+            # same addition order as the pre-index implementation.
+            scored = []
+            for row in rows:
+                sig_n = int(row["sig_n"])
+                err_n = int(row["err_n"])
+                body_n = int(row["body_n"])
+                file_match = bool(row["file_match"])
+                pinned = bool(row["pinned"])
+                confidence = _confidence_value(row["confidence"])
+                score = 0.0
+                if sig_n:
+                    score += 3.0 * sig_n
+                if err_n:
+                    score += 2.0 * err_n
+                if body_n:
+                    score += 1.0 * body_n
+                if file_match:
+                    score += 2.0
+                if pinned:
+                    score += 1.5
+                score += confidence
+                try:
+                    created = _dt.datetime.fromisoformat(
+                        row["created_at"])
+                    if created.tzinfo is None:
+                        created = created.replace(
+                            tzinfo=_dt.timezone.utc)
+                    age_days = max(
+                        0.0, (moment - created).total_seconds()
+                        / 86400.0)
+                    score *= math.exp(-age_days / 180.0)
+                except (ValueError, TypeError):
+                    pass
+                has_signal = bool(sig_n or err_n or body_n
+                                  or file_match or pinned)
+                if score <= confidence and not has_signal:
+                    continue  # no relevance signal at all
+                scored.append((score, row["created_at"], row["id"]))
+            scored.sort(key=lambda item: (-item[0], item[1]))
+            total = len(scored)
+            results = PagedList()
+            used = 0
+            index = page_offset
+            while index < total and len(results) < page_limit:
+                score, _created_at, entry_id = scored[index]
+                index += 1
+                entry = self._fetch(entry_id)
+                # Defence in depth: re-check the quarantine gate on
+                # the authoritative payload before surfacing a lesson
+                # (covers any derived-column/payload divergence).
+                if entry is None or not entry.is_retrievable \
+                        or entry.project_id != project_id \
+                        or (category_list
+                            and entry.category not in category_list):
+                    continue
+                rendered = render_lesson(entry)
+                if used + len(rendered) > max_chars and results:
+                    index -= 1  # budget cut: this lesson starts the
+                    break       # next page, and truncated says so
+                used += len(rendered)
+                results.append({
+                    "entry": entry, "score": round(score, 3),
+                    "reasons": self._reasons(
+                        entry, query_tokens, error_tokens, file_tokens),
+                    "citation": "devmem:%s" % entry.id[:12],
+                    "rendered": rendered,
+                })
+            results.total = total
+            results.limit = page_limit
+            results.offset = page_offset
+            results.truncated = index < total
+            results.next_offset = index if results.truncated \
+                and results else None
+            return results
+
+    @staticmethod
+    def _reasons(entry: DevMemoryEntry, query_tokens: set,
+                 error_tokens: set, file_tokens: set) -> list:
+        """Reason strings, recomputed from the payload exactly as the
+        pre-index implementation built them (page entries only)."""
+        token_map = _entry_token_map(entry)
+        reasons: list = []
+        overlap = token_map["sig"] & query_tokens
+        if overlap:
+            reasons.append("signature:%s"
+                           % ",".join(sorted(overlap)[:5]))
+        if token_map["sig"] & error_tokens:
+            reasons.append("error-match")
+        body_overlap = token_map["body"] & query_tokens
+        if body_overlap:
+            reasons.append("topic:%s"
+                           % ",".join(sorted(body_overlap)[:5]))
+        if token_map["file"] & file_tokens:
+            reasons.append("file-match")
+        if entry.pinned:
+            reasons.append("pinned")
+        return reasons
 
     # -- retention / export / import -------------------------------------------
     def prune(self, *, older_than_days: float, dry_run: bool = True,
@@ -740,7 +1163,9 @@ class DeveloperMemoryStore:
         cutoff = _dt.datetime.now(_dt.timezone.utc) \
             - _dt.timedelta(days=float(older_than_days))
         victims = []
-        for entry in self.list_entries(limit=1000):
+        # All entries, no cap: pruning must not silently skip rows
+        # beyond an arbitrary ceiling.
+        for entry in self.list_entries(limit=None):
             if entry.pinned or entry.state == "deleted":
                 continue
             if entry.state == "active" \
@@ -763,11 +1188,14 @@ class DeveloperMemoryStore:
                 "ids": [e.id for e in victims]}
 
     def export_json(self, project_id: Optional[str] = None) -> str:
+        # All entries, no cap; total/truncated state that explicitly.
         entries = self.list_entries(project_id, include_deleted=False,
-                                    limit=1000)
+                                    limit=None)
         return json.dumps({
             "schema_version": SCHEMA_VERSION,
             "exported_at": _now(),
+            "total": entries.total,
+            "truncated": entries.truncated,
             "entries": [e.to_dict() for e in entries],
         }, indent=2, sort_keys=True)
 
@@ -1012,7 +1440,8 @@ def render_lessons_context(results: Sequence[Mapping[str, Any]]) -> str:
 __all__ = [
     "SCHEMA_VERSION", "CATEGORIES", "ORIGIN_CLASSES", "STATES",
     "VERIFICATION_STATES", "DevMemoryError", "DevMemoryEntry",
-    "DeveloperMemoryStore", "postmortem_from_failure_record",
+    "DeveloperMemoryStore", "PagedList",
+    "postmortem_from_failure_record",
     "draft_postmortem", "render_lesson", "render_lessons_context",
     "scan_control_weakening",
 ]

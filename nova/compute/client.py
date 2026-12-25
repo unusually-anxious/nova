@@ -205,7 +205,7 @@ class SubprocessAgentClient(_BaseClient):
                  token_env: str = "NOVA_AGENT_TOKEN",
                  agent_token: Optional[str] = None,
                  shell_enabled: bool = False,
-                 tier: IsolationTier = IsolationTier.VM,
+                 tier: IsolationTier = IsolationTier.NONE,
                  egress_allowlist=(), audit_path=None,
                  python_executable: Optional[str] = None,
                  env_extra: Optional[dict] = None, **kw) -> None:

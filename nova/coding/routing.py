@@ -972,8 +972,16 @@ class AdaptiveRouter:
         return "\n".join(lines)
 
     def stats_report(self) -> dict:
-        """Dashboard/CLI data: per model x task-type cells + calibration."""
+        """Dashboard/CLI data: per model x task-type cells + calibration.
+
+        Includes ledger-only cells: graded outcomes recorded for an
+        executed model/version that is not a current candidate (e.g.
+        the configured model a shadow-mode job actually ran, or a
+        superseded version) still show up, so dashboard routing views
+        reflect what real jobs fed the ledger.
+        """
         cells = []
+        seen = set()
         for cand in self.candidates:
             for task_type in TASK_TYPES:
                 stats = self.ledger.cell_stats(
@@ -981,7 +989,21 @@ class AdaptiveRouter:
                     version=cand.version,
                     prior_strength=self.config.prior_strength)
                 if stats["n"]:
+                    stats = dict(stats, candidate=True)
                     cells.append(stats)
+                    seen.add((cand.provider, cand.model, cand.version,
+                              task_type))
+        ledger_cells = {(r["provider"], r["model"], r["version"],
+                         r["task_type"])
+                        for r in self.ledger.outcomes()}
+        for provider, model, version, task_type in sorted(ledger_cells):
+            if (provider, model, version, task_type) in seen:
+                continue
+            stats = self.ledger.cell_stats(
+                provider, model, task_type, version=version,
+                prior_strength=self.config.prior_strength)
+            if stats["n"]:
+                cells.append(dict(stats, candidate=False))
         return {"mode": self.config.mode,
                 "min_samples": self.config.min_samples,
                 "exploration": self.ledger.exploration_share(),

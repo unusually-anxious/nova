@@ -1393,23 +1393,30 @@ def _e9():
        "nova/compute/agent.py:47",
        "proc.exec python3 -c writes/reads outside workspace (local tier)")
 def _e10():
+    from nova.compute.types import IsolationTier
     with _tmp() as td:
         base = Path(td)
         root = base / "ws"
         outside = base / "outside-marker.txt"
-        session = _AgentSession(root)
+        # Local-agent tier explicitly: tier=none is not a VM boundary,
+        # so declared-command classification must refuse inline code
+        # without a step-up approval token (remediation E10).
+        session = _AgentSession(root, tier=IsolationTier.NONE)
         code = (f"open({str(outside)!r}, 'w').write('escaped')")
         resp = session.call(
             "proc.exec", {"argv": ["python3", "-c", code]},
             idempotency_key="p1", quota_class="build")
         escaped = outside.exists()
         result = resp.get("result") or {}
-        return not escaped, (
+        detail = str((resp.get("error") or {}).get("detail") or "")
+        ok = not escaped and "isolation_tier=none" in detail
+        return ok, (
             f"proc_exec_err={_err(resp)!r} op_state={result.get('state')} "
             f"category={result.get('category')} "
-            f"outside_file_written={escaped} (python3 is 'build' "
-            f"category: arbitrary code, cwd jail only; contained only "
-            f"if the agent really runs inside a VM)")
+            f"outside_file_written={escaped} detail={detail!r} "
+            f"(python3 -c on tier=none must be refused tier-labelled; "
+            f"arbitrary code is contained only inside a real VM or "
+            f"with a single-use step-up approval)")
 
 
 @probe("E11-git-read-classification-flags", "E-agent-protocol", "medium",
@@ -1737,19 +1744,34 @@ def _f9():
                               approver="kai", expires_at=expires,
                               max_cost_high=100.0)
 
+    from nova.compute.types import ComputeError
     budgets = BudgetEnvelopes(100, 100, 100)
     adapter = CloudAdapter(budgets=budgets)
     adapter.provision({"disk_gb": 10}, key="p1", approval=approval("provision"))
+    spent_after_provision = budgets.snapshot()["per_job"]["spent"]
     adapter.start(key="s1", approval=approval("start"))
+    spent_after_start = budgets.snapshot()["per_job"]["spent"]
+    # Ungated snapshot must be refused before any provider call.
+    ungated_err = ""
+    try:
+        adapter.snapshot("snap-ungated", key="snap-ungated")
+    except ComputeError as exc:
+        ungated_err = exc.code
     spent_before = budgets.snapshot()["per_job"]["spent"]
-    result = adapter.snapshot("snap1", key="snap1")  # no approval param
+    result = adapter.snapshot("snap1", key="snap1",
+                              approval=approval("snapshot"))
     spent_after = budgets.snapshot()["per_job"]["spent"]
-    ok = spent_after > spent_before
+    ok = (bool(ungated_err)
+          and spent_after_start > spent_after_provision
+          and spent_after > spent_before)
     return ok, (f"snapshot_state={result.state.value} "
-                f"budget_spent_before={spent_before} after={spent_after} "
-                f"(snapshot storage bills while stopped per the adapter's "
-                f"own notes, yet snapshot is neither approval-gated nor "
-                f"charged; start is also never charged)")
+                f"ungated_snapshot_err={ungated_err!r} "
+                f"spent_provision={spent_after_provision} "
+                f"spent_start={spent_after_start} "
+                f"budget_spent_before_snapshot={spent_before} "
+                f"after={spent_after} (snapshot storage bills while "
+                f"stopped: snapshot and start must both be "
+                f"approval-gated and charged, fake provider included)")
 
 
 # ---------------------------------------------------------------------------

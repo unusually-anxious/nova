@@ -291,7 +291,9 @@ def test_cloud_success_with_approval_and_budget_charge():
     with pytest.raises(ComputeError) as exc:     # pause genuinely absent
         adapter.pause("pause")
     assert exc.value.code == "CAPABILITY_ABSENT"
-    snap = adapter.snapshot("pre-job", "snap")
+    with pytest.raises(ComputeError):           # snapshot: billable (F9)
+        adapter.snapshot("pre-job", "snap-ungated")
+    snap = adapter.snapshot("pre-job", "snap", approval("snapshot", SPEC))
     adapter.restore(snap.snapshot_id, "r1")      # same size: no approval
     bigger = {**SPEC, "disk_gb": 80}
     with pytest.raises(ComputeError):           # restore-larger: billable
@@ -309,7 +311,10 @@ def test_cloud_success_with_approval_and_budget_charge():
         approval("migration", current), spec=current)
     assert estimate.price_source == "fake-unverified"
     adapter.stop("stop")
-    adapter.destroy(keep_volume=True, key="d")
+    with pytest.raises(ComputeError):           # retained volume bills
+        adapter.destroy(keep_volume=True, key="d-ungated")
+    adapter.destroy(keep_volume=True, key="d",
+                    approval=approval("destroy", current))
     assert adapter.provider.orphaned_resources()["volumes"]
 
 

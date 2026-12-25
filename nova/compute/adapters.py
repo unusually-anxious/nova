@@ -322,13 +322,13 @@ class BackendAdapter(abc.ABC):
         if replay is not None:
             return replay
         spec = _merged_spec(spec)
-        self._precondition("provision", spec, approval)
         if self.state is not LifecycleState.ABSENT:
             raise ComputeError(
                 "ILLEGAL_TRANSITION",
                 f"provision from {self.state.value}; already provisioned "
                 "(repeat with the original key for the same instance)",
                 op_state=self.state.value)
+        self._precondition("provision", spec, approval)
         self._transition(LifecycleState.PROVISIONING, "provision", actor)
         try:
             data = self._do_provision(spec) or {}
@@ -349,8 +349,14 @@ class BackendAdapter(abc.ABC):
         if replay is not None:
             return replay
         if self.state is LifecycleState.RUNNING:
+            # No-op: no new billable operation, so no gate/charge.
             return self._idem_store("start", key, self._result(
                 "start", key, "already running; no-op"))
+        if self.state is not LifecycleState.STOPPED:
+            raise ComputeError(
+                "ILLEGAL_TRANSITION",
+                f"start from {self.state.value} is not a legal "
+                "lifecycle transition", op_state=self.state.value)
         self._precondition("start", self.spec, approval)
         self._transition(LifecycleState.STARTING, "start", actor)
         try:
@@ -420,6 +426,7 @@ class BackendAdapter(abc.ABC):
                                              data=data))
 
     def snapshot(self, label: str, key: str,
+                 approval: ApprovalRecord | None = None,
                  actor: str = "core") -> OperationResult:
         replay = self._idem_lookup("snapshot", key)
         if replay is not None:
@@ -427,7 +434,14 @@ class BackendAdapter(abc.ABC):
         if not label or not re.fullmatch(r"[A-Za-z0-9._-]+", label):
             raise ComputeError("INVALID_LABEL",
                                "snapshot label must be [A-Za-z0-9._-]+")
-        self._precondition("snapshot", self.spec)
+        if self.state is not LifecycleState.RUNNING:
+            raise ComputeError(
+                "ILLEGAL_TRANSITION",
+                f"snapshot from {self.state.value}; snapshot needs "
+                "running", op_state=self.state.value)
+        # Billable adapters (cloud) gate snapshot storage here;
+        # local adapters ignore the approval (no provider charge).
+        self._precondition("snapshot", self.spec, approval)
         self._transition(LifecycleState.SNAPSHOTTING, "snapshot", actor)
         try:
             snapshot_id = self._do_snapshot(label)
@@ -501,6 +515,13 @@ class BackendAdapter(abc.ABC):
         if self.state is LifecycleState.ABSENT:
             return self._idem_store("destroy", key, self._result(
                 "destroy", key, "already absent; no-op success"))
+        if self.state not in (LifecycleState.STOPPED,
+                              LifecycleState.FAILED,
+                              LifecycleState.QUARANTINED):
+            raise ComputeError(
+                "ILLEGAL_TRANSITION",
+                f"destroy from {self.state.value}; stop first",
+                op_state=self.state.value)
         self._precondition("destroy", self.spec, approval,
                            keep_volume=keep_volume)
         # Direct transition is legal only from stopped/failed/quarantined;
@@ -979,15 +1000,22 @@ class FakeCloudProvider:
 class CloudAdapter(BackendAdapter):
     """Provider-independent cloud adapter.
 
-    Billable actions (provision, start, resize, restore-to-larger,
-    migration) refuse without a valid ApprovalRecord and budget
-    headroom -- checked in _precondition, before any provider call.
+    Billable actions (provision, start, resize, snapshot,
+    restore-to-larger, destroy-keep-volume, migration) refuse
+    without a valid ApprovalRecord and budget headroom -- checked
+    in _precondition, before any provider call -- and are charged
+    to the budget envelopes on success (finding F9: snapshot
+    storage and start were previously ungated/uncharged in the
+    fake provider; the fake now enforces exactly the gate a real
+    provider would).  Stop and destroy-without-volume are never
+    gated: they reduce billing and must always be available.
     Pause is genuinely absent on the fake provider, so it is absent
     from capabilities and refused, not emulated silently.
     """
 
     billable_actions = frozenset(
-        {"provision", "start", "resize", "restore", "migration"})
+        {"provision", "start", "resize", "snapshot", "restore",
+         "destroy", "migration"})
 
     def __init__(self, name: str = "cloud-burst",
                  provider: FakeCloudProvider | None = None,
@@ -1006,6 +1034,7 @@ class CloudAdapter(BackendAdapter):
         self.max_runtime_seconds = max_runtime_seconds
         self._clock = clock or (lambda: datetime.now(timezone.utc))
         self._pending_restore_target: float | None = None
+        self._pending_charge: tuple[str, float] | None = None
         self._provision_key = ""
 
     def describe_capabilities(self) -> Capabilities:
@@ -1051,18 +1080,64 @@ class CloudAdapter(BackendAdapter):
             estimated_at=self._clock().isoformat())
 
     # -- approval + budget gate --------------------------------------------
+    def _storage_estimate(self, spec: dict) -> CostEstimate:
+        """Snapshot/retained-volume storage: bills per day, stopped
+        or not.  Charged range is one hour (low) to one day (high)
+        of storage; retention beyond that is ongoing billing the
+        caller must re-authorise, not a silent free tail."""
+        per_day = round(float(spec["disk_gb"]) * 0.001, 4)
+        return CostEstimate(
+            round(per_day / 24.0, 6), max(per_day, round(per_day / 24.0, 6)),
+            assumptions=(
+                f"storage ~{per_day:.4f}/day for "
+                f"{float(spec['disk_gb'])}GB (fake-unverified rate)",
+                "snapshot/volume storage bills while stopped and "
+                "after destroy-keep-volume",
+                "charged high = one day of storage; longer retention "
+                "continues to bill at the provider"),
+            price_source="fake-unverified",
+            estimated_at=self._clock().isoformat())
+
     def _gate_billable(self, action: str, spec: dict,
                        approval: ApprovalRecord | None,
                        duration_range: tuple = (1.0, 4.0)) -> CostEstimate:
-        estimate = self.estimate_cost(spec, duration_range)
+        """Approval + budget gate shared by every billable action.
+
+        Fail closed: no approval, a consumed/expired/mismatched
+        approval, no configured budget envelopes, or insufficient
+        headroom all refuse before any provider call.  On success
+        the approval is burned (single-use) and the estimate high
+        is recorded as the pending charge for the _do_* hook.
+        """
+        if action in ("snapshot", "destroy"):
+            estimate = self._storage_estimate(spec)
+        else:
+            estimate = self.estimate_cost(spec, duration_range)
         validate_approval(approval, action, spec=spec, estimate=estimate,
                           now=self._clock())
-        if self.budgets is not None:
-            self.budgets.check_can_spend(estimate.high)
+        if self.budgets is None:
+            raise ComputeError(
+                "BUDGET_EXCEEDED",
+                f"billable action {action!r} refused: no budget "
+                "envelopes configured (fail closed; an uncharged "
+                "billable operation is not permitted)")
+        self.budgets.check_can_spend(estimate.high)
         # Authorised: burn the single-use approval so the same record
-        # cannot provision/start/resize a second time.
+        # cannot provision/start/snapshot a second time.
         consume_approval(approval, now=self._clock())
+        self._pending_charge = (action, estimate.high)
         return estimate
+
+    def _charge_pending(self, action: str, category: str = "compute") -> None:
+        """Charge the gated estimate for ``action`` (post-success)."""
+        pending, self._pending_charge = self._pending_charge, None
+        if pending is None or pending[0] != action:
+            raise ComputeError(
+                "INTERNAL",
+                f"billable action {action!r} reached provider hook "
+                "without a gated pending charge (fail closed)")
+        if self.budgets is not None:
+            self.budgets.charge(pending[1], category=category)
 
     def _precondition(self, op: str, spec: dict | None = None,
                       approval: ApprovalRecord | None = None,
@@ -1078,6 +1153,10 @@ class CloudAdapter(BackendAdapter):
             self._gate_billable("start", _merged_spec(spec), approval)
         elif op == "resize":
             self._gate_billable("resize", _merged_spec(spec), approval)
+        elif op == "snapshot":
+            # Snapshot storage bills (incl. while stopped): gated
+            # and charged like every other billable action (F9).
+            self._gate_billable("snapshot", _merged_spec(spec), approval)
         elif op == "restore":
             target = kwargs.get("target_disk_gb")
             current = float((self.spec or {}).get("disk_gb", 0))
@@ -1088,7 +1167,14 @@ class CloudAdapter(BackendAdapter):
                     "restore",
                     _merged_spec({**(self.spec or {}),
                                   "disk_gb": target}), approval)
-        # stop/snapshot/destroy/same-size restore: not billable here.
+        elif op == "destroy":
+            if kwargs.get("keep_volume"):
+                # Retained volume storage keeps billing after the
+                # instance is gone: gated + charged.  Destroying
+                # the volume too stops billing and is never gated.
+                self._gate_billable("destroy", _merged_spec(spec), approval)
+        # stop / same-size restore / destroy-without-volume: these
+        # reduce or do not increase billing; never gated.
 
     def authorize_migration(self, approval: ApprovalRecord | None,
                             spec: dict | None = None,
@@ -1098,6 +1184,10 @@ class CloudAdapter(BackendAdapter):
         estimate = self._gate_billable(
             "migration", _merged_spec(spec or self.spec), approval,
             duration_range)
+        # Authorisation only: no provider operation has run, so
+        # nothing is charged yet; the eventual provision/start on
+        # the target is gated and charged in its own right.
+        self._pending_charge = None
         self._audit("migration_authorized",
                     f"estimate high {estimate.high:.2f}")
         return estimate
@@ -1111,14 +1201,9 @@ class CloudAdapter(BackendAdapter):
             max_runtime_seconds=self.max_runtime_seconds)
 
     # -- provider hooks ------------------------------------------------------
-    def _charge(self, spec: dict, category: str) -> None:
-        if self.budgets is not None:
-            self.budgets.charge(self.estimate_cost(spec).high,
-                                category=category)
-
     def _do_provision(self, spec: dict) -> dict:
         record = self.provider.create_instance(spec, self._provision_key)
-        self._charge(spec, "compute")
+        self._charge_pending("provision", "compute")
         return {"instance_id": record["instance_id"],
                 "volume_id": record["volume_id"],
                 "region": self.region,
@@ -1132,6 +1217,7 @@ class CloudAdapter(BackendAdapter):
 
     def _do_start(self) -> dict:
         record = self.provider.start_instance(self.instance_id)
+        self._charge_pending("start", "compute")
         return {"provider_state": record["state"]}
 
     def _do_stop(self) -> dict:
@@ -1142,11 +1228,14 @@ class CloudAdapter(BackendAdapter):
 
     def _do_snapshot(self, label: str) -> str:
         snap = self.provider.snapshot_instance(self.instance_id, label)
+        self._charge_pending("snapshot", "storage")
         return snap["snapshot_id"]
 
     def _do_restore(self, snapshot_id: str) -> dict:
         record = self.provider.restore_snapshot(
             self.instance_id, snapshot_id, self._pending_restore_target)
+        if self._pending_charge is not None:
+            self._charge_pending("restore", "storage")
         if self._pending_restore_target is not None:
             self.spec = {**(self.spec or {}),
                          "disk_gb": self._pending_restore_target}
@@ -1155,12 +1244,15 @@ class CloudAdapter(BackendAdapter):
 
     def _do_resize(self, spec: dict) -> dict:
         record = self.provider.resize_instance(self.instance_id, spec)
-        self._charge(spec, "compute")
+        self._charge_pending("resize", "compute")
         return {"provider_state": record["state"]}
 
     def _do_destroy(self, keep_volume: bool) -> dict:
-        return self.provider.destroy_instance(self.instance_id,
-                                              keep_volume)
+        result = self.provider.destroy_instance(self.instance_id,
+                                                keep_volume)
+        if keep_volume:
+            self._charge_pending("destroy", "storage")
+        return result
 
     def health(self) -> dict:
         base = super().health()
@@ -1251,20 +1343,59 @@ class TermuxAdapter(BackendAdapter):
                 "CAPABILITY_ABSENT",
                 "Termux M1 is control-plane only: no local compute; "
                 "provision/start a remote (home/cloud) backend instead")
-        if self.mode == "M3" and op in ("provision", "start", "resize"):
-            self._cloud._gate_billable(op, _merged_spec(spec), approval)
         if self.mode == "M3" and op in ("pause", "resume"):
             raise ComputeError("CAPABILITY_ABSENT",
                                "cloud delegate does not support pause")
+        if self.mode == "M3":
+            # Every billable cloud action is gated through the
+            # delegate, snapshot/destroy-keep-volume included (F9);
+            # no M3 path reaches a billable op ungated.
+            if op in ("provision", "start", "resize", "snapshot"):
+                self._cloud._gate_billable(op, _merged_spec(spec), approval)
+            elif op == "restore":
+                target = kwargs.get("target_disk_gb")
+                current = float((self.spec or {}).get("disk_gb", 0))
+                if target is not None and float(target) > current:
+                    self._cloud._gate_billable(
+                        "restore",
+                        _merged_spec({**(self.spec or {}),
+                                      "disk_gb": target}), approval)
+            elif op == "destroy" and kwargs.get("keep_volume"):
+                self._cloud._gate_billable(
+                    "destroy", _merged_spec(spec), approval)
+
+    def _charge_m3(self, action: str, category: str = "compute") -> None:
+        if self.mode == "M3":
+            self._cloud._charge_pending(action, category)
 
     def _do_provision(self, spec: dict) -> dict:
+        self._charge_m3("provision")
         return {"mode": self.mode,
                 "detail": ("proot rootfs (in-memory Phase 1 model)"
                            if self.mode == "M2" else
                            "cloud delegate (fake provider)")}
 
+    def _do_start(self) -> dict:
+        self._charge_m3("start")
+        return {}
+
     def _do_snapshot(self, label: str) -> str:
+        self._charge_m3("snapshot", "storage")
         return f"{self.mode.lower()}-{label}"
+
+    def _do_restore(self, snapshot_id: str) -> dict:
+        if self.mode == "M3" and self._cloud._pending_charge is not None:
+            self._charge_m3("restore", "storage")
+        return {}
+
+    def _do_resize(self, spec: dict) -> dict:
+        self._charge_m3("resize")
+        return {}
+
+    def _do_destroy(self, keep_volume: bool) -> dict:
+        if keep_volume:
+            self._charge_m3("destroy", "storage")
+        return {}
 
 
 # --------------------------------------------------------------------------
@@ -1458,8 +1589,13 @@ def conformance_check(adapter: BackendAdapter,
         check("pause_capability_absent", _pause_absent)
 
     def _snapshot() -> str:
-        result = adapter.snapshot("conf-snap", "conf-snapshot")
-        replay = adapter.snapshot("conf-snap", "conf-snapshot")
+        # Snapshot storage is billable on cloud adapters: supply an
+        # approval (local adapters ignore it).  Replay is idempotent
+        # and neither re-gates nor re-charges.
+        result = adapter.snapshot("conf-snap", "conf-snapshot",
+                                  approval("snapshot"))
+        replay = adapter.snapshot("conf-snap", "conf-snapshot",
+                                  approval("snapshot"))
         assert result.snapshot_id == replay.snapshot_id
         assert adapter.state is LifecycleState.RUNNING
         holder["snapshot"] = result.snapshot_id
@@ -1487,9 +1623,12 @@ def conformance_check(adapter: BackendAdapter,
     check("illegal_transition_refused", _illegal)
 
     def _destroy() -> str:
-        adapter.destroy(keep_volume=True, key="conf-destroy")
+        # keep_volume retains billable storage on cloud adapters.
+        adapter.destroy(keep_volume=True, key="conf-destroy",
+                        approval=approval("destroy"))
         assert adapter.state is LifecycleState.ABSENT
-        adapter.destroy(keep_volume=True, key="conf-destroy-again")
+        adapter.destroy(keep_volume=True, key="conf-destroy-again",
+                        approval=approval("destroy"))
         return "destroyed; repeat after absent succeeds"
     check("destroy_idempotent", _destroy)
 

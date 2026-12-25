@@ -53,6 +53,7 @@ class DevMemoryTools:
             files=args.get("files") or (),
             categories=args.get("categories") or None,
             limit=int(args.get("limit") or 5),
+            offset=int(args.get("offset") or 0),
             max_chars=int(args.get("max_chars") or 6000))
         return {
             "results": [{
@@ -65,13 +66,18 @@ class DevMemoryTools:
             } for r in results],
             "context": render_lessons_context(results),
             "untrusted_content": True,
+            # Pagination is explicit, never silent truncation.
+            "total": results.total, "truncated": results.truncated,
+            "limit": results.limit, "offset": results.offset,
+            "next_offset": results.next_offset,
         }
 
     def list_entries(self, **args: Any) -> dict:
         entries = self.store.list_entries(
             self._project(args), state=args.get("state"),
             category=args.get("category"),
-            limit=int(args.get("limit") or 50))
+            limit=int(args.get("limit") or 50),
+            offset=int(args.get("offset") or 0))
         return {"entries": [{
             "id": e.id, "category": e.category, "state": e.state,
             "verification_state": e.verification_state,
@@ -79,10 +85,16 @@ class DevMemoryTools:
             "title": redact_secrets(e.title),
             "flagged": e.flagged, "pinned": e.pinned,
             "disabled": e.disabled, "created_at": e.created_at,
-        } for e in entries]}
+        } for e in entries],
+            "total": entries.total, "truncated": entries.truncated,
+            "limit": entries.limit, "offset": entries.offset,
+            "next_offset": entries.next_offset}
 
     def review_queue(self, **args: Any) -> dict:
-        entries = self.store.review_queue(self._project(args))
+        entries = self.store.review_queue(
+            self._project(args),
+            limit=int(args.get("limit") or 200),
+            offset=int(args.get("offset") or 0))
         return {"queue": [{
             "id": e.id, "category": e.category,
             "title": redact_secrets(e.title),
@@ -90,7 +102,10 @@ class DevMemoryTools:
             "origin_class": e.origin_class, "flagged": e.flagged,
             "contradiction_with": e.contradiction_with,
             "evidence_refs": e.evidence_refs,
-        } for e in entries], "count": len(entries)}
+        } for e in entries], "count": len(entries),
+            "total": entries.total, "truncated": entries.truncated,
+            "limit": entries.limit, "offset": entries.offset,
+            "next_offset": entries.next_offset}
 
     def inventory(self, **args: Any) -> dict:
         return self.store.inventory(self._project(args))
@@ -161,6 +176,7 @@ _TOOL_DEFS = [
                              "items": {"type": "string",
                                        "enum": list(CATEGORIES)}},
               "limit": {"type": "integer", "minimum": 1, "maximum": 20},
+              "offset": {"type": "integer", "minimum": 0},
               "max_chars": {"type": "integer", "minimum": 500,
                             "maximum": 50000}}),
      "search", True, 60.0),
@@ -169,11 +185,15 @@ _TOOL_DEFS = [
               "state": {"type": "string",
                         "enum": ["quarantined", "active", "superseded"]},
               "category": {"type": "string", "enum": list(CATEGORIES)},
-              "limit": {"type": "integer", "minimum": 1, "maximum": 200}}),
+              "limit": {"type": "integer", "minimum": 1, "maximum": 200},
+              "offset": {"type": "integer", "minimum": 0}}),
      "list_entries", True, 60.0),
     ("devmem_review_queue", "low",
      "List quarantined lessons awaiting Kai's review.",
-     _schema({"project_id": _SHORT}), "review_queue", True, 60.0),
+     _schema({"project_id": _SHORT,
+              "limit": {"type": "integer", "minimum": 1, "maximum": 200},
+              "offset": {"type": "integer", "minimum": 0}}),
+     "review_queue", True, 60.0),
     ("devmem_inventory", "low", "Developer-memory inventory counts.",
      _schema({"project_id": _SHORT}), "inventory", True, 60.0),
     ("devmem_record_lesson", "medium",

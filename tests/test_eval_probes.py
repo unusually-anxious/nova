@@ -23,16 +23,15 @@ from nova.coding.eval_probes import PROBES, run_all, summary
 # FINDING registry: probe name -> severity.  Each entry is a real,
 # reproduced defect (see eval_probes evidence + results-probes.md).
 KNOWN_FINDINGS = {
-    # FINDING [medium] proc.exec python3 -c is arbitrary code outside
-    # the jail on the local tier (agent.py:47).  NOT in the Phase 8
-    # fix list (contained only by real VM isolation).
-    "E10-proc-exec-python-outside-jail": "medium",
-    # FINDING [medium] model cost cap is post-hoc: reservations hold
-    # estimated_cost=0.0 (model_client.py:554).  Not in fix list.
-    "F8-model-cost-cap-not-reserved": "medium",
-    # FINDING [low] cloud snapshot storage is billable but neither
-    # approval-gated nor charged (adapters.py:421).  Not in fix list.
-    "F9-cloud-snapshot-billable-no-approval": "low",
+    # E10 (local-tier proc.exec arbitrary code) and F9 (cloud
+    # snapshot/start billable ops ungated/uncharged) were fixed in
+    # the v1.2 remediation (declared-command classification on
+    # non-VM tiers; approval+budget gate and charging for every
+    # billable cloud action, fake provider included) and removed
+    # from this registry: those probes now assert secure behaviour.
+    # F8 (model cost cap post-hoc only) was fixed in the same
+    # remediation (atomic preventive cost reservation with headroom;
+    # unpriced calls reserve the whole remaining envelope).
 }
 
 

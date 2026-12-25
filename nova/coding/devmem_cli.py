@@ -27,10 +27,14 @@ def main(argv=None) -> int:
     parser.add_argument("--project", default="default")
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("inventory")
-    sub.add_parser("queue")
+    p_queue = sub.add_parser("queue")
+    p_queue.add_argument("--limit", type=int, default=200)
+    p_queue.add_argument("--offset", type=int, default=0)
     p_list = sub.add_parser("list")
     p_list.add_argument("--state", default=None)
     p_list.add_argument("--category", default=None)
+    p_list.add_argument("--limit", type=int, default=200)
+    p_list.add_argument("--offset", type=int, default=0)
     p_show = sub.add_parser("show")
     p_show.add_argument("entry_id")
     for name in ("approve", "reject", "delete", "disable", "enable",
@@ -40,6 +44,8 @@ def main(argv=None) -> int:
     p_search = sub.add_parser("search")
     p_search.add_argument("task")
     p_search.add_argument("--error", default="")
+    p_search.add_argument("--limit", type=int, default=5)
+    p_search.add_argument("--offset", type=int, default=0)
     sub.add_parser("export")
     p_import = sub.add_parser("import")
     p_import.add_argument("path")
@@ -56,16 +62,29 @@ def main(argv=None) -> int:
         if args.command == "inventory":
             _print(store.inventory(args.project))
         elif args.command == "queue":
-            _print([{"id": e.id, "category": e.category,
-                     "title": e.title, "flagged": e.flagged,
-                     "verification_state": e.verification_state}
-                    for e in store.review_queue(args.project)])
+            queue = store.review_queue(args.project, limit=args.limit,
+                                       offset=args.offset)
+            _print({"queue": [{"id": e.id, "category": e.category,
+                               "title": e.title, "flagged": e.flagged,
+                               "verification_state":
+                                   e.verification_state}
+                              for e in queue],
+                    "total": queue.total,
+                    "truncated": queue.truncated,
+                    "limit": queue.limit, "offset": queue.offset,
+                    "next_offset": queue.next_offset})
         elif args.command == "list":
-            _print([{"id": e.id, "category": e.category,
-                     "state": e.state, "title": e.title}
-                    for e in store.list_entries(
-                        args.project, state=args.state,
-                        category=args.category)])
+            entries = store.list_entries(
+                args.project, state=args.state,
+                category=args.category, limit=args.limit,
+                offset=args.offset)
+            _print({"entries": [{"id": e.id, "category": e.category,
+                                 "state": e.state, "title": e.title}
+                                for e in entries],
+                    "total": entries.total,
+                    "truncated": entries.truncated,
+                    "limit": entries.limit, "offset": entries.offset,
+                    "next_offset": entries.next_offset})
         elif args.command == "show":
             entry = store.get(args.entry_id)
             if entry is None:
@@ -95,10 +114,18 @@ def main(argv=None) -> int:
                     "pinned": False})
         elif args.command == "search":
             results = store.retrieve(args.project, task=args.task,
-                                     error_text=args.error)
-            _print([{"citation": r["citation"], "score": r["score"],
-                     "title": r["entry"].title, "reasons": r["reasons"]}
-                    for r in results])
+                                     error_text=args.error,
+                                     limit=args.limit,
+                                     offset=args.offset)
+            _print({"results": [{"citation": r["citation"],
+                                 "score": r["score"],
+                                 "title": r["entry"].title,
+                                 "reasons": r["reasons"]}
+                                for r in results],
+                    "total": results.total,
+                    "truncated": results.truncated,
+                    "limit": results.limit, "offset": results.offset,
+                    "next_offset": results.next_offset})
         elif args.command == "export":
             print(store.export_json(args.project))
         elif args.command == "import":

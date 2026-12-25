@@ -30,7 +30,7 @@ def ws(tmp_path):
 
 @pytest.fixture()
 def agent(ws):
-    return Agent(ws, TOKEN, approval_secret=APPROVAL_SECRET)
+    return Agent(ws, TOKEN, tier=IsolationTier.VM, approval_secret=APPROVAL_SECRET)
 
 
 @pytest.fixture()
@@ -209,7 +209,7 @@ def test_fs_roundtrip_tree_and_truncation(client):
 
 
 def test_fs_write_size_cap(ws):
-    agent = Agent(ws, TOKEN, limits=AgentLimits(max_write_bytes=10))
+    agent = Agent(ws, TOKEN, tier=IsolationTier.VM, limits=AgentLimits(max_write_bytes=10))
     client = AgentClient(agent, TOKEN)
     with pytest.raises(ComputeError) as exc:
         client.call("fs.write", {"path": "big.txt", "content": "x" * 11})
@@ -292,7 +292,7 @@ def test_timeout_kills_process(client):
 
 
 def test_output_cap_head_tail(ws):
-    agent = Agent(ws, TOKEN, limits=AgentLimits(max_output_bytes=1000))
+    agent = Agent(ws, TOKEN, tier=IsolationTier.VM, limits=AgentLimits(max_output_bytes=1000))
     client = AgentClient(agent, TOKEN)
     code = "print('A' * 50000); print('TAILMARKER')"
     result = client.call("proc.exec", {"argv": [PY, "-c", code]})
@@ -318,7 +318,7 @@ def test_cwd_jailed(client):
 
 
 def test_concurrency_quota(ws):
-    agent = Agent(ws, TOKEN, limits=AgentLimits(max_concurrent_ops=1))
+    agent = Agent(ws, TOKEN, tier=IsolationTier.VM, limits=AgentLimits(max_concurrent_ops=1))
     client = AgentClient(agent, TOKEN)
     started = client.call("proc.exec",
                           {"argv": sleep_argv(30), "async": True})
@@ -430,7 +430,7 @@ def test_egress_classification(ws):
 # -------------------------------------------------------------- subprocess
 
 def test_subprocess_client_end_to_end(ws):
-    with SubprocessAgentClient(ws, TOKEN) as client:
+    with SubprocessAgentClient(ws, TOKEN, tier=IsolationTier.VM) as client:
         assert client.protocol_version == "1.0.0"
         assert client.capabilities["isolation_tier"] == "vm"
         assert client.call("health.ping")["pong"] is True
@@ -454,7 +454,7 @@ def test_subprocess_client_wrong_token(ws):
 
 
 def test_subprocess_emergency_stop(ws):
-    client = SubprocessAgentClient(ws, TOKEN)
+    client = SubprocessAgentClient(ws, TOKEN, tier=IsolationTier.VM)
     try:
         started = client.call("proc.exec",
                               {"argv": sleep_argv(30), "async": True})

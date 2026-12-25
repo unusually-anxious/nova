@@ -41,8 +41,23 @@ TERMINAL_STATES = ("succeeded", "failed", "cancelled_clean",
                    "interrupted_effect_may_have_occurred", "timed_out",
                    "policy_denied")
 PROOT_DISCLOSURE = ("isolation_tier=proot: proot is NOT a security boundary; "
-                    "shell.exec, fs.delete and unclassified proc.exec are "
-                    "always denied on this tier")
+                    "shell.exec, fs.delete, unclassified proc.exec and "
+                    "declared-command violations are always denied on "
+                    "this tier (no step-up override)")
+# Only a real hypervisor/provider VM contains arbitrary code.  Every
+# other tier (container/proot/none -- i.e. the local-agent tier) gets
+# declared-command classification on proc.exec (finding E10): inline
+# interpreter code, installer modules, git config-injection bypasses
+# and shell-metachar programs are refused unless a single-use step-up
+# approval token is presented (proot: refused outright, see above).
+VM_TIERS = frozenset({IsolationTier.VM, IsolationTier.CLOUD_VM})
+
+
+def _non_vm_disclosure(tier: IsolationTier) -> str:
+    return (f"isolation_tier={tier.value}: not a VM boundary; "
+            "proc.exec is limited to declared commands (no inline "
+            "interpreter code / installer modules / git -c bypasses) "
+            "without a single-use step-up approval token")
 
 # Small explicit argv allowlist (C.13.2).  ls/cat deliberately absent: file
 # access goes through jailed fs.* methods, not programs.
@@ -198,6 +213,175 @@ def classify_program(argv: list) -> tuple:
     return program, PROGRAM_CATEGORIES.get(program)
 
 
+# ----------------------------------------------------------------------
+# Declared-command classification for non-VM tiers (E10).  Harmonised
+# with nova.coding.runners.Runners.run_declared (allowlisted programs,
+# no shell metacharacters in argv[0], no env-assignment tricks, no
+# inline-code flags, no git bypass subcommands); implemented here
+# because the runners' checks are bound to a Runners instance and
+# raise CodingError, and the compute layer must not depend on the
+# coding loop.  Keep the two rule sets in sync.
+# ----------------------------------------------------------------------
+
+# Modules that install code / bootstrap servers via ``python -m``.
+_PYTHON_FORBIDDEN_MODULES = frozenset({
+    "pip", "ensurepip", "venv", "virtualenv", "zipapp", "compileall",
+    "http.server", "webbrowser", "antigravity",
+})
+# git subcommands that must go through GitOps guards, not proc.exec.
+_GIT_DECLARED_FORBIDDEN = frozenset({
+    "push", "config", "clean", "reset", "checkout", "switch", "restore",
+})
+# git flags that execute a helper command / use an ext transport.
+_GIT_EXEC_FLAGS = ("--upload-pack", "--receive-pack", "--exec")
+# curl/wget flags that write files, read config, or upload local data.
+_NETWORK_WRITE_FLAGS = frozenset({
+    "-o", "-O", "--output", "--output-document", "-K", "--config",
+    "-T", "--upload-file", "--post-file", "--post-data", "-d",
+    "--data", "--data-binary", "-F", "--form",
+})
+
+
+def _outside_jail_arg(arg: str) -> bool:
+    """True if an arg names a path outside the workspace jail."""
+    value = arg.split("=", 1)[-1] if "=" in arg else arg
+    if os.path.isabs(value) or re.match(r"^[A-Za-z]:[\\/]", value) \
+            or value.startswith("\\\\") or value.startswith("~/"):
+        return True
+    return ".." in re.split(r"[/\\]", value)
+
+
+def _python_declared_violation(args: list) -> Optional[str]:
+    """Inline-code / installer-module check (mirrors runners)."""
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg == "--":
+            # Script path follows; it must stay inside the jail.
+            if i + 1 < len(args) and _outside_jail_arg(args[i + 1]):
+                return "python script path is outside the workspace jail"
+            return None
+        if arg == "-":
+            return "python reading a script from stdin is inline code"
+        if not arg.startswith("-"):
+            if _outside_jail_arg(arg):
+                return "python script path is outside the workspace jail"
+            return None  # script inside jail; rest is script argv
+        if arg.startswith("--"):
+            return None  # long interpreter flags carry no inline code
+        cluster = arg[1:]
+        j = 0
+        while j < len(cluster):
+            flag = cluster[j]
+            if flag == "c":
+                return "python -c inline code is not a declared command"
+            if flag == "i":
+                return "python -i interactive mode is not a declared command"
+            if flag == "m":
+                module = cluster[j + 1:]
+                if not module and i + 1 < len(args):
+                    module = args[i + 1]
+                root = module.split(".")[0]
+                if root in _PYTHON_FORBIDDEN_MODULES \
+                        or module in _PYTHON_FORBIDDEN_MODULES:
+                    return (f"python -m {module} must go through the "
+                            "dependency gate, not proc.exec")
+                # Module argv follows; path args must stay in the jail
+                # for the test runner (it executes what it collects).
+                if root == "pytest":
+                    return _pytest_declared_violation(args[i + 2:])
+                return None
+            if flag in "WX":
+                # -W/-X consume the rest of the cluster, or the next
+                # argv element if the cluster ends here -- otherwise
+                # ``python -X dev -c code`` would hide the -c behind
+                # the -X value.
+                if j == len(cluster) - 1:
+                    i += 1
+                j = len(cluster)
+                break
+            j += 1
+        i += 1
+    return None
+
+
+def _pytest_declared_violation(args: list) -> Optional[str]:
+    for idx, arg in enumerate(args):
+        name = arg.split("=", 1)[0]
+        if name in ("-o", "--override-ini", "--pythonpath") \
+                or (arg.startswith("-o") and len(arg) > 2):
+            return f"pytest {name} can inject code/config"
+        if arg.startswith("-p") and len(arg) > 2 \
+                and not arg[2:].startswith("no:"):
+            return "pytest -p loads an arbitrary plugin module"
+        if arg == "-p" and not (idx + 1 < len(args)
+                                and args[idx + 1].startswith("no:")):
+            return "pytest -p loads an arbitrary plugin module"
+        if _outside_jail_arg(arg):
+            return "pytest path is outside the workspace jail"
+    return None
+
+
+def declared_command_violation(argv: list) -> Optional[str]:
+    """Reason ``argv`` is not a declared command, or None if it is.
+
+    Applied to proc.exec on non-VM tiers only; VM tiers keep the
+    existing category classification unchanged.  A violation is not
+    a hard ban on local tiers: it escalates to a single-use step-up
+    approval token (proot excepted -- always denied there).
+    """
+    if not argv or not isinstance(argv[0], str) or not argv[0]:
+        return "argv must be a non-empty list"
+    raw_program = argv[0]
+    if re.search(r"[;&|<>$`\\\n\r*?~(){}!#]", raw_program) \
+            or "=" in raw_program:
+        return (f"program {raw_program!r} contains shell metacharacters "
+                "or an env-assignment")
+    if "/" in raw_program:
+        # A path-qualified program can masquerade as an allowlisted
+        # name (e.g. a workspace-planted ./python3); declared
+        # commands name the program and let PATH resolve it.
+        return (f"path-qualified program {raw_program!r} is not a "
+                "declared command")
+    program, _category = classify_program(argv)
+    args = argv[1:]
+    if program in ("python", "python3"):
+        if args and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", args[0]):
+            return f"env-assignment style argument {args[0]!r}"
+        return _python_declared_violation(args)
+    if program == "pytest":
+        return _pytest_declared_violation(args)
+    if program == "git":
+        # _classify_git already demotes -c/--git-dir/etc. to
+        # unclassified; on non-VM tiers name it as a violation so
+        # the refusal is explicit and tier-labelled.
+        for arg in args:
+            if not arg.startswith("-"):
+                break
+            name = arg.split("=", 1)[0]
+            if name in _GIT_GLOBAL_REFUSED or \
+                    (arg.startswith(("-c", "-C")) and len(arg) > 2):
+                return (f"git global option {name} is config injection / "
+                        "jail redirection")
+        sub = next((a for a in args if not a.startswith("-")), None)
+        if sub in _GIT_DECLARED_FORBIDDEN:
+            return f"git {sub} must go through GitOps, not proc.exec"
+        for arg in args:
+            name = arg.split("=", 1)[0]
+            if name in _GIT_EXEC_FLAGS or arg.startswith("ext::"):
+                return f"git {name} executes a helper command"
+        return None
+    if program in _NETWORK_PROGRAMS:
+        for arg in args:
+            name = arg.split("=", 1)[0]
+            if name in _NETWORK_WRITE_FLAGS or (
+                    len(arg) > 2 and arg[:2] in ("-o", "-O", "-K", "-T")):
+                return (f"{program} {name} writes/uploads "
+                        "files; not a declared read")
+        return None
+    return None
+
+
 def scrub_env(base: Optional[dict] = None) -> dict:
     """Child env with secrets and proxy credentials removed (C.13.3/4)."""
     env = {k: v for k, v in (base if base is not None else os.environ).items()
@@ -261,7 +445,7 @@ class Agent:
                  capabilities: Optional[Capabilities] = None,
                  limits: Optional[AgentLimits] = None,
                  egress_allowlist=(), shell_enabled: bool = False,
-                 tier: IsolationTier = IsolationTier.VM,
+                 tier: IsolationTier = IsolationTier.NONE,
                  grant: Optional[SessionGrant] = None,
                  approval_secret: Optional[str] = None,
                  workspace_id: str = "default",
@@ -307,8 +491,10 @@ class Agent:
         caps["shell_enabled"] = self.shell_enabled
         caps["egress_allowlist"] = list(self.egress_allowlist)
         caps["workspace_id"] = self.workspace_id
-        if self.tier is IsolationTier.PROOT:
-            caps["disclosure"] = PROOT_DISCLOSURE
+        if self.tier not in VM_TIERS:
+            caps["disclosure"] = (PROOT_DISCLOSURE
+                                  if self.tier is IsolationTier.PROOT
+                                  else _non_vm_disclosure(self.tier))
         return caps
 
     def handle_hello(self, msg: dict) -> dict:
@@ -343,8 +529,10 @@ class Agent:
                "session_epoch": self.guard.session_epoch,
                "nonce_echo": msg.get("nonce"),
                "grant_id": self.guard.grant_id}
-        if self.tier is IsolationTier.PROOT:
-            ack["disclosure"] = PROOT_DISCLOSURE
+        if self.tier not in VM_TIERS:
+            ack["disclosure"] = (PROOT_DISCLOSURE
+                                 if self.tier is IsolationTier.PROOT
+                                 else _non_vm_disclosure(self.tier))
         self._audit(method="hello", params={}, decision="allowed",
                     outcome="ok")
         return ack
@@ -499,16 +687,26 @@ class Agent:
             requested = self.limits.default_deadline_ms
         return min(requested, self.limits.max_deadline_ms)
 
+    @property
+    def _is_vm_tier(self) -> bool:
+        return self.tier in VM_TIERS
+
     def _tier_gate(self, method: str, params: dict) -> None:
         if self.tier is IsolationTier.PROOT and method in (
                 "shell.exec", "fs.delete"):
-            raise ComputeError("POLICY_DENIED",
-                               f"{method} always denied on proot tier")
+            raise ComputeError(
+                "POLICY_DENIED",
+                f"{method} always denied on isolation_tier=proot "
+                "(not a security boundary; no step-up override)")
         if method == "shell.exec" and not self.shell_enabled:
             # Policy denial before approval consumption: a disabled
-            # shell is denied outright, approval or not.
-            raise ComputeError("POLICY_DENIED",
-                               "shell.exec disabled by agent policy")
+            # shell is denied outright, approval or not.  On non-VM
+            # tiers an enabled shell still needs the sensitive-method
+            # single-use approval token (step-up) checked in handle().
+            raise ComputeError(
+                "POLICY_DENIED",
+                "shell.exec disabled by agent policy on "
+                f"isolation_tier={self.tier.value}")
 
     def _dispatch(self, method: str, params: dict, request: dict,
                   deadline_ms: int) -> dict:
@@ -547,8 +745,10 @@ class Agent:
                   "tier": self.tier.value, "running_ops": running,
                   "workspace_id": self.workspace_id,
                   "shell_enabled": self.shell_enabled}
-        if self.tier is IsolationTier.PROOT:
-            status["disclosure"] = PROOT_DISCLOSURE
+        if self.tier not in VM_TIERS:
+            status["disclosure"] = (PROOT_DISCLOSURE
+                                    if self.tier is IsolationTier.PROOT
+                                    else _non_vm_disclosure(self.tier))
         return status
 
     def _metrics(self) -> dict:
@@ -719,27 +919,69 @@ class Agent:
         thread.join()
         return dict(op.result or {"op_id": op.op_id, "state": op.state})
 
+    def _step_up(self, request: dict, reason: str) -> None:
+        """Consume a single-use step-up approval token, tier-labelled.
+
+        Raises APPROVAL_REQUIRED/APPROVAL_EXPIRED (fail closed, incl.
+        when no approval secret is configured) if the token is
+        absent, invalid, expired, wrong-scope, or already used.
+        """
+        try:
+            self.guard.check_approval("proc.exec",
+                                      request.get("approval_token"),
+                                      job_id=request.get("job_id"))
+        except ComputeError as exc:
+            raise ComputeError(
+                exc.code,
+                f"isolation_tier={self.tier.value}: {reason}; explicit "
+                f"single-use step-up approval required ({exc.detail})",
+                retryable=exc.retryable) from None
+
     def _classify_gate(self, program: str, category: Optional[str],
                        argv: list, request: dict) -> str:
-        """Unclassified/sensitive/network programs need approval or egress."""
+        """Category + (non-VM) declared-command gate for proc.exec.
+
+        VM tiers: unchanged category behaviour.  Non-VM tiers: a
+        declared-command violation (inline code, installer module,
+        git -c bypass, shell-metachar program, ...) escalates to a
+        single-use step-up approval token -- except proot, where it
+        is always denied.  The token is consumed exactly once even
+        when the program is also unclassified/sensitive.
+        """
+        violation = (None if self._is_vm_tier
+                     else declared_command_violation(argv))
+        if violation is not None and self.tier is IsolationTier.PROOT:
+            raise ComputeError(
+                "POLICY_DENIED",
+                f"isolation_tier=proot: {violation}; always denied on "
+                "proot (not a security boundary; no step-up override)")
         if category == "network":
+            # Egress first: a doomed request must not burn the
+            # single-use step-up token.
             host = self._extract_host(argv)
             if host is None or not self.egress_allowed(host):
                 raise ComputeError(
                     "POLICY_DENIED",
-                    f"egress to {host!r} not in allowlist (default-deny)")
+                    f"egress to {host!r} not in allowlist (default-deny) "
+                    f"on isolation_tier={self.tier.value}")
+            if violation is not None:
+                self._step_up(request, violation)
+                return "network-approved"
             return category
         if category in ("read", "build", "test"):
+            if violation is not None:
+                self._step_up(request, violation)
+                return f"{category}-approved"
             return category
         # unclassified or sensitive (e.g. git push)
         if self.tier is IsolationTier.PROOT:
             raise ComputeError(
                 "POLICY_DENIED",
-                f"unclassified program {program!r} always denied on proot")
-        # Raises APPROVAL_REQUIRED if absent/invalid; consumes single-use.
-        self.guard.check_approval("proc.exec",
-                                  request.get("approval_token"),
-                                  job_id=request.get("job_id"))
+                f"isolation_tier=proot: unclassified program {program!r} "
+                "always denied on proot")
+        reason = violation or (
+            f"unclassified/sensitive program {program!r}")
+        self._step_up(request, reason)
         return category or "unclassified-approved"
 
     @staticmethod
@@ -759,7 +1001,22 @@ class Agent:
         state = "failed"
         detail = ""
         try:
-            popen_kw: dict = dict(cwd=str(cwd), env=scrub_env(),
+            env = scrub_env()
+            if not self._is_vm_tier:
+                # Env-borne code/config injection must not bypass the
+                # declared-command gate (e.g. GIT_CONFIG_* is git -c
+                # by another name; PYTHONSTARTUP/PYTHONPATH inject
+                # interpreter code; LD_PRELOAD injects native code).
+                for key in list(env):
+                    if key.startswith(("GIT_CONFIG", "DYLD_")) or key in (
+                            "PYTHONPATH", "PYTHONSTARTUP", "PYTHONHOME",
+                            "LD_PRELOAD", "LD_LIBRARY_PATH", "NODE_OPTIONS",
+                            "GIT_DIR", "GIT_WORK_TREE", "GIT_EXEC_PATH",
+                            "GIT_TEMPLATE_DIR", "GIT_SSH", "GIT_SSH_COMMAND",
+                            "GIT_EXTERNAL_DIFF", "GIT_PAGER", "PAGER"):
+                        del env[key]
+            popen_kw: dict = dict(cwd=str(cwd), env=env,
+                                  stdin=subprocess.DEVNULL,
                                   stdout=subprocess.PIPE,
                                   stderr=subprocess.PIPE, shell=shell)
             if os.name == "posix":
@@ -997,7 +1254,10 @@ def main(argv=None) -> int:
                         help="env var holding the session token "
                              "(token itself never goes on argv)")
     parser.add_argument("--shell-enabled", action="store_true")
-    parser.add_argument("--tier", default=IsolationTier.VM.value,
+    # Fail closed: a bare local launch is the local (none) tier, not
+    # a VM.  A deployment inside a real VM must say so explicitly
+    # (--tier vm / cloud-vm), as SubprocessAgentClient does.
+    parser.add_argument("--tier", default=IsolationTier.NONE.value,
                         choices=[t.value for t in IsolationTier])
     parser.add_argument("--egress", action="append", default=[],
                         help="allowlisted egress host (repeatable)")

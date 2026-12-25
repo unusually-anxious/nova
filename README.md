@@ -213,6 +213,10 @@ project developer memory with mistake inspection and a quarantine gate,
 adaptive model routing (shadow mode by default), and a Dev dashboard tab
 (jobs, diffs, logs, approvals, curation, routing, costs). Phase 8
 evaluation: 1,346 tests, 68 adversarial probes (65/68 post-fix), live
-fixture tasks 4/4. Readiness: supervised single-user localhost with
+fixture tasks 4/4. Remediation of the remaining findings (local-tier
+exec containment, preventive cost cap, billable-op gating, routing
+wired into the loop, indexed developer-memory retrieval): 1,435 tests,
+probes 68/68. Readiness: supervised single-user localhost with
 conditions; not unattended/cloud/mobile production. See
-`docs/V1.2_PHASE1.md` … `docs/V1.2_PHASE8.md`.
+`docs/V1.2_PHASE1.md` … `docs/V1.2_PHASE8.md` and
+`docs/V1.2_REMEDIATION.md`.
