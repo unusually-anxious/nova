@@ -62,7 +62,7 @@ class TestConsolidation:
         assert len(stored) == 1
         assert stored[0]["origin"] == "user_fact"
         assert stored[0]["importance"] == 1.0
-        assert stored[0]["evidence"] == "msg:0"
+        assert stored[0]["evidence"].startswith("msg:")  # real message id (v1.1)
 
     @pytest.mark.asyncio
     async def test_unevidenced_inference_rejected(self, seeded):
