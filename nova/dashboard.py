@@ -540,13 +540,19 @@ _AUTO_SESSION_TOKEN = secrets.token_urlsafe(32)
 def _is_loopback_host(host: str | None) -> bool:
     if not host:
         return False
-    host = host.strip().strip("[]").lower()
-    if host == "localhost":
+    host = host.strip().strip("[]").lower().split("%", 1)[0]
+    if host in ("localhost", "localhost.localdomain"):
         return True
     try:
-        return ipaddress.ip_address(host).is_loopback
+        ip = ipaddress.ip_address(host)
     except ValueError:
         return False
+    # IPv4-mapped IPv6 (::ffff:127.0.0.1, seen from Android/Termux
+    # browsers) is not is_loopback in ipaddress; unwrap it.
+    mapped = getattr(ip, "ipv4_mapped", None)
+    if mapped is not None:
+        ip = mapped
+    return ip.is_loopback
 
 
 def _auto_session_allowed(request: Request) -> bool:
@@ -609,6 +615,11 @@ async def get_actor(request: Request, core: AgentCore = Depends(get_core)) -> di
         (session_hash,),
     )
     if not row:
+        # Stale/revoked cookie from an earlier sign-in must not block the
+        # localhost auto-session (Kai's Termux browser kept landing on the
+        # sign-in screen). Non-loopback still gets 401.
+        if _auto_session_allowed(request):
+            return _auto_actor(core)
         raise HTTPException(401, "invalid session")
     now = _utcnow_dt()
     expires = _parse_ts(row.get("expires_at"))
@@ -617,6 +628,8 @@ async def get_actor(request: Request, core: AgentCore = Depends(get_core)) -> di
         core.db.execute(
             "UPDATE sessions SET revoked = 1 WHERE token_hash = ?", (session_hash,)
         )
+        if _auto_session_allowed(request):
+            return _auto_actor(core)
         raise HTTPException(401, "session expired")
     # Sliding renewal, never beyond the absolute cap (M6).
     new_expiry = now + _dt.timedelta(seconds=SESSION_TTL_S)

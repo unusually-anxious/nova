@@ -5,3 +5,7 @@ uvicorn>=0.30,<1
 sse-starlette>=2,<5
 httpx>=0.27,<1
 pydantic>=2.9,<3
+# tz database: Termux/Windows/minimal installs ship none, and
+# ZoneInfo() then fails even for UTC-adjacent names. Small pure-data
+# package; UTC itself also resolves without it (nova/timezones.py).
+tzdata>=2024.1,<2027

@@ -106,6 +106,7 @@ Coding job CLI:
   with step-up, or add the project to `trusted_projects` (autonomy 3;
   sensitive ops still step up).
 - **Port in use:** change `dashboard_port` in `config/app.json`.
+- **Termux `ZoneInfoNotFoundError` / timezone crash:** fixed — UTC needs no tz database, and `tzdata` is now in `requirements.txt`. On an older checkout run `pip install tzdata` or `git pull`.
 - **Termux slow/background killed:** `termux-wake-lock`, keep the
   session foreground, prefer hybrid (phone control plane, compute/model
   elsewhere).

@@ -170,8 +170,8 @@ class ModelManager:
     def _today(self) -> str:
         tz_name = getattr(self.config, "timezone", "UTC") or "UTC"
         try:
-            from zoneinfo import ZoneInfo
-            tz = ZoneInfo(tz_name)
+            from nova.timezones import resolve_timezone
+            tz = resolve_timezone(tz_name)
         except Exception:  # noqa: BLE001 — bad tz falls back to UTC
             tz = _dt.timezone.utc
         return _dt.datetime.now(tz).strftime("%Y-%m-%d")

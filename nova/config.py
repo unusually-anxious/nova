@@ -112,14 +112,17 @@ def _validate_endpoint(value: Any) -> str:
 
 def _validate_timezone(value: Any) -> str:
     tz = _require_nonempty_str("timezone", value)
+    # UTC aliases resolve without any tz database (Termux ships none, and
+    # ZoneInfo("UTC") crashing there blocked dashboard startup). Other
+    # IANA names raise an actionable ConfigError when tzdata is missing
+    # rather than silently running in the wrong timezone.
+    from nova.timezones import TimezoneUnavailable, resolve_timezone
     try:
-        from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
-    except ImportError:  # pragma: no cover - zoneinfo is stdlib >=3.9
-        return tz
-    try:
-        ZoneInfo(tz)
-    except (ZoneInfoNotFoundError, ValueError, KeyError) as exc:
-        raise ConfigError(f"timezone must be an IANA name, got {tz!r}") from exc
+        resolve_timezone(tz)
+    except TimezoneUnavailable as exc:
+        raise ConfigError(str(exc)) from exc
+    except ValueError as exc:
+        raise ConfigError(str(exc)) from exc
     return tz
 
 

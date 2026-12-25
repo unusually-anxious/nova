@@ -52,9 +52,9 @@ def in_quiet_hours(config: AgentConfig, moment: _dt.datetime | None = None) -> b
         return False
     tz_name = getattr(config, "timezone", "UTC") or "UTC"
     try:
-        from zoneinfo import ZoneInfo
-        tz = ZoneInfo(tz_name)
-    except Exception:  # noqa: BLE001
+        from nova.timezones import resolve_timezone
+        tz = resolve_timezone(tz_name)
+    except Exception:  # noqa: BLE001 - config validation is authoritative
         tz = _dt.timezone.utc
     moment = moment or _dt.datetime.now(_dt.timezone.utc)
     if moment.tzinfo is None:
