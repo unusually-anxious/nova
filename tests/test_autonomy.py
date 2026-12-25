@@ -152,9 +152,9 @@ class TestPrioritization:
 
     def test_quiet_hours_blocks(self, tmp_ws):
         db = Database()
-        cfg = AgentConfig(autonomy_level=3, quiet_hours=[0, 23])  # always quiet
+        cfg = AgentConfig(autonomy_level=3, quiet_hours=(0, 23))
         eng = DeliberationEngine(db, cfg, None)
-        plan = eng.deliberate()
+        plan = eng.deliberate(moment=_dt.datetime(2026, 1, 1, 12, tzinfo=_dt.timezone.utc))
         assert plan["queued"] == []
         assert "quiet hours" in plan["skipped"][0]
         db.close()
@@ -166,12 +166,10 @@ class TestRunCycle:
         eng, db, reg = engine
         g = eng.propose_goal("Take a note", "desc")
         eng.approve_goal(g["goal_id"], True)
-        eng.model = FakeModel('["note_write test task"]')
-        await eng.plan_goal(g["goal_id"])
-        db.execute(
-            "UPDATE tasks SET description = 'note_write' WHERE goal_id = ?",
-            (g["goal_id"],),
-        )
+        eng.model = FakeModel(json.dumps([{
+            "description": "write a test note", "tool_name": "note_write",
+            "args": {"title": "test task", "content": "hello"}}]))
+        await eng.plan_goal(g["goal_id"])  # structured; no DB rewrite (C1)
         out = await eng.run_cycle()
         assert len(out["executed"]) == 1
         task = db.query_one("SELECT * FROM tasks")
@@ -183,7 +181,9 @@ class TestRunCycle:
         reg.register(ToolSpec("always_fails", "test", self._fail, risk_class="low"))
         g = eng.propose_goal("Failing goal", "desc")
         eng.approve_goal(g["goal_id"], True)
-        eng.model = FakeModel('["always_fails"]')
+        eng.model = FakeModel(json.dumps([{
+            "description": "run failing tool", "tool_name": "always_fails",
+            "args": {}}]))
         await eng.plan_goal(g["goal_id"])
         for _ in range(3):
             await eng.run_cycle()
@@ -207,14 +207,18 @@ class TestRunCycle:
         g = eng.propose_goal("G", "d")
         eng.approve_goal(g["goal_id"], True)
         db.execute(
-            "INSERT INTO tasks(id, goal_id, description, status, created_at, updated_at) "
-            "VALUES('t1', ?, 'note_list', 'pending', '2026-01-01', '2026-01-01')",
+            "INSERT INTO tasks(id, goal_id, description, tool_name, tool_args_json,"
+            " status, created_at, updated_at) "
+            "VALUES('t1', ?, 'list notes', 'note_list', '{}', 'pending',"
+            " '2026-01-01', '2026-01-01')",
             (g["goal_id"],),
         )
         out = await eng.run_cycle()
         assert out["executed"] == []
         task = db.query_one("SELECT * FROM tasks WHERE id='t1'")
-        assert task["status"] == "pending"
+        # Level 1: explicit task queues for approval instead of burning attempts.
+        assert task["status"] == "blocked"
+        assert task["attempts"] == 0
         db.close()
 
 
