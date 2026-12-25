@@ -1,0 +1,687 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NOVA</title>
+<style>
+  :root {
+    --bg: #0b0e14; --panel: #131826; --panel2: #1a2133; --line: #26304a;
+    --text: #dbe4f5; --dim: #8494b3; --accent: #6ea8ff; --ok: #58d68d;
+    --warn: #ffb454; --bad: #ff6b6b; --radius: 10px;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+         font: 15px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  button { background: var(--panel2); color: var(--text); border: 1px solid var(--line);
+           border-radius: var(--radius); padding: 8px 14px; cursor: pointer; font-size: 14px; }
+  button:hover { border-color: var(--accent); }
+  button.primary { background: var(--accent); color: #08101f; border: none; font-weight: 600; }
+  button.danger { background: var(--bad); color: #1b0505; border: none; font-weight: 600; }
+  input, textarea, select { background: var(--panel); color: var(--text);
+       border: 1px solid var(--line); border-radius: var(--radius); padding: 9px 12px;
+       font-size: 14px; width: 100%; }
+  input:focus, textarea:focus { outline: none; border-color: var(--accent); }
+  .hidden { display: none !important; }
+  header { display: flex; align-items: center; gap: 12px; padding: 12px 18px;
+           background: var(--panel); border-bottom: 1px solid var(--line);
+           position: sticky; top: 0; z-index: 5; }
+  header .logo { font-weight: 700; letter-spacing: 2px; color: var(--accent); }
+  header .spacer { flex: 1; }
+  .status-pill { font-size: 12px; padding: 3px 10px; border-radius: 99px;
+                 background: var(--panel2); border: 1px solid var(--line); }
+  nav { display: flex; gap: 4px; padding: 8px 12px; overflow-x: auto;
+        background: var(--panel); border-bottom: 1px solid var(--line); }
+  nav button { border: none; background: transparent; color: var(--dim);
+               padding: 7px 12px; border-radius: 8px; white-space: nowrap; }
+  nav button.active { color: var(--text); background: var(--panel2); }
+  main { max-width: 880px; margin: 0 auto; padding: 18px; }
+  .card { background: var(--panel); border: 1px solid var(--line);
+          border-radius: var(--radius); padding: 16px; margin-bottom: 14px; }
+  .card h3 { margin: 0 0 10px; font-size: 14px; color: var(--dim);
+             text-transform: uppercase; letter-spacing: 1px; }
+  .row { display: flex; gap: 10px; align-items: center; }
+  .row > * { flex: 1; }
+  .list-item { padding: 10px 12px; border: 1px solid var(--line);
+               border-radius: 8px; margin-bottom: 8px; background: var(--panel2); }
+  .tag { font-size: 11px; padding: 2px 8px; border-radius: 99px; margin-left: 6px;
+         background: #223052; color: var(--accent); }
+  .tag.warn { color: var(--warn); } .tag.bad { color: var(--bad); } .tag.ok { color: var(--ok); }
+  .muted { color: var(--dim); font-size: 13px; }
+  /* chat */
+  #chat-log { display: flex; flex-direction: column; gap: 10px; min-height: 300px;
+              max-height: 55vh; overflow-y: auto; padding: 4px; }
+  .bubble { max-width: 82%; padding: 10px 14px; border-radius: 14px; white-space: pre-wrap; }
+  .bubble.user { align-self: flex-end; background: #2b4a7d; }
+  .bubble.assistant { align-self: flex-start; background: var(--panel2);
+                      border: 1px solid var(--line); }
+  .bubble.crisis { align-self: flex-start; background: #3d1f22; border: 1px solid var(--bad); }
+  .login-wrap { max-width: 380px; margin: 12vh auto; }
+  .kv { display: flex; justify-content: space-between; padding: 6px 0;
+        border-bottom: 1px dashed var(--line); font-size: 14px; }
+  pre { background: var(--panel2); padding: 10px; border-radius: 8px;
+        overflow-x: auto; font-size: 12px; }
+  .toast { position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%);
+           background: var(--panel2); border: 1px solid var(--accent);
+           padding: 10px 18px; border-radius: 10px; z-index: 50; }
+</style>
+</head>
+<body>
+
+<!-- Login -->
+<div id="login-view" class="login-wrap">
+  <div class="card">
+    <h3>Sign in to NOVA</h3>
+    <p class="muted">Use the dashboard token generated on first boot
+      (<code>python3 -c "from nova.credentials import SecretStore; ..."</code>).</p>
+    <input id="login-token" type="password" placeholder="dashboard token">
+    <p><button class="primary" style="width:100%" onclick="login()">Sign in</button></p>
+    <div id="login-error" class="muted" style="color:var(--bad)"></div>
+  </div>
+</div>
+
+<!-- App -->
+<div id="app-view" class="hidden">
+  <header>
+    <span class="logo">NOVA</span>
+    <span id="status-autonomy" class="status-pill"></span>
+    <span id="status-model" class="status-pill"></span>
+    <span id="status-stop" class="status-pill hidden" style="color:var(--bad)"></span>
+    <span class="spacer"></span>
+    <button onclick="logout()">Sign out</button>
+  </header>
+  <nav id="tabs">
+    <button data-tab="chat" class="active">Chat</button>
+    <button data-tab="dash">Dashboard</button>
+    <button data-tab="memory">Memory</button>
+    <button data-tab="goals">Goals</button>
+    <button data-tab="proposals">Proposals</button>
+    <button data-tab="reminders">Reminders</button>
+    <button data-tab="activity">Activity</button>
+    <button data-tab="ops">Reviews</button>
+    <button data-tab="tools">Tools</button>
+    <button data-tab="settings">Settings</button>
+  </nav>
+  <main>
+    <section id="tab-chat">
+      <div class="card">
+        <div id="chat-log"></div>
+        <div class="row" style="margin-top:10px">
+          <input id="chat-input" placeholder="Say something to NOVA..."
+                 onkeydown="if(event.key==='Enter')sendChat()">
+          <button style="flex:0 0 auto" onclick="toggleMic()" id="mic-btn">&#127908;</button>
+          <button class="primary" style="flex:0 0 auto" onclick="sendChat()">Send</button>
+        </div>
+        <label class="muted"><input type="checkbox" id="speak-replies" style="width:auto">
+          Speak replies aloud</label>
+      </div>
+    </section>
+
+    <section id="tab-dash" class="hidden">
+      <div class="card">
+        <h3>Daily briefing</h3>
+        <div id="briefing"></div>
+        <p><button onclick="loadBriefing()">Refresh</button></p>
+      </div>
+      <div class="card">
+        <h3>Run an autonomy cycle</h3>
+        <p class="muted">Executes queued tasks from approved goals, within the
+          autonomy level and daily action budget.</p>
+        <button class="primary" onclick="runCycle()">Run cycle</button>
+        <div id="cycle-result" style="margin-top:10px"></div>
+      </div>
+      <div class="card">
+        <h3>Curiosity</h3>
+        <div id="curiosity"></div>
+        <button onclick="generateCuriosity()">Suggest a research question</button>
+      </div>
+    </section>
+
+    <section id="tab-memory" class="hidden">
+      <div class="card">
+        <h3>Add a memory</h3>
+        <div class="row">
+          <select id="mem-origin">
+            <option value="user_fact">user_fact</option>
+            <option value="confirmed_fact">confirmed_fact</option>
+            <option value="agent_observation">agent_observation</option>
+          </select>
+          <select id="mem-kind">
+            <option>fact</option><option>preference</option>
+            <option>episode</option><option>semantic</option>
+          </select>
+          <input id="mem-importance" type="number" min="0" max="1" step="0.1" value="0.8"
+                 style="max-width:110px">
+        </div>
+        <p><textarea id="mem-content" rows="2" placeholder="e.g. Favorite tea is jasmine green tea"></textarea></p>
+        <button class="primary" onclick="addMemory()">Store</button>
+      </div>
+      <div class="card">
+        <h3>Search</h3>
+        <div class="row">
+          <input id="mem-query" placeholder="search memories..." oninput="loadMemories()">
+        </div>
+        <div id="mem-list" style="margin-top:10px"></div>
+      </div>
+      <div class="card">
+        <h3>Privacy</h3>
+        <div class="row">
+          <button onclick="exportMemories()">Export all (JSON)</button>
+          <button class="danger" onclick="purgeMemories()">Soft-delete all</button>
+        </div>
+      </div>
+    </section>
+
+    <section id="tab-goals" class="hidden">
+      <div class="card">
+        <h3>New goal proposal</h3>
+        <div class="row"><input id="goal-title" placeholder="title"></div>
+        <p><input id="goal-desc" placeholder="description"></p>
+        <button class="primary" onclick="proposeGoal()">Propose</button>
+      </div>
+      <div class="card"><h3>Goals</h3><div id="goal-list"></div>
+        <button onclick="loadGoals()">Refresh</button></div>
+    </section>
+
+    <section id="tab-proposals" class="hidden">
+      <div class="card"><h3>Pending proposals</h3><div id="proposal-list"></div>
+        <button onclick="loadProposals()">Refresh</button></div>
+    </section>
+
+    <section id="tab-reminders" class="hidden">
+      <div class="card">
+        <h3>New reminder</h3>
+        <div class="row"><input id="rem-msg" placeholder="message"></div>
+        <p class="row">
+          <input id="rem-due" type="datetime-local">
+          <input id="rem-repeat" type="number" placeholder="repeat (seconds)" style="max-width:160px">
+        </p>
+        <button class="primary" onclick="addReminder()">Add</button>
+        <button onclick="fireDue()">Check due now</button>
+      </div>
+      <div class="card"><h3>Scheduled</h3><div id="reminder-list"></div></div>
+    </section>
+
+    <section id="tab-activity" class="hidden">
+      <div class="card"><h3>Decision & activity log</h3><div id="activity-list"></div>
+        <button onclick="loadActivity()">Refresh</button></div>
+    </section>
+
+    <section id="tab-ops" class="hidden">
+      <div class="card">
+        <h3>Awaiting approval</h3>
+        <div id="approval-list"></div>
+      </div>
+      <div class="card">
+        <h3>Needs review (recovery)</h3>
+        <div id="review-list"></div>
+        <button onclick="loadOps()">Refresh</button>
+      </div>
+    </section>
+
+    <section id="tab-tools" class="hidden">
+      <div class="card"><h3>Tool permissions</h3>
+        <p class="muted">Changing tool permissions is a sensitive action and asks for
+          fresh re-authentication.</p>
+        <div id="tools-list"></div></div>
+    </section>
+
+    <section id="tab-settings" class="hidden">
+      <div class="card">
+        <h3>Autonomy level</h3>
+        <div class="row">
+          <select id="autonomy-select">
+            <option value="0">0 — Manual</option>
+            <option value="1">1 — Assisted</option>
+            <option value="2">2 — Supervised</option>
+            <option value="3">3 — Autonomous</option>
+            <option value="4">4 — Experimental</option>
+          </select>
+          <button class="primary" onclick="setAutonomy()">Apply</button>
+        </div>
+      </div>
+      <div class="card">
+        <h3>Personality traits</h3>
+        <div id="traits"></div>
+      </div>
+      <div class="card">
+        <h3>Emergency stop</h3>
+        <p class="muted">Halts all tool execution immediately and revokes sessions.</p>
+        <button class="danger" onclick="emergencyStop()">EMERGENCY STOP</button>
+        <button onclick="clearStop()">Clear stop</button>
+      </div>
+    </section>
+  </main>
+</div>
+
+<script>
+let TOKEN = sessionStorage.getItem("nova_token") || "";
+const $ = (id) => document.getElementById(id);
+
+async function api(path, method = "GET", body) {
+  const opts = { method, headers: { "Authorization": "Bearer " + TOKEN } };
+  if (body !== undefined) {
+    opts.headers["Content-Type"] = "application/json";
+    opts.body = JSON.stringify(body);
+  }
+  const resp = await fetch(path, opts);
+  if (resp.status === 401) { showLogin(); throw new Error("unauthorized"); }
+  if (!resp.ok) {
+    const detail = await resp.json().catch(() => ({ detail: resp.statusText }));
+    throw new Error(detail.detail || JSON.stringify(detail));
+  }
+  return resp.json();
+}
+
+function toast(msg, isErr = false) {
+  const el = document.createElement("div");
+  el.className = "toast";
+  if (isErr) el.style.borderColor = "var(--bad)";
+  el.textContent = msg;
+  document.body.appendChild(el);
+  setTimeout(() => el.remove(), 3500);
+}
+
+async function requireStepup() {
+  const token = prompt("Re-enter your dashboard token to authorize this sensitive change:");
+  if (!token) throw new Error("cancelled");
+  const out = await api("/api/security/stepup", "POST", { token });
+  return out.nonce;
+}
+
+async function login() {
+  try {
+    const resp = await fetch("/api/login", { method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ token: $("login-token").value }) });
+    if (!resp.ok) {
+      const d = await resp.json().catch(() => ({}));
+      $("login-error").textContent = d.detail || "sign-in failed";
+      return;
+    }
+    const data = await resp.json();
+    TOKEN = data.session_token;
+    sessionStorage.setItem("nova_token", TOKEN);
+    showApp();
+  } catch (e) { $("login-error").textContent = String(e); }
+}
+
+function logout() {
+  api("/api/logout", "POST").catch(() => {});
+  sessionStorage.removeItem("nova_token");
+  showLogin();
+}
+
+function showLogin() {
+  $("app-view").classList.add("hidden");
+  $("login-view").classList.remove("hidden");
+}
+
+function showApp() {
+  $("login-view").classList.add("hidden");
+  $("app-view").classList.remove("hidden");
+  loadHealth(); loadBriefing(); loadMemories(); loadGoals(); loadProposals();
+  loadReminders(); loadActivity(); loadOps(); loadTools(); loadPersonality();
+  connectEvents();
+}
+
+document.querySelectorAll("#tabs button").forEach(btn => {
+  btn.onclick = () => {
+    document.querySelectorAll("#tabs button").forEach(b => b.classList.remove("active"));
+    btn.classList.add("active");
+    document.querySelectorAll("main > section").forEach(s => s.classList.add("hidden"));
+    $("tab-" + btn.dataset.tab).classList.remove("hidden");
+  };
+});
+
+/* ---- health & status ---- */
+async function loadHealth() {
+  const h = await api("/api/health");
+  $("status-autonomy").textContent = "Autonomy L" + h.autonomy_level;
+  $("status-model").textContent = h.model_configured ? "Model ready" : "No API key";
+  $("status-model").style.color = h.model_configured ? "var(--ok)" : "var(--warn)";
+  $("status-stop").classList.toggle("hidden", !h.emergency_stop);
+  $("status-stop").textContent = "EMERGENCY STOP";
+  $("autonomy-select").value = h.autonomy_level;
+}
+
+/* ---- chat ---- */
+async function sendChat() {
+  const input = $("chat-input");
+  const text = input.value.trim();
+  if (!text) return;
+  input.value = "";
+  appendBubble("user", text);
+  try {
+    const out = await api("/api/chat", "POST",
+      { message: text, conversation_id: window.convId || null });
+    window.convId = out.conversation_id;
+    appendBubble(out.crisis ? "crisis" : "assistant", out.reply);
+    if ($("speak-replies").checked && "speechSynthesis" in window) {
+      const u = new SpeechSynthesisUtterance(out.reply);
+      speechSynthesis.speak(u);
+    }
+  } catch (e) { appendBubble("assistant", "Error: " + e.message); }
+}
+
+function appendBubble(role, text) {
+  const log = $("chat-log");
+  const el = document.createElement("div");
+  el.className = "bubble " + role;
+  el.textContent = text;
+  log.appendChild(el);
+  log.scrollTop = log.scrollHeight;
+}
+
+let listening = false;
+function toggleMic() {
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (!SR) { toast("Speech recognition not available in this browser", true); return; }
+  if (listening) { recognition.stop(); return; }
+  recognition = new SR();
+  recognition.lang = "en-US";
+  recognition.onresult = (e) => { $("chat-input").value = e.results[0][0].transcript; sendChat(); };
+  recognition.onend = () => { listening = false; $("mic-btn").style.opacity = 1; };
+  recognition.start();
+  listening = true;
+  $("mic-btn").style.opacity = 0.5;
+}
+
+/* ---- SSE ---- */
+function connectEvents() {
+  if (window.eventsSource) window.eventsSource.close();
+  window.eventsSource = new EventSource("/api/events");
+}
+
+/* ---- briefing / curiosity / cycle ---- */
+async function loadBriefing() {
+  const b = await api("/api/briefing");
+  const el = $("briefing");
+  const section = (title, rows) => rows.length
+    ? `<h3 style="margin:10px 0 4px">${title}</h3>` + rows.map(r => `<div class="list-item">${r}</div>`).join("")
+    : "";
+  el.innerHTML =
+    section("Active goals", b.goals.map(g => `${esc(g.title)} <span class="tag">${g.status}</span>`)) +
+    section("Pending approvals", b.pending_approvals.map(o => `${esc(o.tool_name)} <span class="tag warn">approval</span>`)) +
+    section("Needs review", b.needs_review.map(o => `${esc(o.tool_name)} <span class="tag bad">review</span>`)) +
+    section("Overdue reminders", b.overdue_reminders.map(r => esc(r.message))) +
+    (b.curiosity_question ? `<h3 style="margin:10px 0 4px">Curiosity</h3><div class="list-item">${esc(b.curiosity_question)}</div>` : "") ||
+    '<p class="muted">All quiet. No goals, approvals or overdue reminders.</p>';
+}
+
+async function runCycle() {
+  try {
+    const out = await api("/api/autonomy/run-cycle", "POST");
+    $("cycle-result").innerHTML = "<pre>" + esc(JSON.stringify(out, null, 2)) + "</pre>";
+  } catch (e) { toast(e.message, true); }
+}
+
+async function generateCuriosity() {
+  const out = await api("/api/curiosity/generate", "POST");
+  $("curiosity").innerHTML = out.question
+    ? `<div class="list-item">${esc(out.question)}<br><span class="muted">${esc(out.why || "")}</span></div>`
+    : '<p class="muted">' + esc(out.why || "No question this cycle.") + "</p>";
+}
+
+/* ---- memory ---- */
+async function loadMemories() {
+  const q = $("mem-query").value.trim();
+  const rows = await api("/api/memories" + (q ? "?query=" + encodeURIComponent(q) : ""));
+  $("mem-list").innerHTML = rows.map(m =>
+    `<div class="list-item">${esc(m.content)}
+      <span class="tag">${m.origin}</span>
+      <span class="tag">imp ${m.importance}</span>
+      <button style="float:right" onclick="deleteMemory(${m.id})">Delete</button>
+     </div>`).join("") || '<p class="muted">No memories yet.</p>';
+}
+
+async function addMemory() {
+  try {
+    await api("/api/memories", "POST", {
+      kind: $("mem-kind").value, origin: $("mem-origin").value,
+      content: $("mem-content").value, importance: parseFloat($("mem-importance").value),
+    });
+    $("mem-content").value = "";
+    loadMemories(); toast("Stored");
+  } catch (e) { toast(e.message, true); }
+}
+
+async function deleteMemory(id) {
+  await api("/api/memories/" + id, "DELETE"); loadMemories();
+}
+
+async function exportMemories() {
+  try {
+    const nonce = await requireStepup();
+    const resp = await fetch("/api/memories/export",
+      { method: "POST", headers: { "Authorization": "Bearer " + TOKEN, "X-Nova-Stepup": nonce } });
+    const data = await resp.json();
+    const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob); a.download = "nova-memories.json"; a.click();
+  } catch (e) { if (e.message !== "cancelled") toast(e.message, true); }
+}
+
+async function purgeMemories() {
+  if (!confirm("Soft-delete ALL memories? (audit rows are kept)")) return;
+  try {
+    const nonce = await requireStepup();
+    await fetch("/api/memories", { method: "DELETE",
+      headers: { "Authorization": "Bearer " + TOKEN, "X-Nova-Stepup": nonce } });
+    loadMemories(); toast("All memories deleted");
+  } catch (e) { if (e.message !== "cancelled") toast(e.message, true); }
+}
+
+/* ---- goals ---- */
+async function loadGoals() {
+  const rows = await api("/api/goals");
+  $("goal-list").innerHTML = rows.map(g =>
+    `<div class="list-item"><b>${esc(g.title)}</b>
+      <span class="tag ${g.status === "active" ? "ok" : ""}">${g.status}</span>
+      <div class="muted">${esc(g.description || "")}</div>
+      ${g.status === "proposed"
+        ? `<button onclick="decideGoal('${g.id}', true)">Approve</button>
+           <button onclick="decideGoal('${g.id}', false)">Reject</button>`
+        : ""}${g.status === "active"
+        ? `<button onclick="planGoal('${g.id}')">Plan with model</button>` : ""}
+     </div>`).join("") || '<p class="muted">No goals.</p>';
+}
+
+async function proposeGoal() {
+  await api("/api/goals", "POST",
+    { title: $("goal-title").value, description: $("goal-desc").value });
+  $("goal-title").value = ""; $("goal-desc").value = ""; loadGoals();
+}
+
+async function decideGoal(id, approved) {
+  await api(`/api/goals/${id}/approve`, "POST", { approved }); loadGoals();
+}
+
+async function planGoal(id) {
+  try {
+    const out = await api(`/api/goals/${id}/plan`, "POST");
+    toast(out.tasks.length + " tasks planned"); loadGoals();
+  } catch (e) { toast(e.message, true); }
+}
+
+/* ---- proposals ---- */
+async function loadProposals() {
+  const rows = await api("/api/proposals");
+  $("proposal-list").innerHTML = rows.map(p => {
+    let content = p.content;
+    try { content = JSON.stringify(JSON.parse(p.content), null, 1); } catch (e) {}
+    return `<div class="list-item"><span class="tag">${p.type}</span>
+      <pre>${esc(content)}</pre>
+      <button onclick="decideProposal('${p.id}', true)">Accept</button>
+      <button onclick="decideProposal('${p.id}', false)">Decline</button></div>`;
+  }).join("") || '<p class="muted">Nothing pending.</p>';
+}
+
+async function decideProposal(id, accept) {
+  await api(`/api/proposals/${id}/decide`, "POST", { accept });
+  loadProposals(); loadPersonality();
+}
+
+/* ---- reminders ---- */
+async function loadReminders() {
+  const rows = await api("/api/reminders");
+  $("reminder-list").innerHTML = rows.map(r =>
+    `<div class="list-item">${esc(r.message)} <span class="tag">${r.due_at}</span></div>`
+  ).join("") || '<p class="muted">Nothing scheduled.</p>';
+}
+
+async function addReminder() {
+  const due = $("rem-due").value;
+  if (!due) { toast("Pick a due time", true); return; }
+  await api("/api/reminders", "POST", {
+    message: $("rem-msg").value,
+    due_at: new Date(due).toISOString(),
+    repeat_seconds: parseFloat($("rem-repeat").value) || null,
+  });
+  loadReminders();
+}
+
+async function fireDue() {
+  const fired = await api("/api/reminders/fire-due", "POST");
+  toast(fired.length + " reminder(s) fired"); loadReminders();
+}
+
+/* ---- activity ---- */
+async function loadActivity() {
+  const rows = await api("/api/activity?limit=80");
+  $("activity-list").innerHTML = rows.map(r =>
+    `<div class="list-item"><span class="tag">${esc(r.actor)}</span>
+      <b>${esc(r.action)}</b> <span class="muted">${esc(r.detail || "")}</span>
+      <div class="muted">${esc(r.created_at)}</div></div>`).join("");
+}
+
+/* ---- operations ---- */
+async function loadOps() {
+  const data = await api("/api/operations");
+  $("approval-list").innerHTML = data.awaiting_approval.map(op =>
+    `<div class="list-item"><b>${esc(op.tool_name)}</b>
+      <pre>${esc(op.args_json)}</pre>
+      <button onclick="approveOp('${op.id}')">Approve</button>
+      <button onclick="declineOp('${op.id}')">Decline</button></div>`).join("")
+    || '<p class="muted">Nothing awaiting approval.</p>';
+  $("review-list").innerHTML = data.needs_review.map(op =>
+    `<div class="list-item"><b>${esc(op.tool_name)}</b>
+      <pre>${esc(op.outcome || "")}</pre>
+      <button onclick="resolveOp('${op.id}', 'mark_done')">It was done</button>
+      <button onclick="resolveOp('${op.id}', 'abandon')">Abandon</button></div>`).join("")
+    || '<p class="muted">Nothing needs review.</p>';
+}
+
+async function approveOp(id) {
+  try {
+    const nonce = await requireStepup();
+    await fetch(`/api/operations/${id}/approve`, { method: "POST",
+      headers: { "Authorization": "Bearer " + TOKEN, "X-Nova-Stepup": nonce } });
+    loadOps();
+  } catch (e) { if (e.message !== "cancelled") toast(e.message, true); }
+}
+
+async function declineOp(id) {
+  try {
+    const nonce = await requireStepup();
+    await fetch(`/api/operations/${id}/decline`, { method: "POST",
+      headers: { "Authorization": "Bearer " + TOKEN, "X-Nova-Stepup": nonce } });
+    loadOps();
+  } catch (e) { if (e.message !== "cancelled") toast(e.message, true); }
+}
+
+async function resolveOp(id, resolution) {
+  try {
+    const nonce = await requireStepup();
+    await fetch(`/api/operations/${id}/resolve`, { method: "POST",
+      headers: { "Authorization": "Bearer " + TOKEN, "X-Nova-Stepup": nonce,
+                 "Content-Type": "application/json" },
+      body: JSON.stringify({ resolution }) });
+    loadOps();
+  } catch (e) { if (e.message !== "cancelled") toast(e.message, true); }
+}
+
+/* ---- tools ---- */
+async function loadTools() {
+  const rows = await api("/api/tools");
+  $("tools-list").innerHTML = rows.map(t =>
+    `<div class="list-item"><b>${esc(t.name)}</b>
+      <span class="tag ${t.risk_class === "sensitive" ? "bad" : "warn"}">${t.risk_class}</span>
+      <span class="tag">${t.source}</span>
+      <div class="muted">${esc(t.description)}</div>
+      <label><input type="checkbox" ${t.allowed ? "checked" : ""} style="width:auto"
+        onchange="setTool('${t.name}', this.checked)"> allowed</label></div>`).join("");
+}
+
+async function setTool(name, allowed) {
+  try {
+    const nonce = await requireStepup();
+    await fetch(`/api/tools/${name}`, { method: "PATCH",
+      headers: { "Authorization": "Bearer " + TOKEN, "X-Nova-Stepup": nonce,
+                 "Content-Type": "application/json" },
+      body: JSON.stringify({ allowed }) });
+    loadTools();
+  } catch (e) { if (e.message !== "cancelled") { toast(e.message, true); loadTools(); } }
+}
+
+/* ---- settings ---- */
+async function setAutonomy() {
+  try {
+    const nonce = await requireStepup();
+    const resp = await fetch("/api/settings", { method: "PATCH",
+      headers: { "Authorization": "Bearer " + TOKEN, "X-Nova-Stepup": nonce,
+                 "Content-Type": "application/json" },
+      body: JSON.stringify({ autonomy_level: parseInt($("autonomy-select").value) }) });
+    if (!resp.ok) throw new Error((await resp.json()).detail);
+    toast("Autonomy updated"); loadHealth();
+  } catch (e) { if (e.message !== "cancelled") toast(e.message, true); }
+}
+
+async function loadPersonality() {
+  const p = await api("/api/personality");
+  $("traits").innerHTML = Object.entries(p.traits).map(([k, v]) =>
+    `<div class="kv"><span>${k}</span>
+      <span><input type="range" min="0" max="1" step="0.05" value="${v}"
+        style="width:200px" oninput="this.nextElementSibling.textContent=this.value"
+        onchange="setTrait('${k}', this.value)">
+      <b style="width:40px;display:inline-block">${v}</b></span></div>`).join("");
+}
+
+async function setTrait(trait, value) {
+  try {
+    const nonce = await requireStepup();
+    await fetch("/api/personality/traits", { method: "PATCH",
+      headers: { "Authorization": "Bearer " + TOKEN, "X-Nova-Stepup": nonce,
+                 "Content-Type": "application/json" },
+      body: JSON.stringify({ trait, value: parseFloat(value) }) });
+    toast("Trait updated");
+  } catch (e) { if (e.message !== "cancelled") { toast(e.message, true); loadPersonality(); } }
+}
+
+async function emergencyStop() {
+  try {
+    const nonce = await requireStepup();
+    await fetch("/api/security/emergency-stop", { method: "POST",
+      headers: { "Authorization": "Bearer " + TOKEN, "X-Nova-Stepup": nonce } });
+    toast("Emergency stop engaged"); loadHealth();
+  } catch (e) { if (e.message !== "cancelled") toast(e.message, true); }
+}
+
+async function clearStop() {
+  try {
+    const nonce = await requireStepup();
+    await fetch("/api/security/emergency-stop/clear", { method: "POST",
+      headers: { "Authorization": "Bearer " + TOKEN, "X-Nova-Stepup": nonce } });
+    toast("Stop cleared"); loadHealth();
+  } catch (e) { if (e.message !== "cancelled") toast(e.message, true); }
+}
+
+function esc(s) {
+  return String(s).replace(/[&<>"']/g,
+    c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+
+if (TOKEN) showApp();
+</script>
+</body>
+</html>

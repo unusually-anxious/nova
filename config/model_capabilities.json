@@ -1,0 +1,14 @@
+{
+  "_note": "Populated by tools/probe_models.py once an API key is configured. The fields below carry the confirmed Phase 0 findings from the original session; model-specific entries are placeholders until the probe is run against the live endpoint.",
+  "probed_at": null,
+  "summary": {
+    "embeddings_endpoint": "absent (confirmed; local hashed n-gram fallback is the recorded Phase 2 decision)",
+    "native_tool_calling": "supported on both models (confirmed finding; Phase 3 executor uses the native path)",
+    "reasoning_token_quirk": "GLM models spend tokens on hidden reasoning: open-ended prompts can exhaust small max_tokens with finish='length' and empty content; default generation budget is 1500"
+  },
+  "rate_limit_profile": {
+    "policy": "handle 429 with Retry-After; one same-model retry, then fallback model; daily budget enforced in ModelManager"
+  },
+  "primary": null,
+  "fallback": null
+}

@@ -1,0 +1,13 @@
+{
+  "endpoint": "https://api.tokenlab.amd.com/v1",
+  "primary_model": "GLM-5.3-Flash",
+  "fallback_model": "DeepSeek-V4.1-Flash",
+  "autonomy_level": 1,
+  "daily_model_calls": 200,
+  "daily_autonomous_actions": 10,
+  "max_tokens": 1500,
+  "context_messages": 12,
+  "dashboard_port": 8717,
+  "quiet_hours": null,
+  "scoring_weights": {"wp": 0.3, "wu": 0.2, "wv": 0.25, "ws": 0.15, "wc": 0.1}
+}

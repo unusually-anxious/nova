@@ -1,0 +1,16 @@
+# Secrets — never commit
+config/secrets.json
+
+# Runtime data
+data/
+*.db
+*.db-wal
+*.db-shm
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+.hypothesis/
+.aicode/
