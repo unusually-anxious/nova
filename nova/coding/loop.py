@@ -177,7 +177,8 @@ class CodingLoop:
                  challenge_reviewer: Any = None,
                  max_verification_rounds: int = 2,
                  dev_memory: Any = None,
-                 lesson_retrieval_enabled: bool = True) -> None:
+                 lesson_retrieval_enabled: bool = True,
+                 performance_ledger: Any = None) -> None:
         if max_iterations < 1:
             raise ValueError("max_iterations must be >= 1")
         self.store = store
@@ -198,6 +199,10 @@ class CodingLoop:
         # off independently (capture continues) per blueprint exit gate.
         self.dev_memory = dev_memory
         self.lesson_retrieval_enabled = bool(lesson_retrieval_enabled)
+        # Phase 6: performance ledger (injected; None keeps prior
+        # behaviour).  Outcomes are graded by verifier/tests, never
+        # by the model -- see _record_routing_outcome.
+        self.performance_ledger = performance_ledger
 
     # -- job API ---------------------------------------------------------
     def submit(self, task: str, workspace_root: str | Path, *,
@@ -395,7 +400,59 @@ class CodingLoop:
         self.trust.record_outcome(job.project_id or job.workspace_root,
                                   bool(success and target == "done"))
         self._retrospective(job, checkpoint, updated.state, result)
+        self._record_routing_outcome(job, checkpoint, updated.state, result)
         return updated
+
+    def _record_routing_outcome(self, job: Job, checkpoint: dict,
+                                state: str,
+                                result: Optional[dict]) -> None:
+        """Phase 6: append a graded outcome to the performance ledger.
+
+        Grader is the independent verifier when a verdict exists, else
+        deterministic tests -- never the model/agent (ledger enforces).
+        Ledger failure never changes the job outcome.
+        """
+        if self.performance_ledger is None:
+            return
+        try:
+            from nova.coding.routing import classify_task, record_job_outcome
+            verdict = checkpoint.get("verification_verdict") or {}
+            test = (result or {}).get("test_result") or {}
+            budget = {}
+            try:
+                budget = self.model.budget_snapshot()
+            except Exception:  # noqa: BLE001
+                budget = {}
+            model = (checkpoint.get("routing_model")
+                     or self.model.model_for("coding")
+                     or "unknown")
+            record_job_outcome(
+                self.performance_ledger,
+                provider=str(checkpoint.get("routing_provider")
+                             or "amd-tokenlab"),
+                model=str(model),
+                version=str(checkpoint.get("routing_model_version")
+                            or "unknown"),
+                task_type=classify_task(job.task),
+                success=(state == "done"),
+                evidence_ref=f"job:{job.id}:state={state}",
+                grader=("verifier" if verdict.get("verdict")
+                        else "tests"),
+                job_id=job.id,
+                project_id=job.project_id or "default",
+                tests_passed=test.get("passed"),
+                tests_failed=test.get("failed"),
+                verifier_verdict=verdict.get("verdict"),
+                defects_found=len(verdict.get("defects") or []),
+                retries=int(checkpoint.get("iteration") or 0),
+                tokens=int(budget.get("tokens") or 0),
+                cost_usd=float(budget.get("cost_usd") or 0.0),
+                decision_id=str(checkpoint.get("routing_decision_id")
+                                or ""))
+            self._event(job.id, "routing_outcome_recorded",
+                        {"state": state, "model": str(model)})
+        except Exception:  # noqa: BLE001
+            self._event(job.id, "routing_outcome_failed", {})
 
     def _retrospective(self, job: Job, checkpoint: dict, outcome: str,
                        result: Optional[dict]) -> None:
