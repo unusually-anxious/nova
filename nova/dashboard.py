@@ -1167,10 +1167,12 @@ def create_app() -> FastAPI:
             if not is_crisis(body.message):
                 _require_not_emergency(core, "chat (model spend)")
         try:
-            from nova.file_dashboard import maybe_generate_from_chat
-            generated = maybe_generate_from_chat(core, body.message)
             result = await core.conversation.handle_user_message(
                 body.message, body.conversation_id)
+            generated = None
+            if not result.get("artifacts"):
+                from nova.file_dashboard import maybe_generate_from_chat
+                generated = maybe_generate_from_chat(core, body.message)
             if generated is not None:
                 result = {**result, "artifacts": [generated["artifact"]],
                           "generated_project": generated["project"]}

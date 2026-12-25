@@ -12,6 +12,7 @@ import json
 import logging
 import re
 import uuid
+from urllib.parse import quote
 
 from nova.config import AgentConfig
 from nova.core.memory import MemoryStore
@@ -77,6 +78,18 @@ def _escape_untrusted(text: object, limit: int = 2000) -> str:
     return encoded.replace("<", "\\u003c").replace(">", "\\u003e")
 
 
+def _truncate(value, limit: int = 6000):
+    text = json.dumps(value, default=str)
+    if len(text) <= limit:
+        return value
+    return {"truncated": True, "preview": text[:limit]}
+
+
+def _looks_like_tools_rejected(exc: Exception) -> bool:
+    text = str(exc).lower()
+    return ("400" in text or "tool" in text) and "budget" not in text
+
+
 def _now() -> str:
     return _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds")
 
@@ -103,6 +116,12 @@ class ConversationEngine:
         # may create a goal *proposal* on explicit execution intent;
         # approval (step-up) still gates execution. None = disabled.
         self.goal_proposer = None
+        # Wired by AgentCore after the ToolRegistry + FileManager exist.
+        # Chat passes real tool definitions to the model and executes
+        # tool calls through the registry boundary (risk/approval
+        # gating preserved). None = tools unavailable (tests/embedded).
+        self.tool_registry = None
+        self.file_manager = None
 
     # -- persistence helpers -------------------------------------------
 
@@ -211,9 +230,30 @@ class ConversationEngine:
                     "and ask them to restate it; do not claim it was "
                     "never said."
                 )
+        tool_defs = self._chat_tool_definitions()
+        capability_block = ""
+        if tool_defs:
+            names = ", ".join(d["function"]["name"] for d in tool_defs)
+            capability_block = (
+                "\n\nTools available to you in this conversation: "
+                + names + ". You DO have tool access: when the user asks "
+                "you to create, read, edit, list, search, move, delete or "
+                "export files/projects, or to write/read notes, call the "
+                "matching tool instead of describing how it could be done. "
+                "Never claim you have no tools, no filesystem access, or "
+                "that no tool definitions were provided. File tools act "
+                "inside isolated project workspaces: call list_projects "
+                "to find project_ids, create_project first when none "
+                "fits, then write_file etc. with that project_id. Only "
+                "claim a file/project was created after a tool result "
+                "confirms it; report tool errors honestly. Sensitive "
+                "tools (e.g. delete_file) require user approval and may "
+                "return approval_required — tell the user to approve in "
+                "the Approvals section; do not claim completion."
+            )
         messages = [{"role": "system",
-                     "content": system + memory_block + emotion_block
-                     + summary_block}]
+                     "content": system + capability_block + memory_block
+                     + emotion_block + summary_block}]
         history = self.db.query(
             "SELECT role, content FROM messages WHERE conversation_id = ? "
             "ORDER BY id DESC LIMIT ?",
@@ -222,8 +262,11 @@ class ConversationEngine:
         for row in reversed(history):  # chronological for the model (C3)
             messages.append({"role": row["role"], "content": row["content"]})
 
+        artifacts: list[dict] = []
+        tool_events: list[dict] = []
         try:
-            result = await self.model.chat(messages)
+            result = await self._chat_with_tools(
+                messages, tool_defs, artifacts, tool_events)
         except ModelError as exc:
             # Missing credential / budget / provider failure: graceful reply,
             # user turn persisted exactly once, never a bare 500 (H10).
@@ -245,6 +288,11 @@ class ConversationEngine:
                 "model_error": str(exc),
             }
         reply = result["content"]
+        if (not reply or not reply.strip()) and tool_events:
+            done = [e for e in tool_events if e.get("ok")]
+            if done:
+                reply = "Done: " + "; ".join(
+                    f"{e['tool']} succeeded" for e in done) + "."
         if not reply or not reply.strip():
             # Never persist/render an empty assistant bubble, whatever
             # model backend produced it.
@@ -287,7 +335,200 @@ class ConversationEngine:
         }
         if goal_proposal:
             out["goal_proposal"] = goal_proposal
+        if artifacts:
+            out["artifacts"] = artifacts
+        if tool_events:
+            out["tool_events"] = tool_events
         return out
+
+
+    # -- chat tools ------------------------------------------------------
+
+    CHAT_TOOL_NAMES = (
+        "list_projects", "create_project", "create_directory",
+        "write_file", "read_file", "edit_file", "delete_file",
+        "move_file", "rename_file", "list_files", "search_files",
+        "export_project", "note_write", "note_read", "note_list",
+    )
+    MAX_TOOL_ROUNDS = 6
+
+    def _chat_tool_definitions(self) -> list[dict]:
+        registry = self.tool_registry
+        if registry is None:
+            return []
+        defs = []
+        for info in registry.list_tools():
+            if info["name"] not in self.CHAT_TOOL_NAMES:
+                continue
+            if not info.get("allowed"):
+                continue
+            schema = info.get("input_schema") or {
+                "type": "object", "properties": {},
+                "additionalProperties": False}
+            defs.append({"type": "function", "function": {
+                "name": info["name"],
+                "description": info["description"],
+                "parameters": schema,
+            }})
+        return defs
+
+    async def _chat_with_tools(self, messages, tool_defs, artifacts,
+                               tool_events):
+        """Bounded tool loop: model -> tool calls -> registry -> results.
+
+        Falls back to a plain completion (plus structured file-intent
+        routing) if the provider rejects the tools parameter.
+        """
+        if not tool_defs:
+            return await self.model.chat(messages)
+        convo = list(messages)
+        result = None
+        for _round in range(self.MAX_TOOL_ROUNDS + 1):
+            try:
+                result = await self.model.chat(convo, tools=tool_defs)
+            except ModelError as exc:
+                if _round == 0 and _looks_like_tools_rejected(exc):
+                    logger.warning("provider rejected tools param: %s", exc)
+                    plain = await self.model.chat(convo)
+                    note = await self._structured_file_fallback(
+                        convo, artifacts, tool_events)
+                    if note:
+                        plain = {**plain, "content":
+                                 (plain.get("content") or "").rstrip()
+                                 + "\n\n" + note}
+                    return plain
+                raise
+            calls = result.get("tool_calls") or []
+            if not calls:
+                return result
+            if _round >= self.MAX_TOOL_ROUNDS:
+                return {**result, "content": (result.get("content") or "")
+                        or "I reached the tool-step limit for this turn; "
+                           "ask me to continue if more is needed."}
+            convo.append({"role": "assistant",
+                          "content": result.get("content") or "",
+                          "tool_calls": calls})
+            for call in calls:
+                convo.append(await self._execute_tool_call(
+                    call, artifacts, tool_events))
+        return result
+
+    async def _execute_tool_call(self, call, artifacts, tool_events):
+        from nova.core.tools import ApprovalRequired, ToolError
+        fn = call.get("function") or {} if isinstance(call, dict) else {}
+        name = fn.get("name") or ""
+        call_id = call.get("id") or uuid.uuid4().hex if isinstance(call, dict) \
+            else uuid.uuid4().hex
+        raw_args = fn.get("arguments")
+        try:
+            args = json.loads(raw_args) if isinstance(raw_args, str) \
+                else (raw_args or {})
+            if not isinstance(args, dict):
+                raise ValueError("arguments must be a JSON object")
+        except (ValueError, TypeError) as exc:
+            tool_events.append({"tool": name, "ok": False,
+                                "error": f"invalid arguments: {exc}"})
+            return {"role": "tool", "tool_call_id": call_id,
+                    "content": json.dumps(
+                        {"ok": False, "error": f"invalid arguments: {exc}"})}
+        if name not in self.CHAT_TOOL_NAMES:
+            tool_events.append({"tool": name, "ok": False,
+                                "error": "tool not available in chat"})
+            return {"role": "tool", "tool_call_id": call_id,
+                    "content": json.dumps(
+                        {"ok": False,
+                         "error": f"tool {name!r} is not available in chat"})}
+        try:
+            # Chat tool calls are made at the user's explicit request in
+            # this conversation: actor="user" (low/medium allowed,
+            # sensitive still approval-gated by the registry).
+            outcome = await self.tool_registry.execute(
+                "user", name, args, source="conversation")
+            payload = outcome.get("result")
+            tool_events.append({"tool": name, "ok": True,
+                                "result": _truncate(payload)})
+            self._collect_artifact(name, payload, artifacts)
+            body = {"ok": True, "result": payload}
+        except ApprovalRequired as exc:
+            tool_events.append({"tool": name, "ok": False,
+                                "approval_required": exc.op_id})
+            body = {"ok": False, "approval_required": True,
+                    "op_id": exc.op_id,
+                    "error": "user approval required; ask the user to "
+                             "approve this operation in Approvals"}
+        except ToolError as exc:
+            tool_events.append({"tool": name, "ok": False,
+                                "error": str(exc)})
+            body = {"ok": False, "error": str(exc)}
+        except Exception as exc:  # noqa: BLE001 — report, never crash chat
+            logger.exception("chat tool %s failed", name)
+            tool_events.append({"tool": name, "ok": False,
+                                "error": str(exc)})
+            body = {"ok": False, "error": str(exc)}
+        return {"role": "tool", "tool_call_id": call_id,
+                "content": json.dumps(_truncate(body), default=str)}
+
+    def _collect_artifact(self, name, payload, artifacts) -> None:
+        if not isinstance(payload, dict):
+            return
+        if name == "export_project" and payload.get("download_url"):
+            artifacts.append(payload)
+        elif name == "write_file" and payload.get("path"):
+            card = dict(payload)
+            project = payload.get("project")
+            if project:
+                card["download_url"] = (
+                    f"/api/files/projects/{project}/download"
+                    f"?path={quote(str(payload['path']))}")
+            artifacts.append(card)
+        elif name == "create_project":
+            proj = payload.get("project") or payload
+            if isinstance(proj, dict) and proj.get("id"):
+                artifacts.append({
+                    "name": proj.get("name") or proj["id"],
+                    "type": "project", "status": "created",
+                    "file_count": payload.get("file_count")
+                    or proj.get("file_count")})
+
+    async def _structured_file_fallback(self, convo, artifacts,
+                                        tool_events) -> str:
+        """Provider without tool calling: route an explicit
+        'create file X with content Y' request through the registry."""
+        user_text = ""
+        for msg in reversed(convo):
+            if msg.get("role") == "user":
+                user_text = str(msg.get("content") or "")
+                break
+        match = re.search(
+            r"create (?:a )?file (?:called |named )?([\w.\-/]+)"
+            r"(?: with (?:the )?content:?\s*(.+))?$",
+            user_text.strip(), re.IGNORECASE | re.DOTALL)
+        if not match or self.file_manager is None:
+            return ""
+        path, content = match.group(1), (match.group(2) or "").strip()
+        try:
+            active = self.file_manager.active_project()
+            if active is None:
+                created = await self.tool_registry.execute(
+                    "user", "create_project", {"name": "Chat Files"},
+                    source="conversation")
+                active = created["result"]
+            outcome = await self.tool_registry.execute(
+                "user", "write_file",
+                {"project_id": active["id"], "path": path,
+                 "content": content, "overwrite": True},
+                source="conversation")
+            payload = outcome.get("result")
+            tool_events.append({"tool": "write_file", "ok": True,
+                                "result": _truncate(payload),
+                                "via": "structured_fallback"})
+            self._collect_artifact("write_file", payload, artifacts)
+            return (f"(Tool calling was unavailable from the model "
+                    f"provider, so I routed this directly: created "
+                    f"{path} in project {active.get('name')!r}.)")
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("structured file fallback failed")
+            return f"(I could not create {path}: {exc})"
 
     def _active_preferences(self) -> dict[str, str]:
         rows = self.db.query(

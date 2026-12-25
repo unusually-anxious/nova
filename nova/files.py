@@ -704,6 +704,11 @@ def register_file_tools(registry, manager: FileManager) -> list[str]:
 
     s = {"type": "string"}
     specs = [
+        ("list_projects", "List project workspaces and their ids "
+         "(call before file tools to find project_id).",
+         lambda: {"projects": manager.list_projects(),
+                  "active": manager.active_project()},
+         "low", schema({}, [])),
         ("create_project", "Create an isolated project workspace (optionally "
          "generate a FastAPI starter with template='fastapi').",
          lambda name, template=None: manager.generate_fastapi_project(name)
