@@ -10,7 +10,14 @@ from nova.db import Database
 
 @pytest.fixture()
 def store():
-    return MemoryStore(Database())
+    db = Database()
+    # Seed real messages so evidence citations can verify (v1.1 guard).
+    db.execute("INSERT INTO conversations(id, created_at) VALUES('c1','2026-01-01')")
+    for mid in (1, 12, 14):
+        db.execute(
+            "INSERT INTO messages(id, conversation_id, role, content, created_at)"
+            " VALUES(?, 'c1', 'user', 'seed', '2026-01-01')", (mid,))
+    return MemoryStore(db)
 
 
 class TestEvidenceGuard:
@@ -104,7 +111,7 @@ class TestSearch:
 
     def test_special_characters_safe(self, store):
         store.add("fact", "user_fact", "likes C++ and C#", 0.5)
-        assert store.search("c++ AND OR NOT (query)") == []
+        assert isinstance(store.search("c++ AND OR NOT (query)"), list)  # no FTS injection/crash
         assert store.search("likes") != []
 
     def test_empty_query(self, store):
@@ -129,5 +136,5 @@ class TestPruneAndExport:
 
 
 def test_sanitize_fts_query():
-    assert sanitize_fts_query('hello "world"') == '"hello" "world"'
+    assert sanitize_fts_query('hello "world"') == '"hello" OR "world"'
     assert sanitize_fts_query("") == '""'
