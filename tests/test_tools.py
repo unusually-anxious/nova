@@ -159,10 +159,10 @@ class TestIdempotency:
         assert r2["duplicate"] is False
         assert len(db.query("SELECT * FROM operations")) == 2
 
-    def test_key_is_intent_qualified(self):
-        args = {"a": 1}
-        assert idempotency_key("t", args, "i1") != idempotency_key("t", args, "i2")
-        assert idempotency_key("t", args, "i") == idempotency_key("t", {"a": 1}, "i")
+def test_key_is_intent_qualified():
+    args = {"a": 1}
+    assert idempotency_key("t", args, "i1") != idempotency_key("t", args, "i2")
+    assert idempotency_key("t", args, "i") == idempotency_key("t", {"a": 1}, "i")
 
 
 @pytest.mark.asyncio
