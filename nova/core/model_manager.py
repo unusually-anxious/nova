@@ -653,6 +653,14 @@ class ModelManager:
                 tool_calls = []
             if not isinstance(tool_calls, list):
                 raise ModelError(f"model {model} returned malformed tool_calls")
+            if not content.strip() and not tool_calls:
+                # Empty completion (e.g. reasoning model spent the whole
+                # token budget thinking): treat as a model failure so the
+                # fallback model is tried, instead of persisting/rendering
+                # an empty assistant reply.
+                raise ModelError(
+                    f"model {model} returned an empty completion "
+                    f"(finish_reason={choice.get('finish_reason')!r})")
             usage = data.get("usage")
             prompt_tokens, completion_tokens, total, estimated = \
                 self._parse_usage(usage, model, prompt_estimate, content)

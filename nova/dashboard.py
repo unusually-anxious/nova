@@ -1715,7 +1715,8 @@ def main() -> None:
     """Launcher: hard-binds 127.0.0.1 on the configured dashboard port (M7)."""
     import uvicorn
 
-    config = AgentConfig.from_file(Path("config") / "app.json")
+    from nova.core.agent_core import _default_base_dir
+    config = AgentConfig.from_file(_default_base_dir() / "config" / "app.json")
     uvicorn.run(create_app(), host="127.0.0.1", port=config.dashboard_port)
 
 

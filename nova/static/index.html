@@ -552,6 +552,7 @@ function showApp() {
   loadGoals(); loadProposals(); loadPreferences(); loadReminders();
   loadActivity(); loadOps(); loadTools(); loadPersonality(); loadTopics();
   loadDev();
+  restoreConversation();
   connectEvents();
 }
 
@@ -577,6 +578,23 @@ async function loadHealth() {
 }
 
 /* ---- chat ---- */
+async function restoreConversation() {
+  // No web-storage persistence (security policy): recover the most
+  // recent conversation from the server so a page refresh does not
+  // silently start a new conversation and lose context.
+  try {
+    if (!convId) {
+      const convs = await api("/api/conversations?limit=1");
+      if (Array.isArray(convs) && convs.length && convs[0].id) convId = convs[0].id;
+    }
+    if (!convId) return;
+    const msgs = await api("/api/conversations/" + encodeURIComponent(convId) + "/messages?limit=200");
+    if (!Array.isArray(msgs) || !msgs.length) return;
+    const log = $("chat-log"); clear(log);
+    for (const m of msgs) appendBubble(m.role === "user" ? "user" : "assistant", m.content);
+  } catch (e) { convId = null; }
+}
+
 async function sendChat() {
   const input = $("chat-input");
   const text = input.value.trim();
@@ -587,7 +605,7 @@ async function sendChat() {
     const out = await api("/api/chat", "POST",
       { message: text, conversation_id: convId });
     convId = out.conversation_id;
-    appendBubble(out.crisis ? "crisis" : "assistant", out.reply);
+    appendBubble(out.crisis ? "crisis" : "assistant", (out.reply && out.reply.trim()) ? out.reply : "(empty reply — refresh to check saved history)");
     if ($("speak-replies").checked && "speechSynthesis" in window) {
       speechSynthesis.speak(new SpeechSynthesisUtterance(out.reply));
     }

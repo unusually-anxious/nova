@@ -212,11 +212,23 @@ class DeliberationEngine:
                         "available_tools": tool_catalog,
                     }).replace("<", "\\u003c").replace(">", "\\u003e")},
                 ],
-                max_tokens=800,
+                # Structured output: route to the fallback/structured
+                # model (primary reasoning models can spend the whole
+                # budget thinking and truncate the JSON, which used to
+                # degrade planning to one unstructured, unexecuted task)
+                # and allow enough tokens for the step array.
+                model=self.config.fallback_model,
+                max_tokens=2000,
                 temperature=0.2,
             )
             text = result["content"].strip().strip("`").removeprefix("json")
-            data = json.loads(text)
+            try:
+                data = json.loads(text)
+            except json.JSONDecodeError:
+                start, end = text.find("["), text.rfind("]")
+                if start < 0 or end <= start:
+                    raise
+                data = json.loads(text[start:end + 1])
             if not isinstance(data, list):
                 raise ValueError("planner output is not a JSON array")
             steps = []
