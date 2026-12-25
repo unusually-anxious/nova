@@ -54,6 +54,7 @@ STATES = (
     "planning",
     "implementing",
     "testing",
+    "verifying",
     "debugging",
     "awaiting_approval",
     "escalated",
@@ -81,11 +82,12 @@ TRANSITIONS: Dict[str, frozenset] = {
     "understanding": frozenset({"planning"}) | _SIDE_EXITS,
     "planning": frozenset({"implementing", "understanding"}) | _SIDE_EXITS,
     "implementing": frozenset({"testing", "debugging", "planning"}) | _SIDE_EXITS,
-    "testing": frozenset({"debugging", "implementing", "planning"}) | _SIDE_EXITS,
+    "testing": frozenset({"debugging", "implementing", "planning", "verifying"}) | _SIDE_EXITS,
+    "verifying": frozenset({"debugging", "implementing", "testing", "planning"}) | _SIDE_EXITS,
     "debugging": frozenset({"implementing", "testing", "planning"}) | _SIDE_EXITS,
     # A human decision resumes work (or ends the job); no silent wrap-up.
     "awaiting_approval": frozenset(
-        {"implementing", "testing", "debugging", "planning", "cancelled", "failed"}
+        {"implementing", "testing", "verifying", "debugging", "planning", "cancelled", "failed"}
     ),
     # Escalation is resolved by re-queueing or abandoning the job.
     "escalated": frozenset({"queued", "cancelled", "failed"}),
@@ -104,6 +106,7 @@ _RECOVERABLE_STATES = (
     "planning",
     "implementing",
     "testing",
+    "verifying",
     "debugging",
     "reporting",
 )
@@ -113,7 +116,7 @@ CHECKPOINT_MAX_BYTES = 256 * 1024
 MAX_CHECKPOINT_BYTES = CHECKPOINT_MAX_BYTES
 
 _BUSY_TIMEOUT_MS = 10_000
-_SCHEMA_VERSION = "1"
+_SCHEMA_VERSION = "2"
 
 # Key fragments (lowercase) whose values are stripped from exported bundles.
 _SECRET_KEY_FRAGMENTS = (
@@ -142,7 +145,7 @@ CREATE TABLE IF NOT EXISTS jobs(
   workspace_root TEXT NOT NULL,
   task TEXT NOT NULL,
   state TEXT NOT NULL CHECK(state IN (
-    'queued','understanding','planning','implementing','testing',
+    'queued','understanding','planning','implementing','testing','verifying',
     'debugging','awaiting_approval','escalated','reporting',
     'done','failed','cancelled')),
   autonomy_level INTEGER NOT NULL CHECK(autonomy_level BETWEEN 0 AND 4),
@@ -320,16 +323,27 @@ class JobStore:
             if self.path is not None:
                 self._conn.execute("PRAGMA journal_mode=WAL")
             self._conn.execute("PRAGMA synchronous=FULL")
+            # Migration pragmas must be set outside a transaction.
+            self._conn.execute("PRAGMA legacy_alter_table=ON")
+            self._conn.execute("PRAGMA foreign_keys=OFF")
             with self._write_tx():
                 # Not executescript(): it implicitly commits, which would
                 # break the surrounding BEGIN IMMEDIATE transaction.
                 for statement in _SCHEMA.split(";"):
                     if statement.strip():
                         self._conn.execute(statement)
+                self._migrate_verifying_state()
                 self._conn.execute(
-                    "INSERT OR IGNORE INTO meta(key, value) VALUES (?, ?)",
+                    "INSERT INTO meta(key, value) VALUES (?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                     ("schema_version", _SCHEMA_VERSION),
                 )
+            self._conn.execute("PRAGMA foreign_keys=ON")
+            self._conn.execute("PRAGMA legacy_alter_table=OFF")
+            violations = self._conn.execute(
+                "PRAGMA foreign_key_check").fetchall()
+            if violations:
+                raise JobError("job store foreign-key check failed")
         except BaseException:
             self._conn.close()
             self._closed = True
@@ -339,6 +353,38 @@ class JobStore:
                 self._restrict_perms(Path(str(self.path) + suffix))
 
     # -- plumbing ---------------------------------------------------------
+
+    def _migrate_verifying_state(self) -> None:
+        """Phase 4: add 'verifying' to the jobs.state CHECK constraint.
+
+        Existing (schema v1) databases are rebuilt in-place inside the
+        caller's BEGIN IMMEDIATE transaction; all rows are preserved.
+        """
+        row = self._conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='jobs'"
+        ).fetchone()
+        if row is None or "'verifying'" in (row[0] or ""):
+            return
+        try:
+            self._conn.execute("ALTER TABLE jobs RENAME TO jobs_pre_v2")
+            for statement in _SCHEMA.split(";"):
+                stmt = statement.strip()
+                if stmt.startswith("CREATE TABLE IF NOT EXISTS jobs("):
+                    self._conn.execute(stmt)
+            cols = ("seq,id,project_id,workspace_root,task,state,"
+                    "autonomy_level,trusted,budget_json,checkpoint_json,"
+                    "result_json,error,cancel_requested,created_at,"
+                    "updated_at,started_at,finished_at")
+            self._conn.execute(
+                "INSERT INTO jobs(%s) SELECT %s FROM jobs_pre_v2"
+                % (cols, cols))
+            self._conn.execute("DROP TABLE jobs_pre_v2")
+            for statement in _SCHEMA.split(";"):
+                stmt = statement.strip()
+                if stmt.startswith("CREATE INDEX"):
+                    self._conn.execute(stmt)
+        finally:
+            pass
 
     @staticmethod
     def _restrict_perms(path: Path, create: bool = False) -> None:

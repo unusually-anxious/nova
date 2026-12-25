@@ -172,7 +172,10 @@ class CodingLoop:
                  *, policy: Optional[ApprovalPolicy] = None,
                  state_root: str | Path,
                  max_iterations: int = 6,
-                 trust_tracker: Optional[EarnedTrustTracker] = None) -> None:
+                 trust_tracker: Optional[EarnedTrustTracker] = None,
+                 verification_enabled: bool = True,
+                 challenge_reviewer: Any = None,
+                 max_verification_rounds: int = 2) -> None:
         if max_iterations < 1:
             raise ValueError("max_iterations must be >= 1")
         self.store = store
@@ -182,6 +185,11 @@ class CodingLoop:
         self.state_root.mkdir(parents=True, exist_ok=True)
         self.max_iterations = max_iterations
         self.trust = trust_tracker or EarnedTrustTracker()
+        # Phase 4: independent verification gates "done" by default;
+        # challenge reviewer is injected (it spends model budget).
+        self.verification_enabled = bool(verification_enabled)
+        self.challenge_reviewer = challenge_reviewer
+        self.max_verification_rounds = max(0, int(max_verification_rounds))
 
     # -- job API ---------------------------------------------------------
     def submit(self, task: str, workspace_root: str | Path, *,
@@ -332,6 +340,14 @@ class CodingLoop:
         current = self.store.get(job.id)
         if current.state in ("done", "failed", "cancelled"):
             return current
+        if success and self.verification_enabled:
+            verdict = checkpoint.get("verification_verdict") or {}
+            if verdict.get("verdict") != "pass":
+                success = False
+                error = ("refusing success without independent "
+                         "verification pass (verdict=%r)"
+                         % verdict.get("verdict"))
+                escalate = True
         if success:
             # Test-before-done: refuse success without passing evidence.
             test = (result or {}).get("test_result") or {}
@@ -426,7 +442,9 @@ class CodingLoop:
                 if test.get("exit_code") == 0 \
                         and int(test.get("failed", 0)) == 0 \
                         and int(test.get("errors", 0)) == 0:
-                    checkpoint["stage"] = "reporting"
+                    checkpoint["stage"] = ("verifying"
+                                           if self.verification_enabled
+                                           else "reporting")
                     self._checkpoint(job_id, checkpoint)
                     continue
                 if iteration >= self.max_iterations:
@@ -476,6 +494,47 @@ class CodingLoop:
                 checkpoint["step_index"] = 0
                 checkpoint.pop("test_result", None)
                 checkpoint["stage"] = "implementing"
+                self._checkpoint(job_id, checkpoint)
+                continue
+
+            if stage == "verifying":
+                self._transition(job_id, "verifying")
+                verdict = await self._verify(job, checkpoint, coding)
+                checkpoint["verification_verdict"] = verdict
+                checkpoint["verification_rounds"] = int(
+                    checkpoint.get("verification_rounds", 0)) + 1
+                self._checkpoint(job_id, checkpoint)
+                self._event(job_id, "verification_verdict",
+                            {"verdict": verdict.get("verdict"),
+                             "defects": len(verdict.get("defects") or []),
+                             "findings": len(verdict.get("findings") or [])})
+                if verdict.get("verdict") == "pass":
+                    checkpoint["stage"] = "reporting"
+                    self._checkpoint(job_id, checkpoint)
+                    continue
+                rounds = int(checkpoint.get("verification_rounds", 0))
+                if rounds > self.max_verification_rounds or \
+                        iteration >= self.max_iterations:
+                    return self._finish(
+                        job, checkpoint, success=False, escalate=True,
+                        error="independent verification %s after %d "
+                              "round(s); unresolved defects escalated"
+                              % (verdict.get("verdict"), rounds),
+                        result=self._result(job, checkpoint, coding,
+                                            success=False))
+                # Defect loop back to debugging with reproduced evidence.
+                defects = verdict.get("defects") or []
+                checkpoint["test_result"] = {
+                    "exit_code": 1, "failed": max(1, len(defects)),
+                    "errors": 0,
+                    "failing": ["verification:%s" % d.get("id", "defect")
+                                for d in defects] or ["verification"],
+                    "output_excerpt": json.dumps(
+                        {"verdict": verdict.get("verdict"),
+                         "defects": defects,
+                         "findings": verdict.get("findings")},
+                        default=str)[:6000]}
+                checkpoint["stage"] = "debugging"
                 self._checkpoint(job_id, checkpoint)
                 continue
 
@@ -646,6 +705,80 @@ class CodingLoop:
                      "failed": result.get("failed")})
         return result
 
+    async def _verify(self, job: Job, checkpoint: dict,
+                      coding: CodingTools) -> dict:
+        """Phase 4 independent verification + optional challenge review.
+
+        Runs in a clean copy (verifier), never edits source, and the
+        author loop cannot write its own verdict: this method is the
+        only path that sets checkpoint['verification_verdict'].
+        """
+        from nova.coding.verification import IndependentVerifier
+        diff_text = ""
+        try:
+            diff = coding.git_diff()
+            diff_text = json.dumps(diff, default=str)
+        except Exception:  # noqa: BLE001
+            diff_text = ""
+        verifier = IndependentVerifier(
+            job.workspace_root,
+            state_root=self.state_root / job.id / "verification")
+        verdict = verifier.verify(
+            spec=job.task, candidate_diff=diff_text or None,
+            evidence_ledger_path=str(
+                self.state_root / job.id / "coding" / "evidence.jsonl"))
+        # Security review role over the diff.
+        try:
+            from nova.coding.roles import SecurityReviewer
+            findings = SecurityReviewer().scan_diff(diff_text)
+            blocking = [f for f in findings
+                        if f.get("severity") in ("critical", "high")]
+            verdict.setdefault("findings", []).extend(findings)
+            if blocking and verdict.get("verdict") == "pass":
+                verdict["verdict"] = "needs_changes"
+        except Exception as exc:  # noqa: BLE001
+            verdict.setdefault("findings", []).append(
+                {"severity": "medium", "category": "security-review-error",
+                 "message": str(exc)[:500]})
+        # Challenge reviewer (injected; spends its own budget).
+        if self.challenge_reviewer is not None:
+            try:
+                report = await self.challenge_reviewer.review(
+                    job.task, diff_text)
+                verdict["challenge_report"] = {
+                    k: report.get(k) for k in
+                    ("defects", "unreproduced_claims", "tests_run",
+                     "calls", "tokens", "cost_usd", "metrics")}
+                verdict["challenge_report"]["regression_proposals"] = [
+                    {k: v for k, v in prop.items() if k != "content"}
+                    for prop in (report.get("regression_proposals") or [])]
+                defects = report.get("defects") or []
+                blocking = [d for d in defects if d.get("severity")
+                            in ("critical", "high", "medium")]
+                if blocking:
+                    verdict.setdefault("defects", []).extend(blocking)
+                    verdict["verdict"] = "needs_changes"
+            except Exception as exc:  # noqa: BLE001
+                verdict.setdefault("findings", []).append(
+                    {"severity": "medium", "category": "challenge-error",
+                     "message": str(exc)[:500]})
+                if verdict.get("verdict") == "pass":
+                    verdict["verdict"] = "needs_changes"
+        try:
+            coding.ledger.record(
+                "verification verdict %s for job %s"
+                % (verdict.get("verdict"), job.id),
+                kind="verification", job_id=job.id,
+                outputs_excerpt=json.dumps(
+                    {"verdict": verdict.get("verdict"),
+                     "defects": len(verdict.get("defects") or []),
+                     "diff_hash": verdict.get("diff_hash")},
+                    default=str),
+                extra={"verdict": verdict.get("verdict")})
+        except Exception:  # noqa: BLE001
+            pass
+        return verdict
+
     def _result(self, job: Job, checkpoint: dict, coding: CodingTools,
                 *, success: bool) -> dict:
         diff_excerpt = ""
@@ -672,6 +805,7 @@ class CodingLoop:
             "model_calls": checkpoint.get("model_calls", []),
             "budget": budget,
             "step_errors": checkpoint.get("step_errors", []),
+            "verification_verdict": checkpoint.get("verification_verdict"),
         }
         try:
             evidence_id = coding.ledger.record(
