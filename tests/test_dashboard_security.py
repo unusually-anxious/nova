@@ -48,9 +48,11 @@ def _login(client) -> dict:
     return {}
 
 
-def _stepup(client, method: str, resource: str) -> dict:
+def _stepup(client, method: str, resource: str, params=None,
+            ceiling=None) -> dict:
     resp = client.post("/api/security/stepup", json={
-        "token": DASHBOARD_TOKEN, "method": method, "resource": resource})
+        "token": DASHBOARD_TOKEN, "method": method, "resource": resource,
+        "params": params or {}, "ceiling": ceiling})
     assert resp.status_code == 200, resp.text
     return {"X-Nova-Stepup": resp.json()["nonce"]}
 
@@ -80,7 +82,8 @@ class TestCookieOnlyLogin:
 
     def test_logout_clears_cookie_audits_and_clears_stepups(self, client):
         _login(client)
-        _stepup(client, "PATCH", "/api/settings")
+        _stepup(client, "PATCH", "/api/settings",
+                params={"autonomy_level": 2}, ceiling=2)
         assert dashboard_module._STATE.auth._stepup  # one outstanding nonce
         resp = client.post("/api/logout")
         assert resp.status_code == 200
@@ -101,24 +104,29 @@ class TestStepupBinding:
         wrong_method = _stepup(client, "POST", "/api/settings")
         assert client.patch("/api/settings", headers=wrong_method,
                             json={"autonomy_level": 2}).status_code == 403
-        right = _stepup(client, "PATCH", "/api/settings")
+        right = _stepup(client, "PATCH", "/api/settings",
+                        params={"autonomy_level": 2}, ceiling=2)
         assert client.patch("/api/settings", headers=right,
                             json={"autonomy_level": 2}).status_code == 200
 
     def test_nonce_bound_to_session(self, client):
         _login(client)
-        nonce = _stepup(client, "PATCH", "/api/settings")
+        nonce = _stepup(client, "PATCH", "/api/settings",
+                        params={"autonomy_level": 2}, ceiling=2)
         with TestClient(client.app) as other:
             _login(other)  # different session, same dashboard token
             assert other.patch("/api/settings", headers=nonce,
                                json={"autonomy_level": 2}).status_code == 403
-            own = _stepup(other, "PATCH", "/api/settings")
+            own = _stepup(other, "PATCH", "/api/settings",
+                          params={"autonomy_level": 2}, ceiling=2)
             assert other.patch("/api/settings", headers=own,
                                json={"autonomy_level": 2}).status_code == 200
 
     def test_outstanding_nonce_cap_evicts_oldest(self, client):
         _login(client)
-        nonces = [_stepup(client, "PATCH", "/api/settings") for _ in range(4)]
+        nonces = [_stepup(client, "PATCH", "/api/settings",
+                          params={"autonomy_level": 2}, ceiling=2)
+                  for _ in range(4)]
         # Cap is 3 per session: the first was evicted by the fourth.
         assert client.patch("/api/settings", headers=nonces[0],
                             json={"autonomy_level": 2}).status_code == 403
@@ -127,7 +135,8 @@ class TestStepupBinding:
 
     def test_emergency_stop_clears_all_stepups(self, client):
         _login(client)
-        _stepup(client, "PATCH", "/api/settings")
+        _stepup(client, "PATCH", "/api/settings",
+                params={"autonomy_level": 2}, ceiling=2)
         stop = _stepup(client, "POST", "/api/security/emergency-stop")
         assert client.post("/api/security/emergency-stop",
                            headers=stop).status_code == 200
@@ -142,7 +151,9 @@ class TestSensitiveReclassification:
         # user_fact creation itself is sensitive now (B7).
         assert client.post("/api/memories", json={
             "content": "a fact", "origin": "user_fact"}).status_code == 403
-        stepped = _stepup(client, "POST", "/api/memories")
+        stepped = _stepup(client, "POST", "/api/memories",
+                          params={"content": "a fact",
+                                  "origin": "user_fact"})
         created = client.post("/api/memories", headers=stepped, json={
             "content": "a fact", "origin": "user_fact"}).json()
         mid = created["id"]
@@ -206,14 +217,16 @@ class TestAutonomyValidation:
     @pytest.mark.parametrize("bad", [5, -1, True, 2.5, "3", None])
     def test_invalid_autonomy_rejected(self, client, bad):
         _login(client)
-        stepped = _stepup(client, "PATCH", "/api/settings")
+        stepped = _stepup(client, "PATCH", "/api/settings",
+                          params={"autonomy_level": bad})
         resp = client.patch("/api/settings", headers=stepped,
                             json={"autonomy_level": bad})
         assert resp.status_code == 422, (bad, resp.text)
 
     def test_autonomy_persisted_to_db_and_config(self, client):
         _login(client)
-        stepped = _stepup(client, "PATCH", "/api/settings")
+        stepped = _stepup(client, "PATCH", "/api/settings",
+                          params={"autonomy_level": 3}, ceiling=3)
         assert client.patch("/api/settings", headers=stepped,
                             json={"autonomy_level": 3}).status_code == 200
         assert _core().config.autonomy_level == 3
@@ -246,12 +259,14 @@ class TestRateLimiting:
         _login(client)
         for _ in range(5):
             resp = client.post("/api/security/stepup", json={
-                "token": "wrong", "method": "PATCH", "resource": "/api/settings"})
+                "token": "wrong", "method": "PATCH", "resource": "/api/settings",
+                "params": {"autonomy_level": 2}, "ceiling": 2})
             assert resp.status_code == 401
         # Even the correct token is throttled now (shared per-source bucket).
         resp = client.post("/api/security/stepup", json={
             "token": DASHBOARD_TOKEN, "method": "PATCH",
-            "resource": "/api/settings"})
+            "resource": "/api/settings",
+            "params": {"autonomy_level": 2}, "ceiling": 2})
         assert resp.status_code == 429
 
 
@@ -360,10 +375,14 @@ class TestLimitsAndMasking:
 class TestExportAndPurgePrivacy:
     def test_export_excludes_deleted_by_default(self, client):
         _login(client)
-        stepped = _stepup(client, "POST", "/api/memories")
+        stepped = _stepup(client, "POST", "/api/memories",
+                          params={"content": "keep this memory",
+                                  "origin": "user_fact"})
         assert client.post("/api/memories", headers=stepped, json={
             "content": "keep this memory", "origin": "user_fact"}).status_code == 200
-        stepped = _stepup(client, "POST", "/api/memories")
+        stepped = _stepup(client, "POST", "/api/memories",
+                          params={"content": "delete this memory",
+                                  "origin": "user_fact"})
         doomed = client.post("/api/memories", headers=stepped, json={
             "content": "delete this memory", "origin": "user_fact"}).json()
         stepped = _stepup(client, "DELETE", f"/api/memories/{doomed['id']}")
@@ -376,17 +395,22 @@ class TestExportAndPurgePrivacy:
         assert "keep this memory" in contents
         assert "delete this memory" not in contents
 
-        stepped = _stepup(client, "POST", "/api/memories/export")
+        stepped = _stepup(client, "POST", "/api/memories/export",
+                          params={"include_inactive": True})
         full = client.post("/api/memories/export", headers=stepped,
                            json={"include_inactive": True}).json()
         assert "delete this memory" in [m["content"] for m in full]
 
     def test_bulk_purge_hard_deletes_everything(self, client):
         _login(client)
-        stepped = _stepup(client, "POST", "/api/memories")
+        stepped = _stepup(client, "POST", "/api/memories",
+                          params={"content": "one",
+                                  "origin": "user_fact"})
         assert client.post("/api/memories", headers=stepped, json={
             "content": "one", "origin": "user_fact"}).status_code == 200
-        stepped = _stepup(client, "POST", "/api/memories")
+        stepped = _stepup(client, "POST", "/api/memories",
+                          params={"content": "two",
+                                  "origin": "user_fact"})
         second = client.post("/api/memories", headers=stepped, json={
             "content": "two", "origin": "user_fact"}).json()
         stepped = _stepup(client, "DELETE", f"/api/memories/{second['id']}")
@@ -407,7 +431,9 @@ class TestNewRoutes:
         assert client.post("/api/preferences/feedback", json={
             "key": "tone", "value": "concise", "kind": "explicit",
             "positive": True}).status_code == 403
-        stepped = _stepup(client, "POST", "/api/preferences/feedback")
+        stepped = _stepup(client, "POST", "/api/preferences/feedback",
+                          params={"key": "tone", "value": "concise",
+                                  "kind": "explicit", "positive": True})
         resp = client.post("/api/preferences/feedback", headers=stepped, json={
             "key": "tone", "value": "concise", "kind": "explicit",
             "positive": True})
@@ -454,7 +480,8 @@ class TestNewRoutes:
         assert client.post("/api/memories/contradictions/7/resolve",
                            json={"accept": True}).status_code == 403
         stepped = _stepup(client, "POST",
-                          "/api/memories/contradictions/7/resolve")
+                          "/api/memories/contradictions/7/resolve",
+                          params={"accept": True})
         resp = client.post("/api/memories/contradictions/7/resolve",
                            headers=stepped, json={"accept": True})
         assert resp.status_code == 200
@@ -479,16 +506,20 @@ class TestNewRoutes:
 class TestErrorMapping:
     def test_known_errors_are_not_bare_500(self, client):
         _login(client)
-        stepped = _stepup(client, "PATCH", "/api/personality/traits")
+        stepped = _stepup(client, "PATCH", "/api/personality/traits",
+                          params={"trait": "nope", "value": 0.5})
         assert client.patch("/api/personality/traits", headers=stepped, json={
             "trait": "nope", "value": 0.5}).status_code == 400
-        stepped = _stepup(client, "PATCH", "/api/tools/nope_tool")
+        stepped = _stepup(client, "PATCH", "/api/tools/nope_tool",
+                          params={"allowed": True})
         assert client.patch("/api/tools/nope_tool", headers=stepped,
                             json={"allowed": True}).status_code == 404
-        stepped = _stepup(client, "PATCH", "/api/memories/999999")
+        stepped = _stepup(client, "PATCH", "/api/memories/999999",
+                          params={"content": "x"})
         assert client.patch("/api/memories/999999", headers=stepped,
                             json={"content": "x"}).status_code == 404
-        stepped = _stepup(client, "POST", "/api/proposals/nope/decide")
+        stepped = _stepup(client, "POST", "/api/proposals/nope/decide",
+                          params={"accept": True})
         assert client.post("/api/proposals/nope/decide", headers=stepped,
                            json={"accept": True}).status_code == 400
         stepped = _stepup(client, "POST", "/api/operations/nope/approve")
@@ -546,7 +577,8 @@ class TestFrontendStatic:
 class TestStepupExpiryAndOpsDecline:
     def test_expired_nonce_rejected(self, client):
         _login(client)
-        headers = _stepup(client, "PATCH", "/api/settings")
+        headers = _stepup(client, "PATCH", "/api/settings",
+                          params={"autonomy_level": 2}, ceiling=2)
         auth = dashboard_module._STATE.auth
         for record in auth._stepup.values():
             record["expires"] = 0  # force expiry
