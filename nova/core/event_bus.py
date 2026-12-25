@@ -1,11 +1,24 @@
 """Publish/subscribe event bus with handler isolation.
 
-Both sync and async handlers are supported: a sync handler (e.g. the
-dashboard SSE queue push) runs inline and its return value is used as-is;
-if it returns an awaitable, that awaitable is awaited. Async handlers are
-bounded by a timeout so one slow subscriber cannot block a publisher
-indefinitely. Handler failures are logged, never propagated to publishers
-or to sibling handlers.
+Both sync and async handlers are supported, and BOTH are bounded by
+``handler_timeout`` so one slow subscriber cannot block a publisher
+indefinitely:
+
+- async handlers are awaited with ``asyncio.wait_for``;
+- sync handlers run in a worker thread (``asyncio.to_thread``), never
+  inline on the event loop, so a blocking sync handler cannot stall
+  the loop or the publisher. If it returns an awaitable, that awaitable
+  is awaited within the same overall deadline.
+
+Timeout semantics for sync handlers: ``publish`` stops waiting at the
+deadline and logs a warning, but Python cannot kill the worker thread —
+the handler keeps running in the background until it returns. Handlers
+must therefore be thread-safe, must not assume they run on the event
+loop thread (use ``loop.call_soon_threadsafe`` to touch loop state),
+and should be short-lived; a permanently hung handler permanently
+occupies one default-executor thread. Handler side-effect ordering
+between subscribers is not guaranteed. Handler failures are logged,
+never propagated to publishers or to sibling handlers.
 """
 
 from __future__ import annotations
@@ -83,6 +96,19 @@ class EventBus:
     async def _run(self, handler: Handler, payload: dict[str, Any]) -> None:
         # Each handler gets its own shallow copy so one handler mutating the
         # payload cannot affect siblings or the publisher.
-        result = handler(dict(payload))
+        deadline = asyncio.get_running_loop().time() + self.handler_timeout
+
+        def remaining() -> float:
+            return max(0.0, deadline - asyncio.get_running_loop().time())
+
+        if inspect.iscoroutinefunction(handler):
+            await asyncio.wait_for(handler(dict(payload)),
+                                   timeout=remaining())
+            return
+        # Sync handler: worker thread, bounded wait. On timeout wait_for
+        # cancels our wait; the thread itself cannot be killed and runs
+        # to completion in the background (documented above).
+        result = await asyncio.wait_for(
+            asyncio.to_thread(handler, dict(payload)), timeout=remaining())
         if inspect.isawaitable(result):
-            await asyncio.wait_for(result, timeout=self.handler_timeout)
+            await asyncio.wait_for(result, timeout=remaining())

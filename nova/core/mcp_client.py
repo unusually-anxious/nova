@@ -27,6 +27,7 @@ from collections import deque
 from pathlib import Path
 from typing import Any
 
+from nova.core.schema_validation import SchemaError, validate_schema
 from nova.core.tools import ToolRegistry, ToolSpec
 
 logger = logging.getLogger(__name__)
@@ -35,6 +36,11 @@ PROTOCOL_VERSION = "2024-11-05"
 DEFAULT_TIMEOUT = 30.0
 MAX_DESCRIPTION_CHARS = 500
 MAX_SCHEMA_BYTES = 16_384
+MAX_LINE_BYTES = 8 * 1024 * 1024  # hard cap per JSON-RPC line (B5)
+MAX_TOOLS = 1000
+MAX_TOOL_PAGES = 20
+MAX_SERVER_REQUEST_TASKS = 16
+SEND_TIMEOUT = 10.0
 _STDERR_TAIL_LINES = 100
 
 # Tool/server names end up in the dashboard DOM and in registry keys; keep them
@@ -91,6 +97,8 @@ class McpClient:
         self._write_lock = asyncio.Lock()
         self._stderr_tail: deque[str] = deque(maxlen=_STDERR_TAIL_LINES)
         self._closed = False
+        self._server_tasks: set[asyncio.Task] = set()
+        self._stdout_buffer = bytearray()
         self._loop: asyncio.AbstractEventLoop | None = None
 
     async def start(self, command: str, args: list[str] | None = None,
@@ -123,7 +131,7 @@ class McpClient:
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
-                env=build_scrubbed_env(env),
+                env=build_scrubbed_env(env), limit=MAX_LINE_BYTES,
                 cwd=str(cwd) if cwd is not None else None,
             )
         except OSError as exc:
@@ -172,6 +180,9 @@ class McpClient:
                         await asyncio.wait_for(proc.wait(), timeout=5)
                     except Exception:  # noqa: BLE001
                         pass
+        for task in list(self._server_tasks):
+            task.cancel()
+        self._server_tasks.clear()
         running = self._running_loop()
         current = asyncio.current_task() if running is not None else None
         # Let reader/stderr see EOF and close their pipes naturally first;
@@ -215,11 +226,30 @@ class McpClient:
         return "\n".join(self._stderr_tail)
 
     async def list_tools(self, timeout: float | None = None) -> list[dict]:
-        result = await self._request("tools/list", {}, timeout=timeout)
-        tools = result.get("tools", [])
-        if not isinstance(tools, list):
-            raise McpError("MCP tools/list returned a non-list 'tools'")
-        return [dict(t) for t in tools if isinstance(t, dict)]
+        """Follow tools/list pagination, capped at MAX_TOOLS (documented)."""
+        tools: list[dict] = []
+        cursor: str | None = None
+        seen_cursors: set[str] = set()
+        for _ in range(MAX_TOOL_PAGES):
+            params = {"cursor": cursor} if cursor else {}
+            result = await self._request("tools/list", params, timeout=timeout)
+            page = result.get("tools", [])
+            if not isinstance(page, list):
+                raise McpError("MCP tools/list returned a non-list 'tools'")
+            tools.extend(dict(t) for t in page if isinstance(t, dict))
+            if len(tools) >= MAX_TOOLS:
+                logger.warning("MCP tools/list capped at %d tools", MAX_TOOLS)
+                return tools[:MAX_TOOLS]
+            cursor = result.get("nextCursor")
+            if not cursor:
+                return tools
+            if not isinstance(cursor, str) or len(cursor) > 500 \
+                    or cursor in seen_cursors:
+                raise McpError("MCP tools/list returned an invalid cursor")
+            seen_cursors.add(cursor)
+        logger.warning("MCP tools/list pagination capped at %d pages",
+                       MAX_TOOL_PAGES)
+        return tools[:MAX_TOOLS]
 
     async def call_tool(self, name: str, arguments: dict,
                         timeout: float | None = None,
@@ -283,12 +313,40 @@ class McpClient:
         if proc is None or proc.stdin is None:
             raise McpError("MCP server process is not running")
         data = (json.dumps(message) + "\n").encode("utf-8")
-        async with self._write_lock:
-            try:
-                proc.stdin.write(data)
-                await proc.stdin.drain()
-            except (ConnectionError, BrokenPipeError, RuntimeError) as exc:
-                raise McpError(f"MCP server connection lost: {exc}") from exc
+        try:
+            await asyncio.wait_for(self._write_lock.acquire(),
+                                   timeout=SEND_TIMEOUT)
+        except asyncio.TimeoutError as exc:
+            raise McpError("MCP send timed out waiting for write lock") from exc
+        try:
+            proc.stdin.write(data)
+            await asyncio.wait_for(proc.stdin.drain(), timeout=SEND_TIMEOUT)
+        except asyncio.TimeoutError as exc:
+            # A wedged pipe must not hold the lock/connection forever.
+            self._fail_all_pending(McpError("MCP send timed out"))
+            raise McpError("MCP send timed out") from exc
+        except (ConnectionError, BrokenPipeError, RuntimeError) as exc:
+            raise McpError(f"MCP server connection lost: {exc}") from exc
+        finally:
+            self._write_lock.release()
+
+    async def _readline_chunked(self, stream) -> bytes:
+        """Read one line in chunks up to MAX_LINE_BYTES (no 64KiB limit)."""
+        while True:
+            idx = self._stdout_buffer.find(b"\n")
+            if idx >= 0:
+                line = bytes(self._stdout_buffer[:idx + 1])
+                del self._stdout_buffer[:idx + 1]
+                return line
+            if len(self._stdout_buffer) > MAX_LINE_BYTES:
+                raise McpError(
+                    f"MCP message exceeds {MAX_LINE_BYTES} bytes; closing")
+            chunk = await stream.read(65_536)
+            if not chunk:
+                line = bytes(self._stdout_buffer)
+                self._stdout_buffer.clear()
+                return line
+            self._stdout_buffer.extend(chunk)
 
     async def _reader(self) -> None:
         """Route responses to pending futures by id; ignore notifications."""
@@ -296,7 +354,7 @@ class McpClient:
         assert proc is not None and proc.stdout is not None
         try:
             while True:
-                line = await proc.stdout.readline()
+                line = await self._readline_chunked(proc.stdout)
                 if not line:
                     break
                 line = line.strip()
@@ -314,10 +372,15 @@ class McpClient:
                     continue
                 if "method" in message and "id" in message:
                     # Server-initiated request: we support none of them.
-                    asyncio.create_task(self._send({
+                    if len(self._server_tasks) >= MAX_SERVER_REQUEST_TASKS:
+                        logger.warning("dropping excess MCP server request")
+                        continue
+                    task = asyncio.create_task(self._send({
                         "jsonrpc": "2.0", "id": message["id"],
                         "error": {"code": -32601,
                                   "message": "method not supported by client"}}))
+                    self._server_tasks.add(task)
+                    task.add_done_callback(self._server_tasks.discard)
                     continue
                 if "id" not in message:
                     logger.debug("MCP notification: %s", message.get("method"))
@@ -348,12 +411,19 @@ class McpClient:
         if proc is None or proc.stderr is None:
             return
         try:
+            buffer = bytearray()
             while True:
-                line = await proc.stderr.readline()
-                if not line:
+                chunk = await proc.stderr.read(8192)
+                if not chunk:
                     return
-                self._stderr_tail.append(
-                    line.decode("utf-8", errors="replace").rstrip()[:500])
+                buffer.extend(chunk)
+                if len(buffer) > 65_536:  # discard flood without newline
+                    del buffer[:-1024]
+                while b"\n" in buffer:
+                    idx = buffer.find(b"\n")
+                    line = bytes(buffer[:idx + 1]); del buffer[:idx + 1]
+                    self._stderr_tail.append(
+                        line.decode("utf-8", errors="replace").rstrip()[:500])
         except asyncio.CancelledError:
             raise
         except Exception:  # noqa: BLE001 - draining is best-effort
@@ -372,17 +442,30 @@ class McpClient:
                     lambda f=future: None if f.done() else f.set_exception(error))
 
 
+_RESTRICTIVE_SCHEMA = {"type": "object", "additionalProperties": False}
+
+
 def _sanitize_schema(tool: dict) -> dict:
+    """Fail closed: missing/oversized/invalid schema -> no-arg-only schema.
+
+    Never permissive: a tool whose declared schema cannot be trusted may
+    only be called with {} until the server declares a valid schema.
+    """
     schema = tool.get("inputSchema")
     if not isinstance(schema, dict):
-        return {"type": "object", "additionalProperties": True}
+        logger.warning("MCP tool %r has no inputSchema; restricting to {}",
+                       tool.get("name"))
+        return dict(_RESTRICTIVE_SCHEMA)
     try:
         if len(json.dumps(schema)) > MAX_SCHEMA_BYTES:
-            logger.warning("MCP tool %r inputSchema too large; using permissive "
-                           "object schema", tool.get("name"))
-            return {"type": "object", "additionalProperties": True}
-    except (TypeError, ValueError):
-        return {"type": "object", "additionalProperties": True}
+            logger.warning("MCP tool %r inputSchema too large; restricting",
+                           tool.get("name"))
+            return dict(_RESTRICTIVE_SCHEMA)
+        validate_schema(schema)
+    except (TypeError, ValueError, SchemaError) as exc:
+        logger.warning("MCP tool %r inputSchema invalid (%s); restricting",
+                       tool.get("name"), exc)
+        return dict(_RESTRICTIVE_SCHEMA)
     return copy.deepcopy(schema)
 
 
@@ -449,22 +532,31 @@ class McpBridge:
                     logger.warning("skipping MCP tool %r: name already "
                                    "registered (collision)", name)
                     continue
-                description = str(tool.get("description", ""))[:MAX_DESCRIPTION_CHARS]
-                spec = _make_spec(
-                    name=name,
-                    description=description,
-                    handler=self._make_handler(server_name, remote_name),
-                    risk_class="sensitive",      # remote tools start locked down
-                    idempotent=False,
-                    metadata={"source": f"mcp:{server_name}"},
-                    input_schema=_sanitize_schema(tool),
-                )
-                self.registry.register(spec)
-                registered.append(name)
-                # Reset to denied explicitly: a reconnected/changed server must
-                # not inherit a permission granted to a previous incarnation.
-                self.registry.set_permission(name, False)
-                result.append({"name": name, "description": description})
+                description = " ".join(
+                    re.sub(r"[\x00-\x1f\x7f]+", " ",
+                           str(tool.get("description", ""))).split()
+                )[:MAX_DESCRIPTION_CHARS]
+                try:
+                    spec = _make_spec(
+                        name=name,
+                        description=description,
+                        handler=self._make_handler(server_name, remote_name),
+                        risk_class="sensitive",      # remote tools start locked down
+                        idempotent=False,
+                        metadata={"source": f"mcp:{server_name}"},
+                        input_schema=_sanitize_schema(tool),
+                    )
+                    self.registry.register(spec)
+                    registered.append(name)
+                    # Reset to denied explicitly: a reconnected/changed server must
+                    # not inherit a permission granted to a previous incarnation.
+                    self.registry.set_permission(name, False)
+                    result.append({"name": name, "description": description})
+                except Exception as exc:  # per-tool isolation (B5)
+                    logger.warning('skipping MCP tool %r: %s', name, exc)
+                    if name in registered:
+                        registered.remove(name); self._unregister(name)
+                    continue
             return result
         except BaseException:
             self._clients.pop(server_name, None)

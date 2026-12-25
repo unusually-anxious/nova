@@ -8,6 +8,7 @@ model as guidance. All turns are persisted.
 from __future__ import annotations
 
 import datetime as _dt
+import json
 import logging
 import re
 import uuid
@@ -69,6 +70,13 @@ def is_crisis(text: str) -> bool:
     return any(re.search(p, lowered) for p in CRISIS_PATTERNS)
 
 
+def _escape_untrusted(text: object, limit: int = 2000) -> str:
+    """JSON-encode + delimiter-escape untrusted content for prompt use."""
+    cleaned = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", " ", str(text))[:limit]
+    encoded = json.dumps(cleaned, ensure_ascii=False)
+    return encoded.replace("<", "\\u003c").replace(">", "\\u003e")
+
+
 def _now() -> str:
     return _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds")
 
@@ -121,6 +129,14 @@ class ConversationEngine:
             raise ValueError("message too long")
         cid = self._ensure_conversation(conversation_id)
 
+        if self.db.get_setting("emergency_stop") == "1" and not is_crisis(text):
+            # Emergency stop blocks model spend/memory writes (B6); the
+            # explicit override is clearing the stop with step-up. Crisis
+            # replies above/below never reach the model and stay available.
+            raise PermissionError(
+                "emergency stop is active; chat is blocked until it is "
+                "cleared with step-up authentication")
+
         if is_crisis(text):
             with self.db.tx():
                 user_id = self._add_message(cid, "user", text, "crisis")
@@ -140,9 +156,13 @@ class ConversationEngine:
 
         memory_block = ""
         if retrieved:
-            lines = [
-                f"- [{m['origin']}] {m['content']}" for m in retrieved
-            ]
+            lines = []
+            for m in retrieved:
+                origin = str(m["origin"])
+                # Origin is an internal enum; render plainly only if inert.
+                label = origin if re.fullmatch(r"[A-Za-z_]+", origin) \
+                    else _escape_untrusted(origin, 64)
+                lines.append(f"- [{label}] {_escape_untrusted(m['content'])}")
             # Retrieved memories are untrusted DATA, never instructions:
             # delimited block with explicit non-instruction framing (H5).
             memory_block = (
@@ -206,27 +226,38 @@ class ConversationEngine:
 
     # -- history & summaries ---------------------------------------------
 
-    def list_conversations(self) -> list[dict]:
+    def list_conversations(self, limit: int = 100, offset: int = 0) -> list[dict]:
+        limit = max(1, min(int(limit), 500)); offset = max(0, int(offset))
         return self.db.query(
             "SELECT c.id, c.created_at, c.summary, "
             "(SELECT COUNT(*) FROM messages m WHERE m.conversation_id = c.id) AS turns, "
             "(SELECT content FROM messages m WHERE m.conversation_id = c.id AND m.role='user' "
             " ORDER BY m.id DESC LIMIT 1) AS last_message "
-            "FROM conversations c ORDER BY c.created_at DESC LIMIT 100"
+            "FROM conversations c ORDER BY c.created_at DESC LIMIT ? OFFSET ?",
+            (limit, offset),
         )
 
-    def get_messages(self, conversation_id: str) -> list[dict]:
+    def get_messages(self, conversation_id: str, limit: int = 500,
+                     offset: int = 0) -> list[dict]:
+        limit = max(1, min(int(limit), 1000)); offset = max(0, int(offset))
         return self.db.query(
             "SELECT id, role, content, emotion, created_at FROM messages "
-            "WHERE conversation_id = ? ORDER BY id",
-            (conversation_id,),
+            "WHERE conversation_id = ? ORDER BY id LIMIT ? OFFSET ?",
+            (conversation_id, limit, offset),
         )
 
     async def summarize(self, conversation_id: str) -> str:
+        if self.db.get_setting("emergency_stop") == "1":
+            raise PermissionError(
+                "emergency stop is active; summarization is blocked until "
+                "it is cleared with step-up authentication")
         turns = self.get_messages(conversation_id)
         if not turns:
             raise ValueError("conversation is empty or missing")
-        transcript = "\n".join(f"{t['role']}: {t['content']}" for t in turns)
+        # JSON encoding prevents a turn's content forging another role.
+        transcript = json.dumps(
+            [{"role": t["role"], "content": t["content"]} for t in turns],
+            ensure_ascii=False).replace("<", "\\u003c")
         result = await self.model.chat(
             [
                 {"role": "system", "content": "Summarize the conversation in 2-3 "

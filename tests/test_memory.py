@@ -61,8 +61,11 @@ class TestValidation:
 
 class TestLifecycle:
     def test_supersede(self, store):
+        # v1.1.1 (A4/B1): replacement requires explicit user approval;
+        # a bare user_fact claim no longer supersedes on its own.
         old = store.add("fact", "user_fact", "lives in Berlin", 0.8)
-        new = store.supersede(old, "fact", "user_fact", "lives in Oslo", 0.9)
+        new = store.supersede(old, "fact", "user_fact", "lives in Oslo", 0.9,
+                              actor="user")
         assert store.get(old)["status"] == "superseded"
         assert store.get(old)["superseded_by"] == new
         assert store.get(new)["status"] == "active"
@@ -72,7 +75,7 @@ class TestLifecycle:
         old = store.add("fact", "user_fact", "x", 0.5)
         store.delete(old)
         with pytest.raises(MemoryError):
-            store.supersede(old, "fact", "user_fact", "y", 0.5)
+            store.supersede(old, "fact", "user_fact", "y", 0.5, actor="user")
 
     def test_soft_delete_keeps_audit_row(self, store):
         mid = store.add("fact", "user_fact", "x", 0.5)
@@ -87,7 +90,8 @@ class TestLifecycle:
 
     def test_correct(self, store):
         mid = store.add("fact", "user_fact", "likes team A", 0.7)
-        store.correct(mid, "likes team B")
+        # v1.1.1 (B1): correct() requires explicit actor="user".
+        store.correct(mid, "likes team B", actor="user")
         assert store.get(mid)["content"] == "likes team B"
 
 
@@ -121,9 +125,13 @@ class TestSearch:
 
 class TestPruneAndExport:
     def test_prune_keeps_top_importance(self, store):
+        # v1.1.1 (A6): prune is opt-in and never deletes user facts, so
+        # this now uses agent-origin rows and enabled=True. The default
+        # prune() call deletes nothing (see stabilization tests).
         for i in range(10):
-            store.add("fact", "user_fact", f"memory {i}", i / 10)
-        removed = store.prune(keep_max=5)
+            store.add("fact", "agent_observation", f"memory {i}", i / 10,
+                      evidence="msg:1")
+        removed = store.prune(keep_max=5, enabled=True)
         assert removed == 5
         remaining = store.active()
         assert len(remaining) == 5

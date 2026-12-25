@@ -91,7 +91,7 @@ Open http://127.0.0.1:8717 in Android Chrome. Code targets Python 3.10+
     retries and failures (bounds spend).
   - `daily_successful_model_calls` — successful calls (defaults to
     `daily_model_calls` when null).
-  - `daily_token_budget` — total tokens across all attempts (provider-reported usage when available, otherwise a documented ~4-chars/token estimate; reserved atomically before each attempt).
+  - `daily_token_budget` — total tokens across all attempts (provider-reported usage when available, otherwise a documented ~4-chars/token estimate). Honest bound: a provider can report more usage for a single call than was reserved, so settled usage can exceed the budget by that call's overage; the budget then blocks further calls, it cannot claw back spend already incurred.
   - `daily_autonomous_actions` — autonomous tool actions per day.
 - `config/secrets.json` (gitignored, mode 0600, written atomically) —
   `api_key`, dashboard token hash. Never commit. Or set `NOVA_API_KEY` in the
@@ -114,7 +114,10 @@ Open http://127.0.0.1:8717 in Android Chrome. Code targets Python 3.10+
   `hash(tool, canonical args, intent_id)` idempotency → verify. Approving a
   queued operation re-checks emergency stop and tool permission first.
 - **Cooperative cancellation / emergency stop.** Emergency stop halts new
-  tool execution, revokes all sessions, and signals in-flight handlers that
+  tool execution, blocks chat/summarization/consolidation/goal-planning/
+  curiosity generation and memory/preference writes (model spend and memory
+  writes stop too; crisis replies, which never reach the model, remain),
+  revokes all sessions, and signals in-flight handlers that
   declare a cancellation token to abort. A handler that ignores the token
   may still complete its external effect; such operations are recorded as
   interrupted with possible external effects and surfaced for review rather
@@ -122,7 +125,9 @@ Open http://127.0.0.1:8717 in Android Chrome. Code targets Python 3.10+
   done / safe re-run / escalate to `needs_review`.
 - **Dashboard auth.** Server-side hashed sessions via HttpOnly cookie only.
   Sensitive changes (autonomy level, tool permissions, personality, memory
-  purge/export, emergency stop, approvals) require a step-up nonce obtained
+  purge/export, `user_fact`/`confirmed_fact` creation, explicit preference
+  setting, goal approval/planning, curiosity generation, emergency stop,
+  approvals) require a step-up nonce obtained
   by re-entering the dashboard token in a masked field; each nonce is
   single-use, short-lived, and bound to the session, action, and resource it
   was issued for. Tokens never travel in URLs. Host/Origin are validated and
@@ -133,10 +138,14 @@ Open http://127.0.0.1:8717 in Android Chrome. Code targets Python 3.10+
   validates cited evidence against actual user messages and downgrades
   unverifiable claims; interpretations/assumptions require evidence and are
   excluded from retrieval by default. This reduces — it cannot eliminate —
-  fabricated or poisoned memories; retrieved memories are injected as
-  delimited data, not instructions. When a new memory contradicts an
-  existing one, it is flagged for your review; similarity alone never
-  auto-supersedes (deletes) the old memory.
+  fabricated or poisoned memories; retrieved memories, preferences, and
+  tool descriptions/schemas are escaped/delimited as data, not instructions
+  (this is a structural mitigation, not a guarantee against prompt
+  injection). When a new memory contradicts an existing one, it is flagged
+  for your review; similarity alone never auto-supersedes (deletes) the old
+  memory. Review is the gate only insofar as the candidate is quarantined
+  until decided — check the contradiction queue rather than assuming an
+  unreviewed candidate is inert in older databases.
 - **Privacy operations.** Export contains active memories only by default (deleted/superseded content is excluded). Hard
   purge permanently deletes memory content (including superseded/deleted
   rows and their full-text index entries); soft delete alone does not.
@@ -149,16 +158,29 @@ Open http://127.0.0.1:8717 in Android Chrome. Code targets Python 3.10+
   explicitly list per server, so `NOVA_API_KEY` and other secrets are not
   inherited; server/tool names are validated; remote tools register as
   sensitive, non-idempotent, permission-denied (reconnecting resets any
-  prior grant), with their declared input schema enforced by the boundary;
-  requests are time-bounded and multiplexed.
+  prior grant), with their declared input schema enforced by the boundary
+  (missing/oversized/invalid schemas fail closed to no-argument-only);
+  requests are time-bounded and multiplexed, messages are capped at 8 MiB
+  per line, and tool listing follows pagination up to 1,000 tools.
 - **Secrets.** The API key comes from `NOVA_API_KEY` or the 0600
   `config/secrets.json`; it is never logged, never sent anywhere except the
   configured model endpoint, and proxy environment variables are not trusted
   for model traffic. `.gitignore` covers secrets, keys, databases, exports,
   and logs — still check `git status` before committing.
 - **Migrations.** Schema migrations are versioned and interruption-safe:
-  each runs transactionally with integrity checks, and a failed/interrupted
-  migration rolls back rather than leaving a half-migrated database.
+  each runs transactionally with integrity checks before commit, a refreshed
+  0600 pre-migration backup is kept (one file), and a failed/interrupted
+  migration rolls back rather than leaving a half-migrated database. A
+  database from a newer schema version is refused before any mutation.
+- **Maintenance and retention are opt-in.** Hourly preference decay and
+  memory pruning do NOT run by default; enable them explicitly via the
+  `maintenance_decay_enabled` / `maintenance_prune_enabled` settings.
+  Log/session/operation retention pruning is likewise opt-in
+  (`retention_enabled`, `retention_days`, default 90) and never deletes
+  memories. Without opting in, logs and history grow unboundedly.
+- **Reminders** persist as pending notifications until acknowledged
+  (`POST /api/notifications/{id}/ack`) and are replayed to the dashboard on
+  reconnect, but nothing fires while the process is stopped.
 
 ## Honest limitations
 
@@ -166,6 +188,12 @@ Open http://127.0.0.1:8717 in Android Chrome. Code targets Python 3.10+
   without a key or network, chat/autonomy/curiosity cannot run (local state,
   dashboard, and tools still work).
 - Autonomy is bounded by design: sensitive tools always need your approval,
-  and the autonomy level caps what runs unattended.
+  and the autonomy level caps what runs unattended. At level 1, approved-goal
+  tasks queue for approval unattended but do not execute. Cancellation is
+  cooperative: a handler that ignores its token may complete its effect.
+- A stolen dashboard session can still chat (spending model budget within
+  its caps), propose goals, and read local state; step-up protects the
+  high-trust writes listed above, not reads or chat. Keep the dashboard on
+  localhost.
 - Voice is the browser's Web Speech API, whose recognition may itself use a
   cloud service depending on the browser.

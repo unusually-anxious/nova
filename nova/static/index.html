@@ -181,7 +181,7 @@
         </div>
         <p><textarea id="mem-content" rows="2" placeholder="e.g. Favorite tea is jasmine green tea"></textarea></p>
         <button class="primary" id="mem-add-btn">Store</button>
-        <span class="muted">confirmed_fact asks for step-up.</span>
+        <span class="muted">user_fact/confirmed_fact ask for step-up.</span>
       </div>
       <div class="card">
         <h3>Search</h3>
@@ -192,6 +192,7 @@
       </div>
       <div class="card">
         <h3>Memory contradictions</h3>
+        <p class="muted">Proposed memories are quarantined (not used) until you decide. Rejecting removes the proposal; accepting replaces the existing memory.</p>
         <div id="contradiction-list"></div>
         <button id="contradictions-refresh">Refresh</button>
       </div>
@@ -545,7 +546,7 @@ async function runCycle() {
 
 async function generateCuriosity() {
   try {
-    const out = await api("/api/curiosity/generate", "POST");
+    const out = await sensitiveApi("/api/curiosity/generate", "POST");
     const root = $("curiosity");
     clear(root);
     if (out.question) {
@@ -620,7 +621,7 @@ async function addMemory() {
     importance: parseFloat($("mem-importance").value),
   };
   try {
-    if (body.origin === "confirmed_fact") {
+    if (body.origin === "confirmed_fact" || body.origin === "user_fact") {
       await sensitiveApi("/api/memories", "POST", body);
     } else {
       await api("/api/memories", "POST", body);
@@ -646,14 +647,15 @@ async function loadContradictions() {
       d.appendChild(el("pre", "", JSON.stringify(c, null, 1)));
     }
     d.append(
-      button("Accept new", async () => {
+      button("Accept new (replace existing)", async () => {
+        if (!confirm("Replace the existing memory with the proposed one?\n\nExisting: " + existing + "\n\nProposed: " + proposed)) return;
         try {
           await sensitiveApi("/api/memories/contradictions/" + c.id + "/resolve",
             "POST", { accept: true });
           loadContradictions(); loadMemories();
         } catch (e) { reportError(e); }
       }),
-      button("Keep existing", async () => {
+      button("Reject new (keep existing)", async () => {
         try {
           await sensitiveApi("/api/memories/contradictions/" + c.id + "/resolve",
             "POST", { accept: false });
@@ -722,7 +724,7 @@ async function decideGoal(id, approved) {
 }
 async function planGoal(id) {
   try {
-    const out = await api("/api/goals/" + encodeURIComponent(id) + "/plan", "POST");
+    const out = await sensitiveApi("/api/goals/" + encodeURIComponent(id) + "/plan", "POST");
     toast(out.tasks.length + " tasks planned");
     loadGoals();
   } catch (e) { reportError(e); }
@@ -766,7 +768,7 @@ async function loadPreferences() {
 }
 async function savePreference() {
   try {
-    await api("/api/preferences/feedback", "POST", {
+    await sensitiveApi("/api/preferences/feedback", "POST", {
       key: $("pref-key").value, value: $("pref-value").value,
       kind: "explicit", positive: true,
     });

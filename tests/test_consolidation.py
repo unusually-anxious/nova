@@ -60,7 +60,11 @@ class TestConsolidation:
         conv = Consolidator(MemoryStore(db), model, conversation)
         stored = await conv.consolidate(cid)
         assert len(stored) == 1
-        assert stored[0]["origin"] == "user_fact"
+        # v1.1.1 (B1): consolidation cannot mint user_fact (citation is
+        # not entailment); the claim is downgraded and quarantined.
+        assert stored[0]["origin"] == "agent_interpretation"
+        assert stored[0]["confidence"] <= 0.5
+        assert stored[0]["status"] != "active"
         assert stored[0]["importance"] == 1.0
         assert stored[0]["evidence"].startswith("msg:")  # real message id (v1.1)
 

@@ -245,9 +245,12 @@ class TestBridgeSecurity:
             schema = _spec_schema(reg, "mcp_tester_echo")
             assert schema["required"] == ["text"]
             assert schema["additionalProperties"] is False
-            # Tools without a schema get a permissive object schema.
+            # Tools without a schema get a RESTRICTIVE object schema:
+            # no arguments are accepted (a permissive schema would let a
+            # prompt-injected caller pass arbitrary args to an
+            # undescribed tool).
             assert _spec_schema(reg, "mcp_tester_env_keys") == {
-                "type": "object", "additionalProperties": True}
+                "type": "object", "additionalProperties": False}
         finally:
             await bridge.disconnect_async("tester")
 

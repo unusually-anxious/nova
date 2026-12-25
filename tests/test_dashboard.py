@@ -127,7 +127,14 @@ class TestChatApi:
 class TestMemoriesApi:
     def test_add_list_correct_delete(self, client):
         headers = _login(client)
-        created = client.post("/api/memories", headers=headers, json={
+        # Minting a user_fact requires step-up (B7): a stolen session alone
+        # must not create high-trust memories.
+        assert client.post("/api/memories", headers=headers, json={
+            "kind": "fact", "origin": "user_fact",
+            "content": "favorite tea is jasmine green tea", "importance": 0.9,
+        }).status_code == 403
+        stepped = _stepup(client, headers, "POST", "/api/memories")
+        created = client.post("/api/memories", headers=stepped, json={
             "kind": "fact", "origin": "user_fact",
             "content": "favorite tea is jasmine green tea", "importance": 0.9,
         }).json()
@@ -163,8 +170,13 @@ class TestMemoriesApi:
 
     def test_bulk_delete_requires_stepup(self, client):
         headers = _login(client)
-        client.post("/api/memories", headers=headers,
-                    json={"content": "keep me", "origin": "user_fact"})
+        assert client.post("/api/memories", headers=headers,
+                           json={"content": "keep me",
+                                 "origin": "user_fact"}).status_code == 403
+        stepped = _stepup(client, headers, "POST", "/api/memories")
+        assert client.post("/api/memories", headers=stepped,
+                           json={"content": "keep me",
+                                 "origin": "user_fact"}).status_code == 200
         resp = client.delete("/api/memories", headers=headers)
         assert resp.status_code == 403
         stepped = _stepup(client, headers, "DELETE", "/api/memories")
@@ -225,6 +237,14 @@ class TestStepUp:
         stepped = _stepup(client, headers, "POST", "/api/security/emergency-stop")
         ok = client.post("/api/security/emergency-stop", headers=stepped)
         assert ok.status_code == 200
+        # Emergency stop revokes sessions, and unauthenticated health must
+        # not leak state (no emergency_stop/initialized keys at all).
+        health = client.get("/api/health", headers=headers).json()
+        assert "emergency_stop" not in health
+        assert "initialized" not in health
+        assert client.get("/api/memories", headers=headers).status_code == 401
+        # After re-login the authenticated health view confirms the halt.
+        headers = _login(client)
         health = client.get("/api/health", headers=headers).json()
         assert health["emergency_stop"] is True
 
@@ -242,8 +262,14 @@ class TestGoalsAndOps:
         approved = client.post(f"/api/goals/{goal['goal_id']}/approve", headers=stepped,
                                json={"approved": True}).json()
         assert approved["status"] == "active"
+        # Planning spends model budget + creates tasks: step-up required.
+        assert client.post(f"/api/goals/{goal['goal_id']}/plan",
+                           headers=headers).status_code == 403
+        stepped = _stepup(client, headers, "POST",
+                          f"/api/goals/{goal['goal_id']}/plan")
         # No API key: planning falls back to a single task.
-        planned = client.post(f"/api/goals/{goal['goal_id']}/plan", headers=headers).json()
+        planned = client.post(f"/api/goals/{goal['goal_id']}/plan",
+                              headers=stepped).json()
         assert len(planned["tasks"]) == 1
 
     def test_goal_proposal_logged_for_user(self, client):
@@ -309,7 +335,11 @@ class TestSchedulerApi:
 class TestCuriosityAndLearning:
     def test_curiosity_generate_without_interests(self, client):
         headers = _login(client)
-        out = client.post("/api/curiosity/generate", headers=headers).json()
+        # Generation spends model budget: step-up required (B7).
+        assert client.post("/api/curiosity/generate",
+                           headers=headers).status_code == 403
+        stepped = _stepup(client, headers, "POST", "/api/curiosity/generate")
+        out = client.post("/api/curiosity/generate", headers=stepped).json()
         assert out["question"] is None
 
     def test_learning_proposal_decision(self, client):

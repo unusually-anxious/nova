@@ -8,8 +8,10 @@ sent to it. Scoring weights must be finite numbers.
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import math
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -42,8 +44,49 @@ def _require_nonempty_str(name: str, value: Any) -> str:
     return value
 
 
+_HOST_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?")
+
+
+def _validate_hostname(hostname: str, endpoint: str) -> None:
+    """Reject space/underscore/empty-label hosts urlparse happily accepts.
+
+    A hostname with a space (or other non-DNS characters) would either
+    fail obscurely at request time or, worse, be interpreted differently
+    by the HTTP client than by this validator.
+    """
+    try:
+        ipaddress.ip_address(hostname)
+        return  # IPv4 / IPv6 literal (urlparse strips [] for IPv6)
+    except ValueError:
+        pass
+    host = hostname[:-1] if hostname.endswith(".") else hostname
+    if not host or len(host) > 253:
+        raise ConfigError(f"endpoint host is invalid, got {endpoint!r}")
+    for label in host.split("."):
+        if not label or len(label) > 63 or not _HOST_LABEL.fullmatch(label):
+            raise ConfigError(f"endpoint host is invalid, got {endpoint!r}")
+
+
 def _validate_endpoint(value: Any) -> str:
     endpoint = _require_nonempty_str("endpoint", value)
+    # No whitespace/control characters anywhere (incl. in the host or
+    # path): clients strip/encode them inconsistently, which is exactly
+    # how validator-vs-client URL confusion happens.
+    if endpoint != endpoint.strip() or any(
+            ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F
+            for ch in endpoint):
+        raise ConfigError(
+            f"endpoint must not contain whitespace or control characters, "
+            f"got {endpoint!r}"
+        )
+    # Query/fragment have no business on a model base endpoint: a query
+    # could smuggle parameters past review, a fragment is silently
+    # dropped by clients (validator/client disagreement).
+    if "?" in endpoint or "#" in endpoint:
+        raise ConfigError(
+            f"endpoint must not contain a query string or fragment, "
+            f"got {endpoint!r}"
+        )
     parsed = urlparse(endpoint)
     if parsed.scheme not in ("https", "http") or not parsed.hostname:
         raise ConfigError(
@@ -51,6 +94,15 @@ def _validate_endpoint(value: Any) -> str:
         )
     if parsed.username or parsed.password:
         raise ConfigError("endpoint must not embed credentials in the URL")
+    _validate_hostname(parsed.hostname, endpoint)
+    try:
+        port = parsed.port  # raises ValueError for >65535 / non-numeric
+    except ValueError as exc:
+        raise ConfigError(
+            f"endpoint port is invalid, got {endpoint!r}") from exc
+    if port is not None and not 1 <= port <= 65_535:
+        raise ConfigError(
+            f"endpoint port must be 1-65535, got {port} in {endpoint!r}")
     if parsed.scheme == "http" and parsed.hostname not in _LOOPBACK_HOSTS:
         raise ConfigError(
             "endpoint must use https (http is only allowed for localhost/127.0.0.1/::1)"
@@ -206,8 +258,6 @@ class AgentConfig:
         if not isinstance(raw, dict):
             raise ConfigError("config must be a JSON object")
         kwargs: dict[str, Any] = {}
-        # Unknown keys are ignored for backward/forward compatibility, but
-        # every known key is fully validated in __post_init__.
         simple = {
             "endpoint", "primary_model", "fallback_model", "autonomy_level",
             "daily_model_calls", "daily_model_requests",
@@ -216,6 +266,17 @@ class AgentConfig:
             "context_messages", "dashboard_port", "timezone",
             "data_dir", "db_path", "notes_dir",
         }
+        # Unknown keys are rejected, not ignored: silently dropping a
+        # typo'd safety/budget key ("autonomy_levl", "daily_token_budgets")
+        # leaves the operator believing a setting took effect when the
+        # default is actually in force. Forward compatibility is via an
+        # explicit code change adding the key here, not silent acceptance.
+        unknown = sorted(set(raw) - simple - {"quiet_hours", "scoring_weights"})
+        if unknown:
+            raise ConfigError(
+                f"unknown config key(s): {', '.join(unknown)}; "
+                f"known keys are: {', '.join(sorted(simple | {'quiet_hours', 'scoring_weights'}))}"
+            )
         for key in simple:
             if key in raw:
                 kwargs[key] = raw[key]

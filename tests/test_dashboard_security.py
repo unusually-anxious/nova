@@ -139,7 +139,11 @@ class TestStepupBinding:
 class TestSensitiveReclassification:
     def test_sensitive_actions_require_stepup(self, client):
         _login(client)
-        created = client.post("/api/memories", json={
+        # user_fact creation itself is sensitive now (B7).
+        assert client.post("/api/memories", json={
+            "content": "a fact", "origin": "user_fact"}).status_code == 403
+        stepped = _stepup(client, "POST", "/api/memories")
+        created = client.post("/api/memories", headers=stepped, json={
             "content": "a fact", "origin": "user_fact"}).json()
         mid = created["id"]
         cases = [
@@ -147,6 +151,14 @@ class TestSensitiveReclassification:
              {"content": "newer", "origin": "user_fact"}),
             ("POST", "/api/memories",
              {"content": "asserted", "origin": "confirmed_fact"}),
+            ("POST", "/api/memories",
+             {"content": "asserted", "origin": "user_fact"}),
+            ("POST", "/api/preferences/feedback",
+             {"key": "tone", "value": "concise", "kind": "explicit"}),
+            ("POST", "/api/curiosity/generate", None),
+            ("POST", "/api/goals/whatever/plan", None),
+            ("POST", "/api/memories/pending-review/1/approve", None),
+            ("POST", "/api/memories/pending-review/1/reject", None),
             ("POST", "/api/consolidate", {"conversation_id": "nope"}),
             ("POST", "/api/autonomy/run-cycle", None),
             ("POST", "/api/memories/contradictions/1/resolve", {"accept": True}),
@@ -162,14 +174,21 @@ class TestSensitiveReclassification:
         due = (dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=1)).isoformat()
         assert client.post("/api/reminders", json={
             "message": "stretch", "due_at": due}).status_code == 200
+        # High-trust writes are NOT session-only (B7): user_fact memories,
+        # explicit preferences (the feedback default kind) and curiosity
+        # generation (model spend) all require step-up.
         assert client.post("/api/memories", json={
-            "content": "ordinary", "origin": "user_fact"}).status_code == 200
+            "content": "ordinary", "origin": "user_fact"}).status_code == 403
         assert client.post("/api/preferences/feedback", json={
-            "key": "tone", "value": "concise"}).status_code == 200
+            "key": "tone", "value": "concise"}).status_code == 403
+        assert client.post("/api/curiosity/generate").status_code == 403
+        # Implicit feedback remains a plain session write.
+        assert client.post("/api/preferences/feedback", json={
+            "key": "tone", "value": "concise",
+            "kind": "implicit"}).status_code == 200
         assert client.post("/api/curiosity/topics",
                            json={"topic": "astronomy"}).status_code == 200
         assert client.post("/api/curiosity/topics/astronomy/mute").status_code == 200
-        assert client.post("/api/curiosity/generate").status_code == 200
         assert client.post("/api/chat", json={"message": "hi"}).status_code == 200
 
     def test_fire_due_requires_auth_and_audits(self, client):
@@ -277,7 +296,9 @@ class TestHostOriginHeaders:
         assert dashboard_module._STATE.core is None
         resp = client.get("/api/health")
         assert resp.status_code == 200
-        assert resp.json()["initialized"] is False
+        # Unauthenticated health leaks no state whatsoever (Low): exactly
+        # status + version, no initialized/emergency/autonomy/model keys.
+        assert set(resp.json()) == {"status", "version"}
         assert dashboard_module._STATE.core is None  # still not created
 
     def test_security_headers(self, client):
@@ -339,9 +360,11 @@ class TestLimitsAndMasking:
 class TestExportAndPurgePrivacy:
     def test_export_excludes_deleted_by_default(self, client):
         _login(client)
-        client.post("/api/memories", json={
-            "content": "keep this memory", "origin": "user_fact"})
-        doomed = client.post("/api/memories", json={
+        stepped = _stepup(client, "POST", "/api/memories")
+        assert client.post("/api/memories", headers=stepped, json={
+            "content": "keep this memory", "origin": "user_fact"}).status_code == 200
+        stepped = _stepup(client, "POST", "/api/memories")
+        doomed = client.post("/api/memories", headers=stepped, json={
             "content": "delete this memory", "origin": "user_fact"}).json()
         stepped = _stepup(client, "DELETE", f"/api/memories/{doomed['id']}")
         client.delete(f"/api/memories/{doomed['id']}", headers=stepped)
@@ -360,9 +383,11 @@ class TestExportAndPurgePrivacy:
 
     def test_bulk_purge_hard_deletes_everything(self, client):
         _login(client)
-        client.post("/api/memories", json={
-            "content": "one", "origin": "user_fact"})
-        second = client.post("/api/memories", json={
+        stepped = _stepup(client, "POST", "/api/memories")
+        assert client.post("/api/memories", headers=stepped, json={
+            "content": "one", "origin": "user_fact"}).status_code == 200
+        stepped = _stepup(client, "POST", "/api/memories")
+        second = client.post("/api/memories", headers=stepped, json={
             "content": "two", "origin": "user_fact"}).json()
         stepped = _stepup(client, "DELETE", f"/api/memories/{second['id']}")
         client.delete(f"/api/memories/{second['id']}", headers=stepped)
@@ -377,7 +402,13 @@ class TestExportAndPurgePrivacy:
 class TestNewRoutes:
     def test_preferences_roundtrip(self, client):
         _login(client)
-        resp = client.post("/api/preferences/feedback", json={
+        # Explicit preferences enter the prompt at high confidence: the
+        # session alone must not set them (B7).
+        assert client.post("/api/preferences/feedback", json={
+            "key": "tone", "value": "concise", "kind": "explicit",
+            "positive": True}).status_code == 403
+        stepped = _stepup(client, "POST", "/api/preferences/feedback")
+        resp = client.post("/api/preferences/feedback", headers=stepped, json={
             "key": "tone", "value": "concise", "kind": "explicit",
             "positive": True})
         assert resp.status_code == 200, resp.text
@@ -415,7 +446,8 @@ class TestNewRoutes:
             raising=False)
         monkeypatch.setattr(
             _core().memory, "resolve_contradiction",
-            lambda cid, accept: resolved.append((cid, accept)) or {"ok": True},
+            lambda cid, accept, actor=None: (
+                resolved.append((cid, accept, actor)) or {"ok": True}),
             raising=False)
         rows = client.get("/api/memories/contradictions").json()
         assert rows[0]["id"] == 7
@@ -426,7 +458,8 @@ class TestNewRoutes:
         resp = client.post("/api/memories/contradictions/7/resolve",
                            headers=stepped, json={"accept": True})
         assert resp.status_code == 200
-        assert resolved == [(7, True)]
+        # Dashboard must wire the authenticated user actor through (B1).
+        assert resolved == [(7, True, "user")]
 
     def test_usage_uses_summary_when_present(self, client, monkeypatch):
         _login(client)

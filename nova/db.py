@@ -8,8 +8,10 @@ integrity checks, pre-migration backups and rollback (v1.1).
 
 from __future__ import annotations
 
+import datetime as _dt
 import hashlib
 import logging
+import os
 import sqlite3
 import threading
 from contextlib import contextmanager
@@ -73,7 +75,8 @@ CREATE TABLE IF NOT EXISTS memories(
 CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
   content, content='memories', content_rowid='id'
 );
-CREATE TRIGGER IF NOT EXISTS memories_ai AFTER INSERT ON memories BEGIN
+CREATE TRIGGER IF NOT EXISTS memories_ai AFTER INSERT ON memories
+WHEN new.status = 'active' BEGIN
   INSERT INTO memories_fts(rowid, content) VALUES (new.id, new.content);
 END;
 CREATE TRIGGER IF NOT EXISTS memories_au AFTER UPDATE OF content, status ON memories BEGIN
@@ -401,6 +404,12 @@ def _install_memory_fts_triggers(conn: sqlite3.Connection) -> None:
     indexed (previously active); issuing an FTS5 'delete' for a
     non-indexed row corrupts the index (database disk image malformed).
     """
+    conn.execute("DROP TRIGGER IF EXISTS memories_ai")
+    conn.execute(
+        "CREATE TRIGGER memories_ai AFTER INSERT ON memories "
+        "WHEN new.status = 'active' BEGIN "
+        "INSERT INTO memories_fts(rowid, content) VALUES (new.id, new.content); "
+        "END")
     conn.execute("DROP TRIGGER IF EXISTS memories_au")
     conn.execute("DROP TRIGGER IF EXISTS memories_ad")
     conn.execute(
@@ -439,7 +448,14 @@ class Database:
     def __init__(self, path: str | Path = ":memory:") -> None:
         self.path = str(path)
         if self.path != ":memory:":
+            if Path(self.path).is_symlink():
+                raise MigrationError(
+                    f"refusing to open database through symlink {self.path}")
             Path(self.path).parent.mkdir(parents=True, exist_ok=True)
+            if Path(self.path).parent.is_symlink():
+                raise MigrationError(
+                    "refusing database in symlinked directory "
+                    f"{Path(self.path).parent}")
         self._lock = threading.RLock()
         self._tx_depth = 0
         self._conn = sqlite3.connect(self.path, check_same_thread=False)
@@ -450,7 +466,21 @@ class Database:
             self._conn.execute("PRAGMA journal_mode = WAL")
             self._conn.execute("PRAGMA synchronous = FULL")
         self._conn.isolation_level = None  # explicit transaction control
-        self.migrate()
+        try:
+            self.migrate()
+        finally:
+            self._secure_file_permissions()
+
+    def _secure_file_permissions(self) -> None:
+        if self.path == ":memory:":
+            return
+        for suffix in ("", "-wal", "-shm"):
+            candidate = Path(f"{self.path}{suffix}")
+            try:
+                if candidate.exists() and not candidate.is_symlink():
+                    os.chmod(candidate, 0o600)
+            except OSError:
+                logger.warning("could not chmod %s to 0600", candidate)
 
     # -- integrity / backup --------------------------------------------------
 
@@ -465,13 +495,20 @@ class Database:
 
     def backup_to(self, dest: str | Path) -> Path:
         dest = Path(dest)
+        if dest.is_symlink() or dest.parent.is_symlink():
+            raise MigrationError(f"refusing backup through symlink {dest}")
         dest.parent.mkdir(parents=True, exist_ok=True)
         with self._lock:
+            # Pre-create 0600 so there is no umask window.
+            fd = os.open(str(dest), os.O_CREAT | os.O_WRONLY, 0o600)
+            os.close(fd)
+            os.chmod(dest, 0o600)
             target = sqlite3.connect(str(dest))
             try:
                 self._conn.backup(target)
             finally:
                 target.close()
+            os.chmod(dest, 0o600)
         return dest
 
     def schema_version(self) -> int:
@@ -483,12 +520,32 @@ class Database:
                 return 0
             row = self._conn.execute(
                 "SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
-            return int(row[0]) if row else 1
+            if not row:
+                return 1
+            try:
+                version = int(str(row[0]).strip())
+            except (TypeError, ValueError) as exc:
+                raise MigrationError(
+                    f"corrupt schema_version {row[0]!r}; refusing to open "
+                    "(restore from backup or repair meta manually)") from exc
+            if version < 0:
+                raise MigrationError(f"corrupt schema_version {version}")
+            return version
 
     # -- migrations ------------------------------------------------------------
 
     def migrate(self) -> None:
         with self._lock:
+            # Refuse newer/corrupt DBs BEFORE any mutating DDL (B12).
+            has_meta = self._conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta'"
+            ).fetchone()
+            if has_meta:
+                existing = self.schema_version()
+                if existing > SCHEMA_VERSION:
+                    raise MigrationError(
+                        f"database schema v{existing} is newer than supported "
+                        f"v{SCHEMA_VERSION}; refusing to open (no downgrade)")
             # Base schema (idempotent) gives fresh DBs the v1 shape, then the
             # same versioned steps upgrade them — one code path for all.
             self._conn.executescript(_SCHEMA)
@@ -525,6 +582,29 @@ class Database:
                 self._apply_migration(target)
                 current = target
             _install_memory_fts_triggers(self._conn)
+            self._repair_memory_fts()
+
+    def _repair_memory_fts(self) -> None:
+        """Purge stale FTS entries (non-active/missing rows) if present."""
+        try:
+            stale = self._conn.execute(
+                "SELECT COUNT(*) FROM memories_fts f WHERE NOT EXISTS "
+                "(SELECT 1 FROM memories m WHERE m.id = f.rowid "
+                "AND m.status = 'active')").fetchone()[0]
+            missing = self._conn.execute(
+                "SELECT COUNT(*) FROM memories m WHERE m.status = 'active' "
+                "AND NOT EXISTS (SELECT 1 FROM memories_fts f "
+                "WHERE f.rowid = m.id)").fetchone()[0]
+        except sqlite3.Error:
+            return
+        if stale or missing:
+            logger.warning("repairing memories FTS: %d stale, %d missing",
+                           stale, missing)
+            self._conn.execute(
+                "INSERT INTO memories_fts(memories_fts) VALUES ('delete-all')")
+            self._conn.execute(
+                "INSERT INTO memories_fts(rowid, content) "
+                "SELECT id, content FROM memories WHERE status = 'active'")
 
     def _apply_migration(self, target: int) -> None:
         step = _MIGRATIONS.get(target)
@@ -535,10 +615,14 @@ class Database:
             raise MigrationError(
                 f"refusing to migrate to v{target}: integrity check: {status}")
         if self.path != ":memory:":
+            # Always refresh (single bounded backup file, 0600): a stale
+            # .bak from an earlier attempt must never be the restore point.
             backup = Path(f"{self.path}.pre-v{target}.bak")
-            if not backup.exists():
-                self.backup_to(backup)
-                logger.info("pre-migration backup written to %s", backup)
+            tmp_backup = Path(f"{backup}.tmp-{os.getpid()}")
+            self.backup_to(tmp_backup)
+            os.replace(tmp_backup, backup)
+            os.chmod(backup, 0o600)
+            logger.info("pre-migration backup refreshed at %s", backup)
         # Marker committed separately so an interruption is detectable even
         # though the step itself is transactional.
         self._conn.execute(
@@ -558,6 +642,15 @@ class Database:
                 )
                 self._conn.execute(
                     "DELETE FROM meta WHERE key = 'migration_in_progress'")
+                # Verify BEFORE commit so failure rolls back with the
+                # version un-advanced (B12).
+                status = self.integrity_check()
+                fk = self.foreign_key_check()
+                if status != "ok" or fk:
+                    raise MigrationError(
+                        f"migration to v{target} failed pre-commit check "
+                        f"(integrity={status}, fk_violations={len(fk)}); "
+                        "rolled back")
                 self._conn.execute("COMMIT")
             except BaseException:
                 try:
@@ -585,7 +678,70 @@ class Database:
                 f"post-migration check failed (integrity={status}, "
                 f"foreign_key_violations={len(fk)}); restore from backup")
 
+    def prune_retention(self, retention_days: int = 90, *,
+                        include_messages: bool = False,
+                        now: _dt.datetime | None = None) -> dict:
+        """Bounded retention for logs/sessions/ops (B14). Opt-in caller.
+
+        Deletes only: expired/revoked sessions, decision_log/usage_log
+        older than retention_days, decided proposals, terminal operations
+        (args/outcome first redacted at 30 days, rows deleted at
+        retention_days). Memories are NEVER touched here. Messages only
+        when include_messages is explicitly True.
+        """
+        if isinstance(retention_days, bool) or int(retention_days) < 1:
+            raise ValueError("retention_days must be >= 1")
+        now = now or _dt.datetime.now(_dt.timezone.utc)
+        cutoff = (now - _dt.timedelta(days=int(retention_days))).isoformat(
+            timespec="seconds")
+        redact_cutoff = (now - _dt.timedelta(days=30)).isoformat(
+            timespec="seconds")
+        counts: dict[str, int] = {}
+        with self.tx():
+            counts["operations_redacted"] = self._conn.execute(
+                "UPDATE operations SET args_json = '{}', outcome = NULL "
+                "WHERE state IN ('done','failed','cancelled') "
+                "AND updated_at < ? AND args_json != '{}'",
+                (redact_cutoff,)).rowcount
+            for name, sql, params in (
+                ("sessions", "DELETE FROM sessions WHERE revoked = 1 "
+                             "OR expires_at < ?", (cutoff,)),
+                ("decision_log", "DELETE FROM decision_log WHERE created_at < ?",
+                 (cutoff,)),
+                ("usage_log", "DELETE FROM usage_log WHERE created_at < ?",
+                 (cutoff,)),
+                ("proposals", "DELETE FROM proposals WHERE status != 'pending' "
+                              "AND COALESCE(decided_at, created_at) < ?",
+                 (cutoff,)),
+                ("operations", "DELETE FROM operations WHERE state IN "
+                               "('done','failed','cancelled') "
+                               "AND updated_at < ?", (cutoff,)),
+            ):
+                try:
+                    counts[name] = self._conn.execute(sql, params).rowcount
+                except sqlite3.Error as exc:
+                    logger.warning("retention prune %s skipped: %s", name, exc)
+                    counts[name] = 0
+            if include_messages:
+                counts["messages"] = self._conn.execute(
+                    "DELETE FROM messages WHERE created_at < ?",
+                    (cutoff,)).rowcount
+        logger.info("retention prune (days=%s): %s", retention_days, counts)
+        return counts
+
     # -- transactions ------------------------------------------------------------
+
+    @contextmanager
+    def locked(self) -> Iterator[None]:
+        """Hold the database lock across a read-modify-write sequence.
+
+        Re-entrant for the holding thread (RLock), so callers may use
+        execute/query/tx inside. Other threads using this Database block
+        until the sequence finishes, making e.g. reload-then-persist of
+        a settings blob atomic against concurrent writers.
+        """
+        with self._lock:
+            yield
 
     @contextmanager
     def tx(self) -> Iterator[sqlite3.Connection]:

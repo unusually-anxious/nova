@@ -13,7 +13,7 @@ import pytest
 import nova.db as db_module
 from nova.config import AgentConfig
 from nova.credentials import SecretStore
-from nova.core.memory import EvidenceError, MemoryStore
+from nova.core.memory import EvidenceError, MemoryError as NovaMemoryError, MemoryStore
 from nova.core.model_manager import BudgetExceeded, ModelError, ModelManager
 from nova.core.schema_validation import SchemaError, validate_args
 from nova.core.tools import (
@@ -248,9 +248,19 @@ def test_similarity_flags_not_supersedes():
     assert store.get(old)["status"] == "active"  # NOT auto-superseded
     pending = store.list_contradictions()
     assert pending and pending[0]["existing_memory_id"] == old
-    # Reject: both stay.
-    store.resolve_contradiction(pending[0]["id"], accept=False)
+    # Candidate is quarantined (not live) while awaiting review.
+    assert store.is_quarantined(store.get(new))
+    # Actor-less / agent resolution is refused (B1).
+    with pytest.raises(NovaMemoryError):
+        store.resolve_contradiction(pending[0]["id"], accept=False)
+    with pytest.raises(NovaMemoryError):
+        store.resolve_contradiction(pending[0]["id"], accept=False,
+                                    actor="agent")
+    # Reject: existing stays live, candidate is deleted (never live).
+    store.resolve_contradiction(pending[0]["id"], accept=False, actor="user")
     assert store.get(old)["status"] == "active"
+    assert store.get(new)["status"] == "deleted"
+    assert store.list_contradictions() == []
     db.close()
 
 
@@ -261,9 +271,14 @@ def test_contradiction_accept_supersedes_with_user_confirmation():
                     0.8, evidence="msg:1")
     store.detect_contradictions(new)
     pending = store.list_contradictions()
-    store.resolve_contradiction(pending[0]["id"], accept=True)
+    assert store.is_quarantined(store.get(new))
+    with pytest.raises(NovaMemoryError):
+        store.resolve_contradiction(pending[0]["id"], accept=True)
+    assert store.get(old)["status"] == "active"  # refusal changed nothing
+    store.resolve_contradiction(pending[0]["id"], accept=True, actor="user")
     assert store.get(old)["status"] == "superseded"
     assert store.get(old)["superseded_by"] == new
+    assert store.get(new)["status"] == "active"
     db.close()
 
 
@@ -282,7 +297,13 @@ def test_correct_restamps_origin():
     store, db = _seeded_store()
     mid = store.add("fact", "agent_observation", "User likes tea", 0.8,
                     evidence="msg:1")
-    store.correct(mid, "User likes coffee")
+    # Correction launders origin to confirmed_fact: user actor required.
+    with pytest.raises(NovaMemoryError):
+        store.correct(mid, "User likes coffee")
+    with pytest.raises(NovaMemoryError):
+        store.correct(mid, "User likes coffee", actor="agent")
+    assert store.get(mid)["origin"] == "agent_observation"
+    store.correct(mid, "User likes coffee", actor="user")
     row = store.get(mid)
     assert row["origin"] == "confirmed_fact"
     assert row["evidence"] == "user:correction"

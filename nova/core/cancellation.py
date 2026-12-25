@@ -2,16 +2,27 @@
 
 Emergency stop must distinguish:
 - work interrupted *before* any external effect (safe to mark cancelled), from
-- work whose handler had already started, where an external effect may
-  already have occurred (must go to verify-first / needs_review, never be
-  blindly marked cancelled).
+- work whose handler had already started an effect, where an external
+  effect may already have occurred (must go to verify-first / needs_review,
+  never be blindly marked cancelled).
 
-Handlers opt in by declaring a ``cancellation_token`` parameter. They should
-call ``token.raise_if_cancelled()`` at safe checkpoints *before* performing
-external effects, and ``token.mark_effect_started()`` immediately before an
-effect that cannot be undone. If a handler raises :class:`OperationCancelled`
-with ``effect_may_have_occurred=False`` the registry records a clean
-cancellation; otherwise the operation escalates to ``needs_review``.
+Handlers opt in by declaring a ``cancellation_token`` parameter. The contract
+for such *cooperative* handlers is explicit and observable through the token:
+
+1. Call ``token.checkpoint()`` (or ``mark_no_effect()`` +
+   ``raise_if_cancelled()``) at safe points before any effect.
+2. Call ``token.mark_effect_started()`` immediately before the first
+   irreversible/external effect. Once marked, the effect flag can never be
+   cleared by ``mark_no_effect()``.
+
+For a cooperative handler, ``handler_started`` alone therefore does *not*
+count as an effect: cancellation before the effect marker is a clean
+cancellation. A handler that performs an effect without marking it violates
+this contract. Handlers that do not accept a token are non-cooperative: once
+started, an effect may have occurred, so cancellation is interrupted /
+verify-first. The registry additionally marks the effect boundary itself for
+MCP dispatch (see ``ToolRegistry._run``), because the MCP handler cannot mark
+the exact send point from inside ``tools.py``'s ownership boundary.
 """
 
 from __future__ import annotations
@@ -41,6 +52,8 @@ class CancellationToken:
         self._handler_started = False
         self._effect_started = False
         self._no_effect_confirmed = False
+        self._cooperative = False
+        self._handler_finished = False
 
     # -- registry side -----------------------------------------------------
     def cancel(self, reason: str = "emergency stop") -> bool:
@@ -54,9 +67,15 @@ class CancellationToken:
             self._event.set()
             return True
 
-    def mark_handler_started(self) -> None:
+    def mark_handler_started(self, *, cooperative: bool = False) -> None:
         with self._lock:
             self._handler_started = True
+            if cooperative:
+                self._cooperative = True
+
+    def mark_handler_finished(self) -> None:
+        with self._lock:
+            self._handler_finished = True
 
     # -- handler side --------------------------------------------------------
     def mark_effect_started(self) -> None:
@@ -66,9 +85,18 @@ class CancellationToken:
             self._no_effect_confirmed = False
 
     def mark_no_effect(self) -> None:
-        """Confirm no external effect has occurred (safe clean cancellation)."""
+        """Confirm no external effect has occurred (safe clean cancellation).
+
+        A no-op once an effect has started: the effect flag is sticky.
+        """
         with self._lock:
-            self._no_effect_confirmed = True
+            if not self._effect_started:
+                self._no_effect_confirmed = True
+
+    def checkpoint(self) -> None:
+        """Mark no-effect-so-far and raise if cancellation was requested."""
+        self.mark_no_effect()
+        self.raise_if_cancelled()
 
     # -- inspection ----------------------------------------------------------
     def is_cancelled(self) -> bool:
@@ -80,11 +108,37 @@ class CancellationToken:
             return self._handler_started
 
     @property
+    def handler_finished(self) -> bool:
+        with self._lock:
+            return self._handler_finished
+
+    @property
+    def cooperative(self) -> bool:
+        with self._lock:
+            return self._cooperative
+
+    @property
+    def effect_started(self) -> bool:
+        with self._lock:
+            return self._effect_started
+
+    @property
+    def no_effect_confirmed(self) -> bool:
+        with self._lock:
+            return self._no_effect_confirmed and not self._effect_started
+
+    @property
     def effect_may_have_occurred(self) -> bool:
         with self._lock:
-            if self._no_effect_confirmed and not self._effect_started:
+            if self._effect_started:
+                return True
+            if self._no_effect_confirmed:
                 return False
-            return self._handler_started or self._effect_started
+            if self._cooperative:
+                # Cooperative contract: no effect marker yet means the
+                # handler has not crossed its effect boundary.
+                return False
+            return self._handler_started
 
     def raise_if_cancelled(self) -> None:
         if self._event.is_set():

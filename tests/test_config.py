@@ -181,11 +181,18 @@ class TestFieldValidationMatrix:
         again = AgentConfig.from_dict(cfg.to_dict())
         assert again == cfg
 
-    def test_unknown_keys_ignored_known_keys_validated(self):
-        cfg = AgentConfig.from_dict({"future_option": True, "autonomy_level": 2})
+    def test_unknown_keys_rejected_known_keys_validated(self):
+        # Unknown keys are rejected, not silently ignored: a typo'd key
+        # (e.g. "autonomy_levl") must not leave the operator believing a
+        # safety/budget setting took effect when it did not.
+        with pytest.raises(ConfigError):
+            AgentConfig.from_dict({"future_option": True, "autonomy_level": 2})
+        with pytest.raises(ConfigError):
+            AgentConfig.from_dict({"autonomy_levl": 2})
+        cfg = AgentConfig.from_dict({"autonomy_level": 2})
         assert cfg.autonomy_level == 2
         with pytest.raises(ConfigError):
-            AgentConfig.from_dict({"future_option": True, "autonomy_level": 99})
+            AgentConfig.from_dict({"autonomy_level": 99})
 
     @pytest.mark.parametrize("weights", [
         {"wp": 0.3, "wu": 0.2, "wv": 0.25, "ws": 0.15},                    # missing wc

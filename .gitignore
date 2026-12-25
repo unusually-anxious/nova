@@ -1,5 +1,10 @@
 # Secrets — never commit
 config/secrets.json
+config/secrets.json.lock
+config/secrets.json.lock.stale-*
+config/mcp_servers.json
+*.pre-v*.bak
+*.pre-v*.bak.tmp-*
 .env
 .env.*
 !.env.example

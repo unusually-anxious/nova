@@ -11,9 +11,19 @@ Every tool call passes through exactly one gate:
 6. A durable `operations` record BEFORE execution, deduplicated by
    idempotency_key = hash(tool, canonical args, intent_id).
 7. Cooperative cancellation (v1.1): emergency stop cancels in-flight
-   handlers via tokens and distinguishes interrupted-before-effect
-   (cancelled) from effect-may-have-occurred (needs_review / verify-first).
-8. Verify-before-retry recovery; audit log before and after, incl. denials.
+   handlers via tokens (and cancels their asyncio tasks) and distinguishes
+   interrupted-before-effect (cancelled) from effect-may-have-occurred
+   (interrupted / verify-first). Interrupted ops with a verify callable are
+   verify-resolved promptly, not only at restart.
+8. Verify-before-retry recovery under an atomic lease claim (encoded in the
+   existing ``outcome`` column; the schema CHECK has no 'recovering' state),
+   re-running the full gate before any re-execution; audit log before and
+   after, incl. denials.
+9. A configurable per-tool execution timeout. On timeout the operation is
+   interrupted (effect may have occurred); a synchronous handler thread
+   cannot be killed and is abandoned -- it may still produce its effect
+   later, which is why the op stays verify-first instead of being marked
+   cancelled/failed. An abandoned-handler lease delays recovery re-runs.
 """
 
 from __future__ import annotations
@@ -24,6 +34,7 @@ import hashlib
 import inspect
 import json
 import logging
+import math
 import os
 import re
 import sqlite3
@@ -69,6 +80,14 @@ class InvalidArguments(ToolError, ValueError):
     pass
 
 
+class ToolTimeout(ToolError):
+    """Handler exceeded its execution timeout; outcome is unknown."""
+
+
+class InvalidHandlerArguments(InvalidArguments):
+    """Argument binding failed before the handler body ran (pre-effect)."""
+
+
 class ApprovalRequired(ToolError):
     def __init__(self, op_id: str, message: str = "") -> None:
         super().__init__(message or f"operation {op_id} requires user approval")
@@ -86,6 +105,7 @@ class ToolSpec:
     verify: Callable[[dict], str] | None = None   # 'done' | 'absent' | 'unknown'
     metadata: dict = field(default_factory=dict)
     input_schema: dict | None = None  # JSON-schema-style arg validation (v1.1)
+    timeout_seconds: float | None = None  # per-tool execution timeout override
 
 
 def _now() -> str:
@@ -106,27 +126,36 @@ def idempotency_key(tool_name: str, args: dict, intent_id: str) -> str:
 _MAX_NOTE_BYTES = 200_000
 
 
-def _sandbox_path(root: Path, title: str) -> Path:
+def _slug_and_path(root: Path, title: str) -> tuple[Path, Path]:
+    """Return (path for this exact title, legacy plain-slug path).
+
+    Slugification is lossy ("a!" and "a?" both slugify to "a_"), so a lossy
+    title gets a deterministic ``<slug>~<title-hash>.md`` filename. The ``~``
+    cannot appear in any slug (slug charset is alnum/-/_/space), so a hashed
+    name can never collide with the plain filename of an exact title either.
+    Exact titles keep their plain ``<slug>.md`` name. The legacy path is the
+    pre-fix plain name, used only as a read/verify fallback.
+    """
     if ".." in title or "/" in title or "\\" in title:
         raise PermissionDenied("sandbox escape blocked")
     slug = "".join(c if c.isalnum() or c in "-_ " else "_" for c in title).strip()
     if not slug:
         raise ToolError("note title must not be empty")
     root_resolved = root.resolve()
-    path = (root_resolved / f"{slug}.md").resolve()
-    if os.path.commonpath([str(path), str(root_resolved)]) != str(root_resolved):
+    plain = (root_resolved / f"{slug}.md").resolve()
+    if os.path.commonpath([str(plain), str(root_resolved)]) != str(root_resolved):
         raise PermissionDenied("sandbox escape blocked")
-    # Slug collisions (e.g. "a!" vs "a?") must not silently overwrite a
-    # different note: if the slug file exists but this title slugifies
-    # lossily, use a title-hashed filename deterministically.
-    if slug != title.strip() and path.exists():
-        digest = hashlib.sha256(title.encode("utf-8")).hexdigest()[:8]
-        hashed = (root_resolved / f"{slug}-{digest}.md").resolve()
-        # Prefer the plain slug file if it already holds this exact note
-        # (written before hashing existed); verify() uses the same rule.
-        if hashed.exists():
-            return hashed
-    return path
+    if slug == title:
+        return plain, plain
+    digest = hashlib.sha256(title.encode("utf-8")).hexdigest()[:16]
+    hashed = (root_resolved / f"{slug}~{digest}.md").resolve()
+    if os.path.commonpath([str(hashed), str(root_resolved)]) != str(root_resolved):
+        raise PermissionDenied("sandbox escape blocked")
+    return hashed, plain
+
+
+def _sandbox_path(root: Path, title: str) -> Path:
+    return _slug_and_path(root, title)[0]
 
 
 class BuiltinTools:
@@ -137,33 +166,45 @@ class BuiltinTools:
     def note_write(self, title: str = "note", content: str = "",
                    cancellation_token: CancellationToken | None = None) -> dict:
         if cancellation_token is not None:
-            cancellation_token.raise_if_cancelled()
+            cancellation_token.checkpoint()  # no effect yet
         if len(content.encode("utf-8")) > _MAX_NOTE_BYTES:
             raise ToolError("note content too large")
         path = _sandbox_path(self.notes_dir, title)
         if cancellation_token is not None:
+            # Last checkpoint immediately before the effect boundary.
+            cancellation_token.checkpoint()
             cancellation_token.mark_effect_started()
         tmp = path.with_suffix(f".tmp-{uuid.uuid4().hex[:8]}")
         tmp.write_text(content, encoding="utf-8")
         os.replace(tmp, path)  # atomic; no partial notes
         return {"path": str(path), "bytes": len(content.encode("utf-8"))}
 
-    def note_read(self, title: str = "note") -> dict:
-        path = _sandbox_path(self.notes_dir, title)
+    def note_read(self, title: str = "note",
+                  cancellation_token: CancellationToken | None = None) -> dict:
+        if cancellation_token is not None:
+            cancellation_token.checkpoint()  # read-only: never an effect
+        path, legacy = _slug_and_path(self.notes_dir, title)
+        if not path.exists() and legacy != path and legacy.exists():
+            path = legacy  # note written before slug disambiguation
         if not path.exists():
             raise ToolError(f"note {title!r} does not exist")
         return {"title": title, "content": path.read_text(encoding="utf-8")}
 
-    def note_list(self) -> list[str]:
+    def note_list(self, cancellation_token: CancellationToken | None = None) -> list[str]:
+        if cancellation_token is not None:
+            cancellation_token.checkpoint()
         return sorted(p.stem for p in self.notes_dir.glob("*.md"))
 
     def note_verify(self, args: dict) -> str:
-        path = _sandbox_path(self.notes_dir, str(args.get("title", "")))
+        path, legacy = _slug_and_path(self.notes_dir, str(args.get("title", "")))
+        expected = args.get("content")
         if path.exists():
-            expected = args.get("content")
             if expected is None or path.read_text(encoding="utf-8") == expected:
                 return "done"
             return "unknown"
+        if legacy != path and legacy.exists() and expected is not None \
+                and legacy.read_text(encoding="utf-8") == expected:
+            return "done"  # written under the pre-fix plain slug name
         return "absent"
 
 
@@ -189,11 +230,42 @@ _NOTE_LIST_SCHEMA = {"type": "object", "properties": {},
 class ToolRegistry:
     """Execution boundary. All tool calls — user or agent — go through execute()."""
 
+    # Defaults; overridable per-registry, per-tool (ToolSpec.timeout_seconds)
+    # or via config attributes tool_execution_timeout_seconds /
+    # tool_recovery_lease_seconds (getattr, so no config-schema change).
+    DEFAULT_TIMEOUT_SECONDS = 60.0
+    DEFAULT_LEASE_SECONDS = 300.0
+
     def __init__(self, config: AgentConfig, db: Database) -> None:
         self.config = config
         self.db = db
         self._tools: dict[str, ToolSpec] = {}
         self._active: dict[str, CancellationToken] = {}
+        self._active_tasks: dict[str, tuple[Any, Any]] = {}
+        self.execution_timeout_seconds: float | None = None
+        self.recovery_lease_seconds: float | None = None
+
+    def _timeout_for(self, spec: ToolSpec) -> float:
+        for value in (spec.timeout_seconds, self.execution_timeout_seconds,
+                      getattr(self.config, "tool_execution_timeout_seconds", None),
+                      getattr(self.config, "tool_timeout_seconds", None)):
+            if value is not None:
+                if isinstance(value, bool) \
+                        or not isinstance(value, (int, float)) \
+                        or not math.isfinite(float(value)) or value <= 0:
+                    raise ToolError(f"invalid tool timeout {value!r}")
+                return float(value)
+        return self.DEFAULT_TIMEOUT_SECONDS
+
+    def _lease_seconds(self) -> float:
+        for value in (self.recovery_lease_seconds,
+                      getattr(self.config, "tool_recovery_lease_seconds", None)):
+            if value is not None:
+                try:
+                    return max(0.05, float(value))
+                except (TypeError, ValueError):
+                    return self.DEFAULT_LEASE_SECONDS
+        return self.DEFAULT_LEASE_SECONDS
 
     # -- registry ---------------------------------------------------------
 
@@ -203,6 +275,13 @@ class ToolRegistry:
                 "tool name must match [A-Za-z0-9_-]+ (no spaces or markup)")
         if spec.risk_class not in VALID_RISK:
             raise ToolError(f"invalid risk_class {spec.risk_class!r}")
+        if spec.timeout_seconds is not None and (
+                isinstance(spec.timeout_seconds, bool)
+                or not isinstance(spec.timeout_seconds, (int, float))
+                or not math.isfinite(float(spec.timeout_seconds))
+                or spec.timeout_seconds <= 0):
+            raise ToolError(
+                f"invalid timeout_seconds for {spec.name}: {spec.timeout_seconds!r}")
         if spec.input_schema is not None:
             try:
                 validate_schema(spec.input_schema)
@@ -310,17 +389,159 @@ class ToolRegistry:
             return "allow" if level >= 3 else "approval"
         return "allow" if level >= 2 else "approval"
 
-    def _autonomous_actions_today(self) -> int:
-        row = self.db.query_one(
-            "SELECT COUNT(*) AS n FROM operations WHERE actor = 'agent' "
-            "AND state IN ('running','done','needs_review','interrupted') "
-            "AND created_at >= ?",
-            (_now()[:10],),
-        )
+    def _autonomous_actions_today(self, conn=None, exclude_op_id=None) -> int:
+        """Agent attempts today, in *every* state.
+
+        Failed, cancelled and awaiting-approval attempts count: they consumed
+        an autonomous decision, and ignoring them let 5 executions through a
+        budget of 1 by failing/queueing each time.
+        """
+        sql = ("SELECT COUNT(*) AS n FROM operations WHERE actor = 'agent' "
+               "AND created_at >= ?")
+        params: list = [_now()[:10]]
+        if exclude_op_id is not None:
+            sql += " AND id != ?"
+            params.append(exclude_op_id)
+        if conn is not None:
+            row = conn.execute(sql, params).fetchone()
+            return int(row[0]) if row else 0
+        row = self.db.query_one(sql, tuple(params))
         return int(row["n"]) if row else 0
 
     def _emergency_active(self) -> bool:
         return self.db.get_setting("emergency_stop") == "1"
+
+    # -- execution / recovery leases -----------------------------------------
+    # The operations.state CHECK has no 'recovering' value and db.py is owned
+    # by another stream, so the claim lease is encoded in the existing
+    # outcome column as JSON: {"_nova_lease": {kind, owner, expires_at,
+    # previous_outcome}}. Claiming is a read-check-write inside
+    # BEGIN IMMEDIATE (db.tx), which serializes across connections/processes
+    # sharing the file, so exactly one claimer wins. A distinct 'recovering'
+    # state + lease columns remain the cleaner long-term schema (documented
+    # for the integrator); this encoding needs no migration.
+
+    @staticmethod
+    def _parse_lease(outcome) -> dict | None:
+        if not outcome:
+            return None
+        try:
+            data = json.loads(outcome)
+        except (TypeError, ValueError):
+            return None
+        if isinstance(data, dict) and isinstance(data.get("_nova_lease"), dict):
+            return data["_nova_lease"]
+        return None
+
+    @staticmethod
+    def _lease_outcome(kind: str, owner: str, expires_at: float,
+                       previous_outcome) -> str:
+        prev = None
+        if previous_outcome:
+            try:
+                prev = json.loads(previous_outcome)
+            except (TypeError, ValueError):
+                prev = previous_outcome
+            if isinstance(prev, dict) and "_nova_lease" in prev:
+                prev = prev["_nova_lease"].get("previous_outcome")
+        return json.dumps({"_nova_lease": {
+            "kind": kind, "owner": owner, "expires_at": expires_at,
+            "previous_outcome": prev}})
+
+    def _claim_lease(self, op_id: str, kind: str,
+                     states: tuple = ("running", "interrupted")) -> str | None:
+        """Atomically claim an op lease. Returns owner id, or None if a live
+        lease (execution, recovery, or abandoned-handler) already holds it.
+
+        An expired lease may be reclaimed, but reclaiming never by itself
+        authorizes re-execution: recovery still verify-firsts and re-runs
+        the full gate before any handler runs.
+        """
+        owner = uuid.uuid4().hex
+        now = _dt.datetime.now(_dt.timezone.utc).timestamp()
+        placeholders = ",".join("?" for _ in states)
+        with self.db.tx() as conn:
+            row = conn.execute(
+                f"SELECT state, outcome FROM operations WHERE id = ?"
+                f" AND state IN ({placeholders})",
+                (op_id, *states)).fetchone()
+            if row is None:
+                return None
+            lease = self._parse_lease(row[1])
+            if lease is not None and float(lease.get("expires_at") or 0) > now:
+                return None
+            conn.execute(
+                "UPDATE operations SET outcome = ?, updated_at = ? WHERE id = ?",
+                (self._lease_outcome(kind, owner, now + self._lease_seconds(),
+                                     row[1]),
+                 _now(), op_id))
+        return owner
+
+    def _renew_lease(self, op_id: str, owner: str) -> bool:
+        now = _dt.datetime.now(_dt.timezone.utc).timestamp()
+        with self.db.tx() as conn:
+            row = conn.execute(
+                "SELECT outcome FROM operations WHERE id = ?"
+                " AND state IN ('running','interrupted')", (op_id,)).fetchone()
+            if row is None:
+                return False
+            lease = self._parse_lease(row[0])
+            if lease is None or lease.get("owner") != owner:
+                return False
+            conn.execute(
+                "UPDATE operations SET outcome = ?, updated_at = ? WHERE id = ?",
+                (self._lease_outcome(str(lease.get("kind") or "execution"),
+                                     owner, now + self._lease_seconds(), row[0]),
+                 _now(), op_id))
+        return True
+
+    def _lease_is_mine(self, op_id: str, owner: str | None) -> bool:
+        if owner is None:
+            return True
+        row = self.db.query_one(
+            "SELECT outcome FROM operations WHERE id = ?", (op_id,))
+        lease = self._parse_lease(row["outcome"]) if row else None
+        return lease is not None and lease.get("owner") == owner
+
+    def _update_op(self, op_id: str, state: str, outcome: dict,
+                   effect_state: str, lease_owner: str | None = None,
+                   from_states: tuple = ("running",),
+                   cancel_requested: int | None = None,
+                   abandoned: bool = False) -> bool:
+        """CAS state transition; with a lease owner, only the lease holder
+        may transition, so a stale executor/recoverer cannot overwrite the
+        winner's resolution. ``abandoned`` keeps a lease on the interrupted
+        row so recovery does not re-run while a handler thread may still
+        produce its effect."""
+        with self.db.tx() as conn:
+            row = conn.execute(
+                "SELECT state, outcome FROM operations WHERE id = ?",
+                (op_id,)).fetchone()
+            if row is None or row[0] not in from_states:
+                return False
+            if lease_owner is not None:
+                lease = self._parse_lease(row[1])
+                if lease is None or lease.get("owner") != lease_owner:
+                    return False
+            if abandoned:
+                now = _dt.datetime.now(_dt.timezone.utc).timestamp()
+                outcome_text = json.dumps({"_nova_lease": {
+                    "kind": "abandoned_handler",
+                    "owner": lease_owner or uuid.uuid4().hex,
+                    "expires_at": now + self._lease_seconds(),
+                    "previous_outcome": outcome}})
+            else:
+                outcome_text = json.dumps(outcome, default=str)
+            sql = ("UPDATE operations SET state = ?, outcome = ?,"
+                   " effect_state = ?, updated_at = ?")
+            params: list = [state, outcome_text, effect_state, _now()]
+            if cancel_requested is not None:
+                sql += ", cancel_requested = ?"
+                params.append(cancel_requested)
+            sql += " WHERE id = ?"
+            params.append(op_id)
+            conn.execute(sql, params)
+        return True
 
     # -- execute ----------------------------------------------------------------
 
@@ -354,42 +575,45 @@ class ToolRegistry:
 
         intent_id = intent_id or uuid.uuid4().hex
         key = idempotency_key(tool_name, args, intent_id)
+        op_id = uuid.uuid4().hex
 
-        existing = self.db.query_one(
-            "SELECT * FROM operations WHERE idempotency_key = ?", (key,))
+        # Atomic attempt admission: idempotency lookup, daily autonomous
+        # budget count (all states) and the operation insert happen in one
+        # BEGIN IMMEDIATE transaction, so concurrent agent attempts cannot
+        # check-then-act past the budget and duplicates cannot double-count.
+        existing = None
+        budget_denied = False
+        decision = None
+        with self.db.tx() as conn:
+            row = conn.execute(
+                "SELECT * FROM operations WHERE idempotency_key = ?",
+                (key,)).fetchone()
+            if row is not None:
+                existing = dict(row)
+            else:
+                decision = self._gate(actor, spec.risk_class)
+                if actor == "agent" and self._autonomous_actions_today(conn) \
+                        >= self.config.daily_autonomous_actions:
+                    budget_denied = True
+                else:
+                    state = "awaiting_approval" if decision == "approval" \
+                        else "running"
+                    conn.execute(
+                        "INSERT INTO operations(id, intent_id, tool_name,"
+                        " args_json, idempotency_key, state, risk_class, actor,"
+                        " source, created_at, updated_at)"
+                        " VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                        (op_id, intent_id, tool_name, canonical_args(args), key,
+                         state, spec.risk_class, actor, source, _now(), _now()))
         if existing is not None:
-            return await self._handle_existing(spec, dict(existing))
-
-        decision = self._gate(actor, spec.risk_class)
+            return await self._handle_existing(spec, existing)
+        if budget_denied:
+            self._audit("agent", "tool_denied",
+                        f"{tool_name}: daily autonomous budget")
+            raise PermissionDenied("daily autonomous action budget reached")
         if decision == "approval":
-            op_id = uuid.uuid4().hex
-            try:
-                self._write_operation(op_id, intent_id, tool_name, args, key,
-                                      "awaiting_approval", spec.risk_class,
-                                      actor, source)
-            except sqlite3.IntegrityError:
-                existing = self.db.query_one(
-                    "SELECT * FROM operations WHERE idempotency_key = ?", (key,))
-                if existing is not None:
-                    return await self._handle_existing(spec, dict(existing))
-                raise
             self._audit(actor, "tool_approval_required", f"{tool_name} op={op_id}")
             raise ApprovalRequired(op_id)
-        if actor == "agent" and \
-                self._autonomous_actions_today() >= self.config.daily_autonomous_actions:
-            self._audit("agent", "tool_denied", f"{tool_name}: daily autonomous budget")
-            raise PermissionDenied("daily autonomous action budget reached")
-
-        op_id = uuid.uuid4().hex
-        try:
-            self._write_operation(op_id, intent_id, tool_name, args, key,
-                                  "running", spec.risk_class, actor, source)
-        except sqlite3.IntegrityError:
-            existing = self.db.query_one(
-                "SELECT * FROM operations WHERE idempotency_key = ?", (key,))
-            if existing is not None:
-                return await self._handle_existing(spec, dict(existing))
-            raise
         self._audit(actor, "tool_execution_start",
                     f"{tool_name} op={op_id} intent={intent_id} source={source}")
         return await self._execute_operation(spec, op_id, args, actor)
@@ -397,126 +621,301 @@ class ToolRegistry:
     async def _handle_existing(self, spec: ToolSpec, existing: dict) -> dict:
         state = existing["state"]
         if state == "done":
+            outcome = existing["outcome"]
+            lease = self._parse_lease(outcome)
+            if lease is not None:
+                outcome = json.dumps(lease.get("previous_outcome"))
             return {"op_id": existing["id"], "state": "done",
-                    "result": json.loads(existing["outcome"] or "null"),
+                    "result": json.loads(outcome or "null"),
                     "duplicate": True}
         if state == "awaiting_approval":
             raise ApprovalRequired(existing["id"])
-        if state == "running":
+        if state in ("running", "interrupted"):
             if existing["id"] in self._active:
-                return {"op_id": existing["id"], "state": "running",
+                return {"op_id": existing["id"], "state": state,
                         "duplicate": True}
             return await self._recover_running(spec, existing)
-        # failed / needs_review / cancelled / interrupted: never silently
-        # re-execute under the same intent; caller must use a new intent
-        # after review.
+        # failed / needs_review / cancelled: never silently re-execute under
+        # the same intent; caller must use a new intent after review.
         raise ToolError(
             f"operation {existing['id']} already exists in state {state!r}; "
             "resolve it or use a new intent")
 
     async def _execute_operation(self, spec: ToolSpec, op_id: str, args: dict,
-                                 actor: str) -> dict:
+                                 actor: str,
+                                 lease_owner: str | None = None) -> dict:
+        if lease_owner is None:
+            lease_owner = self._claim_lease(op_id, "execution",
+                                            states=("running",))
+            if lease_owner is None:
+                row = self.db.query_one(
+                    "SELECT state FROM operations WHERE id = ?", (op_id,))
+                return {"op_id": op_id,
+                        "state": row["state"] if row else "running",
+                        "duplicate": True}
         token = CancellationToken(op_id)
         self._active[op_id] = token
         try:
-            # Emergency stop may have landed between queueing and running.
+            self._active_tasks[op_id] = (
+                asyncio.get_running_loop(), asyncio.current_task())
+        except RuntimeError:
+            pass
+        heartbeat = asyncio.ensure_future(
+            self._lease_heartbeat(op_id, lease_owner, token))
+        try:
+            # Emergency stop / disable may have landed between queueing and
+            # running; _run rechecks both again immediately before invoking
+            # the handler (disable TOCTOU).
             if self._emergency_active():
                 token.cancel("emergency stop")
                 raise OperationCancelled("emergency stop before execution",
                                          effect_may_have_occurred=False)
-            result = await self._run(spec, args, token)
+            timeout = self._timeout_for(spec)
+            try:
+                result = await asyncio.wait_for(
+                    self._run(spec, args, token), timeout=timeout)
+            except (asyncio.TimeoutError, TimeoutError) as exc:
+                token.cancel("tool execution timeout")
+                abandoned = token.handler_started and not token.handler_finished
+                return await self._finish_interrupted(
+                    spec, op_id, actor, lease_owner,
+                    f"tool execution timed out after {timeout}s; handler "
+                    "thread/task abandoned, effect may still occur",
+                    abandoned=abandoned, timed_out=True)
         except OperationCancelled as exc:
-            return self._finish_cancelled(spec, op_id, actor, exc)
+            return await self._finish_cancelled(
+                spec, op_id, actor, exc, lease_owner)
         except asyncio.CancelledError:
             exc = OperationCancelled(
                 "task cancelled",
                 effect_may_have_occurred=token.effect_may_have_occurred)
-            self._finish_cancelled(spec, op_id, actor, exc)
+            abandoned = token.handler_started and not token.handler_finished \
+                and exc.effect_may_have_occurred
+            finished = await self._finish_cancelled(
+                spec, op_id, actor, exc, lease_owner, abandoned=abandoned)
+            if token.is_cancelled():
+                # Emergency stop / timeout initiated this cancellation of
+                # the execution task; report the durable resolution instead
+                # of propagating a bare CancelledError to the caller.
+                return finished
+            raise
+        except (ToolDisabled, EmergencyStopped) as exc:
+            # Revoked immediately before handler invocation: no effect.
+            self._update_op(
+                op_id, "cancelled",
+                {"cancelled": str(exc), "effect_may_have_occurred": False},
+                "none", lease_owner=lease_owner, cancel_requested=1)
+            self._audit(actor, "tool_denied",
+                        f"{spec.name} op={op_id}: revoked before execution: {exc}")
+            if isinstance(exc, EmergencyStopped):
+                return {"op_id": op_id, "state": "cancelled",
+                        "effect_may_have_occurred": False}
+            raise
+        except InvalidHandlerArguments as exc:
+            # Argument binding failed before the handler body ran: known,
+            # pre-effect failure.
+            self._update_op(op_id, "failed", {"error": str(exc)}, "none",
+                            lease_owner=lease_owner)
+            self._audit(actor, "tool_execution_result",
+                        f"{spec.name} op={op_id} state=failed: {exc}")
             raise
         except ToolError as exc:
             # Deliberate handler failure (e.g. note not found): known outcome.
-            self.db.execute(
-                "UPDATE operations SET state = 'failed', outcome = ?,"
-                " effect_state = ?, updated_at = ? WHERE id = ? AND state = 'running'",
-                (json.dumps({"error": str(exc)}),
-                 "may_have_occurred" if token.effect_may_have_occurred else "none",
-                 _now(), op_id))
+            self._update_op(
+                op_id, "failed", {"error": str(exc)},
+                "may_have_occurred" if token.effect_may_have_occurred else "none",
+                lease_owner=lease_owner)
             self._audit(actor, "tool_execution_result",
                         f"{spec.name} op={op_id} state=failed: {exc}")
             raise
         except Exception as exc:  # noqa: BLE001 — unknown outcome, verify first
+            # Includes handler-internal TypeError: binding already succeeded,
+            # so this is post-start and the effect state is unknown.
             self._needs_review({"id": op_id, "tool_name": spec.name},
-                               f"handler raised {type(exc).__name__}: {exc}")
+                               f"handler raised {type(exc).__name__}: {exc}",
+                               lease_owner=lease_owner)
             self._audit(actor, "tool_execution_result",
                         f"{spec.name} op={op_id} state=needs_review: {exc}")
             raise ToolError(
                 f"{spec.name} failed with unknown outcome; marked needs_review"
             ) from exc
         finally:
+            heartbeat.cancel()
             self._active.pop(op_id, None)
+            self._active_tasks.pop(op_id, None)
+        if not self._lease_is_mine(op_id, lease_owner):
+            # Lease expired and was reclaimed while the handler ran; the
+            # recoverer owns resolution now (verify-first). Do not overwrite.
+            row = self.db.query_one(
+                "SELECT state FROM operations WHERE id = ?", (op_id,))
+            self._audit(actor, "tool_execution_result",
+                        f"{spec.name} op={op_id} lease lost during execution")
+            return {"op_id": op_id, "state": row["state"] if row else "running",
+                    "duplicate": True, "lease_lost": True}
         outcome = {"result": result}
         if token.is_cancelled():
             # Handler ignored/completed after cancel request: the effect
             # DID occur, so 'done' is the truthful state.
             outcome["completed_after_cancel_request"] = True
-        self.db.execute(
-            "UPDATE operations SET state = 'done', outcome = ?,"
-            " effect_state = 'confirmed', updated_at = ?"
-            " WHERE id = ? AND state = 'running'",
-            (json.dumps(result, default=str), _now(), op_id))
+        self._update_op(op_id, "done", result, "confirmed",
+                        lease_owner=lease_owner)
         self._audit(actor, "tool_execution_result",
                     f"{spec.name} op={op_id} state=done")
         return {"op_id": op_id, "state": "done", "result": result,
                 "duplicate": False}
 
-    def _finish_cancelled(self, spec: ToolSpec, op_id: str, actor: str,
-                          exc: OperationCancelled) -> dict:
+    async def _lease_heartbeat(self, op_id: str, owner: str,
+                               token: CancellationToken) -> None:
+        interval = max(0.02, min(30.0, self._lease_seconds() / 3.0))
+        try:
+            while True:
+                await asyncio.sleep(interval)
+                if not self._renew_lease(op_id, owner):
+                    token.cancel("execution lease lost")
+                    return
+        except asyncio.CancelledError:
+            return
+
+    async def _finish_cancelled(self, spec: ToolSpec, op_id: str, actor: str,
+                                exc: OperationCancelled,
+                                lease_owner: str | None = None,
+                                abandoned: bool = False) -> dict:
         if exc.effect_may_have_occurred:
-            # Handler had started: external effect may already have
-            # occurred — never blindly mark cancelled.
-            self.db.execute(
-                "UPDATE operations SET state = 'interrupted', outcome = ?,"
-                " effect_state = 'may_have_occurred', cancel_requested = 1,"
-                " updated_at = ? WHERE id = ? AND state = 'running'",
-                (json.dumps({"interrupted": str(exc),
-                             "effect_may_have_occurred": True}), _now(), op_id))
-            self._audit(actor, "operation_interrupted",
-                        f"{spec.name} op={op_id}: effect may have occurred")
-            # Immediately attempt verify-first resolution.
-            return {"op_id": op_id, "state": "interrupted",
-                    "effect_may_have_occurred": True}
-        self.db.execute(
-            "UPDATE operations SET state = 'cancelled', outcome = ?,"
-            " effect_state = 'none', cancel_requested = 1, updated_at = ?"
-            " WHERE id = ? AND state = 'running'",
-            (json.dumps({"cancelled": str(exc),
-                         "effect_may_have_occurred": False}), _now(), op_id))
+            return await self._finish_interrupted(
+                spec, op_id, actor, lease_owner, str(exc),
+                abandoned=abandoned)
+        self._update_op(
+            op_id, "cancelled",
+            {"cancelled": str(exc), "effect_may_have_occurred": False},
+            "none", lease_owner=lease_owner, cancel_requested=1)
         self._audit(actor, "operation_cancelled",
                     f"{spec.name} op={op_id}: interrupted before effect")
         return {"op_id": op_id, "state": "cancelled",
                 "effect_may_have_occurred": False}
 
+    async def _finish_interrupted(self, spec: ToolSpec, op_id: str, actor: str,
+                                  lease_owner: str | None, reason: str,
+                                  abandoned: bool = False,
+                                  timed_out: bool = False) -> dict:
+        """Record interrupted, then promptly verify-resolve when safe.
+
+        Verify 'done' resolves to done immediately (no restart needed).
+        Verify 'absent' resolves to cancelled only for non-idempotent ops
+        whose handler actually stopped; idempotent ops stay interrupted so
+        recovery can re-run them through the full gate, and abandoned
+        handler threads stay interrupted under a lease because they may
+        still produce the effect. Unknown/no verify stays interrupted for
+        recovery / user review.
+        """
+        self._update_op(
+            op_id, "interrupted",
+            {"interrupted": reason, "effect_may_have_occurred": True,
+             "timed_out": timed_out, "abandoned_handler": abandoned},
+            "may_have_occurred", lease_owner=lease_owner, cancel_requested=1,
+            abandoned=abandoned)
+        self._audit(actor, "operation_interrupted",
+                    f"{spec.name} op={op_id}: {reason}")
+        result = {"op_id": op_id, "state": "interrupted",
+                  "effect_may_have_occurred": True}
+        if timed_out:
+            result["timed_out"] = True
+        if spec.verify is None:
+            return result
+        op = self.db.query_one("SELECT * FROM operations WHERE id = ?",
+                               (op_id,))
+        if op is None or op["state"] != "interrupted":
+            return result
+        try:
+            args = json.loads(op["args_json"])
+            verification = await self._call_verify(spec, args)
+        except Exception as exc:  # noqa: BLE001 — verify is best-effort here
+            logger.warning("prompt verify failed for %s: %s", spec.name, exc)
+            return result
+        if verification == "done":
+            if self._update_op(op_id, "done", {"verified_after_interrupt": True},
+                               "confirmed", from_states=("interrupted",)):
+                self._audit(actor, "operation_verified_done",
+                            f"{spec.name} op={op_id}: verify=done")
+                return {"op_id": op_id, "state": "done",
+                        "effect_may_have_occurred": True, "verified": True}
+        elif verification == "absent" and not spec.idempotent and not abandoned:
+            if self._update_op(op_id, "cancelled", {"verified_absent": True},
+                               "none", from_states=("interrupted",),
+                               cancel_requested=1):
+                return {"op_id": op_id, "state": "cancelled",
+                        "effect_may_have_occurred": False, "verified": True}
+        return result
+
     async def _run(self, spec: ToolSpec, args: dict,
                    token: CancellationToken | None = None) -> Any:
         token = token or CancellationToken()
-        token.mark_handler_started()
         kwargs = dict(args)
         try:
-            params = inspect.signature(spec.handler).parameters
+            signature = inspect.signature(spec.handler)
+            params = signature.parameters
         except (TypeError, ValueError):
+            signature = None
             params = {}
+        cooperative = "cancellation_token" in params
         if "cancellation_token" in params:
             kwargs["cancellation_token"] = token
+        # Bind arguments *before* invoking: a binding TypeError is a
+        # pre-effect invalid-arguments failure, distinguishable from a
+        # TypeError raised inside the handler body (post-start, unknown
+        # effect -> needs_review). Schema validation already ran, so binding
+        # failure means signature drift.
+        if signature is not None:
+            try:
+                signature.bind(**kwargs)
+            except TypeError as exc:
+                raise InvalidHandlerArguments(
+                    f"invalid arguments for {spec.name}: {exc}") from exc
+        # Final revocation recheck immediately before handler invocation
+        # (disable / emergency-stop TOCTOU).
+        if self._emergency_active():
+            token.cancel("emergency stop")
+            raise EmergencyStopped("emergency stop is active")
+        if not self.is_allowed(spec.name):
+            raise ToolDisabled(spec.name)
+        if token.is_cancelled():
+            raise OperationCancelled(
+                f"cancelled: {token.reason or 'requested'}",
+                effect_may_have_occurred=False)
+        source = str(spec.metadata.get("source", ""))
+        if source.startswith("mcp:"):
+            # MCP dispatch is the effect boundary: the remote call may take
+            # effect as soon as it is sent, and the MCP handler (owned by
+            # mcp_client.py) does not mark it. Marking here makes
+            # cancellation during the remote call interrupted/verify-first,
+            # while cancellation before dispatch stays clean.
+            token.mark_handler_started(cooperative=True)
+            token.mark_effect_started()
+        else:
+            token.mark_handler_started(cooperative=cooperative)
         try:
             if inspect.iscoroutinefunction(spec.handler):
-                return await spec.handler(**kwargs)
-            return await asyncio.get_running_loop().run_in_executor(
-                None, lambda: spec.handler(**kwargs))
-        except TypeError as exc:
-            # Schema validation already ran; a TypeError here is a handler
-            # bug or signature drift, surfaced as invalid arguments only if
-            # it is about the call shape.
-            raise ToolError(f"invalid arguments for {spec.name}: {exc}") from exc
+                result = await spec.handler(**kwargs)
+            else:
+                def _call_sync():
+                    try:
+                        return spec.handler(**kwargs)
+                    finally:
+                        token.mark_handler_finished()
+                result = await asyncio.get_running_loop().run_in_executor(
+                    None, _call_sync)
+                if inspect.isawaitable(result):
+                    result = await result
+            token.mark_handler_finished()
+            return result
+        except BaseException:
+            # Async handler stopped (raised/cancelled): no thread remains.
+            # Sync handler: _call_sync's finally already marked finished;
+            # if the awaiting task was cancelled/timed out while the thread
+            # still runs, handler_finished stays False -> abandoned.
+            if inspect.iscoroutinefunction(spec.handler):
+                token.mark_handler_finished()
+            raise
+
 
     def _write_operation(self, op_id, intent_id, tool_name, args, key, state,
                          risk, actor="agent", source=None) -> None:
@@ -595,7 +994,15 @@ class ToolRegistry:
     # -- recovery -----------------------------------------------------------------
 
     async def recover(self) -> list[dict]:
-        """Startup pass: resolve operations left running/interrupted by a crash."""
+        """Startup pass: resolve operations left running/interrupted by a crash.
+
+        Each op is claimed under an atomic lease first, so concurrent
+        recoverers (threads, registries, processes sharing the DB) cannot
+        double-execute: the loser observes the live lease and reports the
+        op's current state without running anything. Ops under a live
+        execution lease (another process is really running them) or an
+        abandoned-handler lease are likewise left alone until expiry.
+        """
         recovered = []
         for op in self.db.query(
                 "SELECT * FROM operations WHERE state IN ('running','interrupted')"):
@@ -603,7 +1010,13 @@ class ToolRegistry:
                 continue
             spec = self._tools.get(op["tool_name"])
             if spec is None:
-                self._needs_review(op, "tool no longer registered")
+                owner = self._claim_lease(op["id"], "recovery")
+                if owner is None:
+                    recovered.append({"op_id": op["id"],
+                                      "resolution": op["state"]})
+                    continue
+                self._needs_review(op, "tool no longer registered",
+                                   lease_owner=owner)
                 recovered.append({"op_id": op["id"], "resolution": "needs_review"})
                 continue
             resolution = await self._recover_running(spec, dict(op))
@@ -611,8 +1024,31 @@ class ToolRegistry:
         return recovered
 
     async def _recover_running(self, spec: ToolSpec, op: dict) -> dict:
-        """Verify-first recovery; never blindly re-runs an external effect."""
-        args = json.loads(op["args_json"])
+        """Verify-first recovery; never blindly re-runs an external effect.
+
+        Claim first (lease), verify, and only re-execute when verification
+        says 'absent', the tool is idempotent, and the *full* gate passes
+        again at recovery time: emergency stop, disabled, schema, actor,
+        autonomy level / risk class (the more restrictive of the stored and
+        current risk), and the daily autonomous budget. Anything that would
+        need approval today goes back to the approval queue instead of
+        executing; emergency stop likewise queues rather than executes.
+        """
+        owner = self._claim_lease(op["id"], "recovery")
+        if owner is None:
+            row = self.db.query_one(
+                "SELECT state FROM operations WHERE id = ?", (op["id"],))
+            return {"op_id": op["id"],
+                    "state": row["state"] if row else op["state"],
+                    "duplicate": True, "recovery_claimed": False}
+        try:
+            args = json.loads(op["args_json"])
+            if not isinstance(args, dict):
+                raise ValueError("stored args are not an object")
+        except (TypeError, ValueError) as exc:
+            self._needs_review(op, f"stored args unreadable: {exc}",
+                               lease_owner=owner)
+            return {"op_id": op["id"], "state": "needs_review"}
         verification = "unknown"
         if spec.verify is not None:
             try:
@@ -620,53 +1056,134 @@ class ToolRegistry:
             except Exception as exc:  # noqa: BLE001
                 logger.warning("verify failed for %s: %s", op["tool_name"], exc)
                 verification = "unknown"
+        if verification not in ("done", "absent", "unknown"):
+            verification = "unknown"
         if verification == "done":
-            self.db.execute(
-                "UPDATE operations SET state = 'done', outcome = ?,"
-                " effect_state = 'confirmed', updated_at = ? WHERE id = ?",
-                (json.dumps({"verified_after_crash": True}), _now(), op["id"]))
+            self._update_op(op["id"], "done", {"verified_after_crash": True},
+                            "confirmed", lease_owner=owner,
+                            from_states=("running", "interrupted"))
             return {"op_id": op["id"], "state": "done"}
-        if verification == "absent" and spec.idempotent:
-            # Re-running is an execution: revocation controls apply.
-            if self._emergency_active() or not self.is_allowed(spec.name):
-                self._needs_review(
-                    op, "verified absent but emergency stop/disabled; not re-run")
-                return {"op_id": op["id"], "state": "needs_review"}
-            try:
-                self.validate_args(spec.name, args)
-            except InvalidArguments as exc:
-                self._needs_review(op, f"stored args no longer valid: {exc}")
-                return {"op_id": op["id"], "state": "needs_review"}
-            cur = self.db.execute(
-                "UPDATE operations SET state = 'running', updated_at = ?"
-                " WHERE id = ? AND state IN ('running','interrupted')",
-                (_now(), op["id"]))
-            if cur.rowcount != 1:
-                return {"op_id": op["id"], "state": "needs_review"}
-            return await self._execute_operation(spec, op["id"], args, "agent")
         if verification == "absent" and not spec.idempotent:
             # Verified no effect occurred and it cannot be safely re-run
             # automatically: interrupted-before-effect is truthful.
-            self.db.execute(
-                "UPDATE operations SET state = 'cancelled', outcome = ?,"
-                " effect_state = 'none', updated_at = ? WHERE id = ?",
-                (json.dumps({"verified_absent": True}), _now(), op["id"]))
+            self._update_op(op["id"], "cancelled", {"verified_absent": True},
+                            "none", lease_owner=owner,
+                            from_states=("running", "interrupted"))
             return {"op_id": op["id"], "state": "cancelled"}
-        self._needs_review(op, f"verification={verification} idempotent={spec.idempotent}")
-        return {"op_id": op["id"], "state": "needs_review"}
+        if verification != "absent":
+            self._needs_review(
+                op, f"verification={verification} idempotent={spec.idempotent}",
+                lease_owner=owner)
+            return {"op_id": op["id"], "state": "needs_review"}
+
+        # Verified absent + idempotent: re-running is a fresh execution and
+        # must pass the full gate as it stands now.
+        actor = op.get("actor") or "agent"
+        risk_order = {"low": 0, "medium": 1, "sensitive": 2}
+        stored_risk = op.get("risk_class") if op.get("risk_class") in risk_order \
+            else "sensitive"
+        risk = max((stored_risk, spec.risk_class), key=lambda r: risk_order[r])
+        if actor not in VALID_ACTORS:
+            self._needs_review(op, f"unknown stored actor {actor!r}; not re-run",
+                               lease_owner=owner, effect_state="none")
+            return {"op_id": op["id"], "state": "needs_review"}
+        try:
+            self.validate_args(spec.name, args)
+        except InvalidArguments as exc:
+            self._needs_review(op, f"stored args no longer valid: {exc}",
+                               lease_owner=owner, effect_state="none")
+            return {"op_id": op["id"], "state": "needs_review"}
+        if not self.is_allowed(spec.name):
+            self._needs_review(
+                op, "verified absent but tool disabled; not re-run",
+                lease_owner=owner, effect_state="none")
+            return {"op_id": op["id"], "state": "needs_review"}
+        decision = self._gate(actor, risk)
+        budget_exhausted = actor == "agent" and \
+            self._autonomous_actions_today(exclude_op_id=op["id"]) \
+            >= self.config.daily_autonomous_actions
+        if self._emergency_active() or decision == "approval" or budget_exhausted:
+            # Never bypass: queue for explicit user approval. Approval
+            # itself rechecks emergency stop / disabled / schema, so this
+            # cannot execute while the stop is active. Refresh created_at
+            # so the approval TTL and today's attempt count start now.
+            reason = ("emergency stop active" if self._emergency_active()
+                      else "approval required at current autonomy/risk"
+                      if decision == "approval"
+                      else "daily autonomous budget reached")
+            with self.db.tx() as conn:
+                row = conn.execute(
+                    "SELECT state, outcome FROM operations WHERE id = ?",
+                    (op["id"],)).fetchone()
+                lease = self._parse_lease(row[1]) if row else None
+                if row is None or row[0] not in ("running", "interrupted") \
+                        or lease is None or lease.get("owner") != owner:
+                    current = self.db.query_one(
+                        "SELECT state FROM operations WHERE id = ?", (op["id"],))
+                    return {"op_id": op["id"],
+                            "state": current["state"] if current else "running",
+                            "duplicate": True}
+                conn.execute(
+                    "UPDATE operations SET state = 'awaiting_approval',"
+                    " outcome = ?, effect_state = 'none', cancel_requested = 0,"
+                    " risk_class = ?, created_at = ?, updated_at = ?"
+                    " WHERE id = ?",
+                    (json.dumps({"recovery_requeued": reason,
+                                 "verified_absent": True}),
+                     risk, _now(), _now(), op["id"]))
+            self._audit(actor, "tool_approval_required",
+                        f"{spec.name} op={op['id']} recovery requeued: {reason}")
+            return {"op_id": op["id"], "state": "awaiting_approval"}
+        # Gate passed. Stamp the attempt as today's (it consumes today's
+        # autonomous budget) and re-execute under the recovery lease; _run
+        # rechecks emergency stop / disabled immediately before invoking.
+        with self.db.tx() as conn:
+            row = conn.execute(
+                "SELECT outcome FROM operations WHERE id = ?",
+                (op["id"],)).fetchone()
+            lease = self._parse_lease(row[0]) if row else None
+            if lease is None or lease.get("owner") != owner:
+                current = self.db.query_one(
+                    "SELECT state FROM operations WHERE id = ?", (op["id"],))
+                return {"op_id": op["id"],
+                        "state": current["state"] if current else "running",
+                        "duplicate": True}
+            conn.execute(
+                "UPDATE operations SET state = 'running', risk_class = ?,"
+                " cancel_requested = 0, created_at = ?, updated_at = ?"
+                " WHERE id = ?",
+                (risk, _now(), _now(), op["id"]))
+        self._audit(actor, "tool_execution_start",
+                    f"{spec.name} op={op['id']} recovery re-execution")
+        return await self._execute_operation(spec, op["id"], args, actor,
+                                             lease_owner=owner)
 
     async def _call_verify(self, spec: ToolSpec, args: dict) -> str:
+        """Call verify with the tool timeout; sync verify runs in an executor
+        so a hanging verify cannot block the loop (its thread is abandoned
+        on timeout, like a handler thread). Verify must be read-only."""
+        timeout = self._timeout_for(spec)
         if inspect.iscoroutinefunction(spec.verify):
-            return await spec.verify(args)
-        return spec.verify(args)
+            return await asyncio.wait_for(spec.verify(args), timeout=timeout)
+        result = await asyncio.wait_for(
+            asyncio.get_running_loop().run_in_executor(
+                None, lambda: spec.verify(args)),
+            timeout=timeout)
+        if inspect.isawaitable(result):
+            result = await asyncio.wait_for(result, timeout=timeout)
+        return result
 
-    def _needs_review(self, op: dict, reason: str) -> None:
-        self.db.execute(
-            "UPDATE operations SET state = 'needs_review', outcome = ?,"
-            " effect_state = 'may_have_occurred', updated_at = ? WHERE id = ?",
-            (json.dumps({"reason": reason}), _now(), op["id"]))
-        self._audit("system", "operation_needs_review",
-                    f"{op['tool_name']} op={op['id']}: {reason}")
+    def _needs_review(self, op: dict, reason: str,
+                      lease_owner: str | None = None,
+                      effect_state: str = "may_have_occurred") -> None:
+        updated = self._update_op(
+            op["id"], "needs_review", {"reason": reason}, effect_state,
+            lease_owner=lease_owner,
+            from_states=("running", "interrupted", "awaiting_approval"))
+        if updated:
+            self._audit("system", "operation_needs_review",
+                        f"{op['tool_name']} op={op['id']}: {reason}")
+
 
     def operations_needing_review(self) -> list[dict]:
         return self.db.query(
@@ -695,11 +1212,18 @@ class ToolRegistry:
         """Halt execution and cooperatively cancel in-flight operations.
 
         Awaiting-approval ops (no effect yet) are cancelled outright.
-        Running ops get their cancellation token signalled; their final
-        state distinguishes interrupted-before-effect (cancelled) from
-        effect-may-have-occurred (interrupted -> verify/needs_review).
+        Running ops get their cancellation token signalled and their
+        asyncio execution task cancelled (thread-safely), so even an async
+        handler that ignores its token stops at its next await point; the
+        execution boundary reports the durable resolution to its caller
+        instead of propagating a bare CancelledError. Final state
+        distinguishes interrupted-before-effect (cancelled) from
+        effect-may-have-occurred (interrupted -> prompt verify / recovery).
         Sync handlers in executor threads cannot be force-killed; they are
-        reported as interrupted and resolve when the thread returns.
+        abandoned under a lease and may still produce their effect, so
+        their ops stay verify-first until recovery reconciles them.
+        New execution, approval and recovery re-execution are all blocked
+        while the stop is active.
         """
         with self.db.tx():
             self.db.set_setting("emergency_stop", "1")
@@ -722,6 +1246,16 @@ class ToolRegistry:
             token = self._active.get(op["id"])
             if token is not None:
                 token.cancel("emergency stop")
+                entry = self._active_tasks.get(op["id"])
+                if entry is not None:
+                    loop, task = entry
+                    try:
+                        current = asyncio.current_task()
+                    except RuntimeError:
+                        current = None
+                    if task is not None and task is not current \
+                            and not task.done() and not loop.is_closed():
+                        loop.call_soon_threadsafe(task.cancel)
                 interrupted.append({
                     "op_id": op["id"], "tool_name": op["tool_name"],
                     "effect_may_have_occurred": token.effect_may_have_occurred})

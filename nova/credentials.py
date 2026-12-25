@@ -39,18 +39,35 @@ class SecretStore:
 
     # -- secrets file ------------------------------------------------------
 
+    def _check_parent(self) -> None:
+        parent = self.secrets_path.parent
+        if parent.is_symlink():
+            raise RuntimeError(
+                f"refusing secrets in symlinked directory {parent}")
+
     def _read(self) -> dict:
+        self._check_parent()
+        if self.secrets_path.is_symlink():
+            raise RuntimeError(
+                f"refusing to read secrets through symlink {self.secrets_path}")
         if not self.secrets_path.exists():
             return {}
         try:
             data = json.loads(self.secrets_path.read_text(encoding="utf-8"))
         except json.JSONDecodeError as exc:
             raise RuntimeError(f"secrets file {self.secrets_path} is not valid JSON") from exc
-        return data if isinstance(data, dict) else {}
+        if not isinstance(data, dict):
+            # Never silently overwrite a corrupt/non-dict secrets file (B15).
+            raise RuntimeError(
+                f"secrets file {self.secrets_path} must contain a JSON object; "
+                "refusing to overwrite it")
+        return data
 
     def _write(self, data: dict) -> None:
         parent = self.secrets_path.parent
+        self._check_parent()
         parent.mkdir(parents=True, exist_ok=True)
+        self._check_parent()
         if self.secrets_path.is_symlink():
             raise RuntimeError(
                 f"refusing to write secrets through symlink {self.secrets_path}"
@@ -123,7 +140,11 @@ class SecretStore:
         If another process created the token first, this raises (the
         plaintext is unrecoverable by design) rather than overwriting it.
         """
+        self._check_parent()
         self.secrets_path.parent.mkdir(parents=True, exist_ok=True)
+        self._check_parent()
+        # Refuse corrupt secrets before taking the lock/overwriting.
+        self._read()
         lock_path = self.secrets_path.with_name(self.secrets_path.name + ".lock")
         deadline = time.monotonic() + 10.0
         while True:
@@ -133,18 +154,33 @@ class SecretStore:
                 )
                 break
             except FileExistsError:
-                # Another creator holds the lock. Wait briefly, then re-read:
-                # if the token now exists we must not overwrite it.
                 if self.dashboard_token_exists():
                     raise RuntimeError(
                         "Dashboard token already exists; the plaintext is not recoverable."
                     )
+                # Stale-lock recovery: a lock older than 5s whose creator
+                # never produced a token is presumed crashed/planted.
+                # Atomically rename it aside (only one recoverer wins).
+                try:
+                    age = time.time() - lock_path.stat().st_mtime
+                except OSError:
+                    age = 0.0
+                if age > 5.0:
+                    stale = lock_path.with_name(
+                        lock_path.name + f".stale-{os.getpid()}")
+                    try:
+                        os.rename(lock_path, stale)
+                        stale.unlink(missing_ok=True)
+                        continue
+                    except OSError:
+                        pass
                 if time.monotonic() >= deadline:
                     raise RuntimeError(
                         "timed out waiting for dashboard token creation lock"
                     )
                 time.sleep(0.02)
         try:
+            os.write(lock_fd, f"{os.getpid()} {time.time():.0f}\n".encode())
             data = self._read()
             if "dashboard_token_hash" in data:
                 raise RuntimeError(

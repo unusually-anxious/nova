@@ -438,8 +438,17 @@ class TestLearningV11:
             " VALUES('legacy-explicit','x',0.0,'explicit','2026')"
         )
         le.record_feedback("implicit-one", "y", kind="implicit")
+        # Decay is opt-in (A6): the default maintenance call deletes and
+        # drains nothing, however often it runs.
         for _ in range(10):
-            le.apply_decay()
+            summary = le.apply_decay()
+            assert summary["enabled"] is False and summary["deleted"] == []
+        keys = {r["key"] for r in le.preference_rows()}
+        assert keys == {"legacy-explicit", "implicit-one"}
+        # Explicitly enabled decay deletes only the implicit preference;
+        # the explicit one survives even at zero confidence.
+        for _ in range(10):
+            le.apply_decay(enabled=True, force=True)
         keys = {r["key"] for r in le.preference_rows()}
         assert keys == {"legacy-explicit"}
 
@@ -447,9 +456,15 @@ class TestLearningV11:
         le, db = learning
         before = le.personality.traits()["humor"]
         proposal = le.propose_trait_change("humor", 0.1, "reason")
-        le.decide_proposal(proposal["id"], accept=True)
+        # Actor-less / agent decisions are refused and apply nothing (B1).
         with pytest.raises(ValueError):
             le.decide_proposal(proposal["id"], accept=True)
+        with pytest.raises(ValueError):
+            le.decide_proposal(proposal["id"], accept=True, actor="agent")
+        assert le.personality.traits()["humor"] == pytest.approx(before)
+        le.decide_proposal(proposal["id"], accept=True, actor="user")
+        with pytest.raises(ValueError):
+            le.decide_proposal(proposal["id"], accept=True, actor="user")
         assert le.personality.traits()["humor"] == pytest.approx(before + 0.1)
         logs = db.query("SELECT * FROM decision_log")
         assert len(logs) == 1
