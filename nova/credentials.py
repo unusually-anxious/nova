@@ -3,15 +3,27 @@
 The dashboard token is generated with a CSPRNG and only its PBKDF2 hash is
 persisted. API keys come from the environment or a gitignored secrets file —
 never from source code.
+
+v1.1 (M10): the secrets file is written atomically — a temp file in the same
+directory created with mode 0600 via os.open, fsynced, then os.replace()d —
+so there is no write-then-chmod window where the API key sits in a
+world-readable file, and a crash never leaves a torn file. A symlinked
+secrets path is refused (writing through it could clobber an arbitrary file
+the link points at). First-boot token generation is race-safe across
+processes via an exclusive lock file: a concurrent creator wins, the loser
+re-reads and refuses instead of overwriting the winner's token hash.
 """
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import json
 import os
 import secrets
+import tempfile
+import time
 from pathlib import Path
 
 
@@ -37,9 +49,47 @@ class SecretStore:
         return data if isinstance(data, dict) else {}
 
     def _write(self, data: dict) -> None:
-        self.secrets_path.parent.mkdir(parents=True, exist_ok=True)
-        self.secrets_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-        os.chmod(self.secrets_path, 0o600)
+        parent = self.secrets_path.parent
+        parent.mkdir(parents=True, exist_ok=True)
+        if self.secrets_path.is_symlink():
+            raise RuntimeError(
+                f"refusing to write secrets through symlink {self.secrets_path}"
+            )
+        payload = (json.dumps(data, indent=2) + "\n").encode("utf-8")
+        # Temp file in the SAME directory (so os.replace is atomic on one
+        # filesystem), created 0600 from the first byte.
+        fd, tmp_name = tempfile.mkstemp(
+            dir=str(parent), prefix=".secrets-", suffix=".tmp"
+        )
+        tmp_path = Path(tmp_name)
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(payload)
+                fh.flush()
+                os.fsync(fh.fileno())
+            # Re-check right before the rename: never follow a symlink that
+            # appeared (or was planted) at the target path.
+            if self.secrets_path.is_symlink():
+                raise RuntimeError(
+                    f"refusing to write secrets through symlink {self.secrets_path}"
+                )
+            os.replace(tmp_path, self.secrets_path)
+            os.chmod(self.secrets_path, 0o600)
+            # Fsync the directory so the rename itself is durable.
+            try:
+                dir_fd = os.open(str(parent), os.O_RDONLY)
+                try:
+                    os.fsync(dir_fd)
+                finally:
+                    os.close(dir_fd)
+            except OSError:
+                pass  # directory fsync is best-effort (not on all platforms)
+        finally:
+            try:
+                tmp_path.unlink()
+            except (FileNotFoundError, OSError):
+                pass
 
     # -- API key ------------------------------------------------------------
 
@@ -67,21 +117,77 @@ class SecretStore:
         return "dashboard_token_hash" in self._read()
 
     def ensure_dashboard_token(self) -> str:
-        """Return the plaintext token, generating it on first boot."""
-        data = self._read()
-        if "dashboard_token_hash" in data:
-            raise RuntimeError("Dashboard token already exists; the plaintext is not recoverable.")
-        token = secrets.token_urlsafe(32)
-        salt = secrets.token_bytes(16).hex()
-        data["dashboard_token_salt"] = salt
-        data["dashboard_token_hash"] = self._hash_token(token, salt)
-        self._write(data)
-        return token
+        """Return the plaintext token, generating it on first boot.
+
+        Race-safe: an O_EXCL lock file serializes creators across processes.
+        If another process created the token first, this raises (the
+        plaintext is unrecoverable by design) rather than overwriting it.
+        """
+        self.secrets_path.parent.mkdir(parents=True, exist_ok=True)
+        lock_path = self.secrets_path.with_name(self.secrets_path.name + ".lock")
+        deadline = time.monotonic() + 10.0
+        while True:
+            try:
+                lock_fd = os.open(
+                    str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600
+                )
+                break
+            except FileExistsError:
+                # Another creator holds the lock. Wait briefly, then re-read:
+                # if the token now exists we must not overwrite it.
+                if self.dashboard_token_exists():
+                    raise RuntimeError(
+                        "Dashboard token already exists; the plaintext is not recoverable."
+                    )
+                if time.monotonic() >= deadline:
+                    raise RuntimeError(
+                        "timed out waiting for dashboard token creation lock"
+                    )
+                time.sleep(0.02)
+        try:
+            data = self._read()
+            if "dashboard_token_hash" in data:
+                raise RuntimeError(
+                    "Dashboard token already exists; the plaintext is not recoverable."
+                )
+            token = secrets.token_urlsafe(32)
+            salt = secrets.token_bytes(16).hex()
+            data["dashboard_token_salt"] = salt
+            data["dashboard_token_hash"] = self._hash_token(token, salt)
+            self._write(data)
+            return token
+        finally:
+            os.close(lock_fd)
+            try:
+                lock_path.unlink()
+            except (FileNotFoundError, OSError):
+                pass
 
     def verify_dashboard_token(self, token: str) -> bool:
-        data = self._read()
+        """Constant-time verify. Malformed stored salt/hash -> False, never raise.
+
+        Note: this is CPU-bound (PBKDF2). Async callers must use
+        verify_dashboard_token_async() so the event loop is not blocked (M5).
+        """
+        if not isinstance(token, str) or not token:
+            return False
+        try:
+            data = self._read()
+        except RuntimeError:
+            return False
         salt = data.get("dashboard_token_salt")
         stored = data.get("dashboard_token_hash")
+        if not isinstance(salt, str) or not isinstance(stored, str):
+            return False
         if not salt or not stored:
             return False
-        return hmac.compare_digest(self._hash_token(token, salt), stored)
+        try:
+            computed = self._hash_token(token, salt)
+        except (ValueError, TypeError):
+            # Non-hex salt, odd length, etc. — treat as no match.
+            return False
+        return hmac.compare_digest(computed, stored)
+
+    async def verify_dashboard_token_async(self, token: str) -> bool:
+        """Verify off the event loop (PBKDF2 must not block it, M5)."""
+        return await asyncio.to_thread(self.verify_dashboard_token, token)
