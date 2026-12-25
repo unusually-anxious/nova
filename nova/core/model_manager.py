@@ -1,6 +1,7 @@
 """AMD Token Lab model access (OpenAI-compatible API).
 
-Primary model GLM-5.3-Flash, fallback DeepSeek-V4.1-Flash. Handles rate-limit
+Primary model DeepSeek-V4.1-Flash (chat/structured), fallback/reasoning
+GLM-5.3-Flash. Handles rate-limit
 retries (429 + Retry-After), fallback, streaming, and three separate daily
 budgets:
 - total model requests (every HTTP attempt, including failures/429s),
@@ -563,8 +564,12 @@ class ModelManager:
         if not self.secrets.has_api_key():
             raise MissingCredential(
                 "No AMD API key configured; chat is disabled until one is provided.")
-        order = [model] if model else [self.config.primary_model,
-                                       self.config.fallback_model]
+        # Explicit model first, then configured primary/fallback: an
+        # explicit structured/reasoning choice must still fall back on
+        # empty completion or provider failure, never dead-end.
+        order = list(dict.fromkeys(
+            [m for m in (model, self.config.primary_model,
+                         self.config.fallback_model) if m]))
         last_error: Exception | None = None
         for candidate in order:
             attempts = 0
@@ -598,6 +603,12 @@ class ModelManager:
         temperature: float | None, response_format: dict | None,
     ) -> dict[str, Any]:
         effective_max = self._validate_max_tokens(max_tokens)
+        if model == getattr(self.config, "reasoning_model", None):
+            # Reasoning models spend tokens thinking before answering;
+            # below ~2000 the visible reply truncates or comes back
+            # empty (live-verified). Floor the budget; accounting
+            # reserves the floored amount, so budgets stay honest.
+            effective_max = max(effective_max, 2000)
         prompt_estimate = _estimate_messages_tokens(messages)
         reservation = self._reserve_full(prompt_estimate + effective_max)
         attempt = _Attempt(self, reservation, model, prompt_estimate)
@@ -653,6 +664,14 @@ class ModelManager:
                 tool_calls = []
             if not isinstance(tool_calls, list):
                 raise ModelError(f"model {model} returned malformed tool_calls")
+            if not content.strip() and not tool_calls:
+                # Empty completion (e.g. reasoning model spent the whole
+                # token budget thinking): treat as a model failure so the
+                # fallback model is tried, instead of persisting/rendering
+                # an empty assistant reply.
+                raise ModelError(
+                    f"model {model} returned an empty completion "
+                    f"(finish_reason={choice.get('finish_reason')!r})")
             usage = data.get("usage")
             prompt_tokens, completion_tokens, total, estimated = \
                 self._parse_usage(usage, model, prompt_estimate, content)
@@ -708,8 +727,12 @@ class ModelManager:
         self._validate_max_tokens(max_tokens)
         if not self.secrets.has_api_key():
             raise MissingCredential("No AMD API key configured; chat is disabled.")
-        order = [model] if model else [self.config.primary_model,
-                                       self.config.fallback_model]
+        # Explicit model first, then configured primary/fallback: an
+        # explicit structured/reasoning choice must still fall back on
+        # empty completion or provider failure, never dead-end.
+        order = list(dict.fromkeys(
+            [m for m in (model, self.config.primary_model,
+                         self.config.fallback_model) if m]))
         last_error: Exception | None = None
         for candidate in order:
             yielded = False
@@ -741,6 +764,12 @@ class ModelManager:
         max_tokens: int | None, temperature: float | None,
     ) -> AsyncIterator[dict]:
         effective_max = self._validate_max_tokens(max_tokens)
+        if model == getattr(self.config, "reasoning_model", None):
+            # Reasoning models spend tokens thinking before answering;
+            # below ~2000 the visible reply truncates or comes back
+            # empty (live-verified). Floor the budget; accounting
+            # reserves the floored amount, so budgets stay honest.
+            effective_max = max(effective_max, 2000)
         prompt_estimate = _estimate_messages_tokens(messages)
         reservation = self._reserve_full(prompt_estimate + effective_max)
         attempt = _Attempt(self, reservation, model, prompt_estimate)

@@ -366,7 +366,8 @@ class CuriosityEngine:
                      "content": f"Topic: {topic}\nStored context:\n{context_text}\n"
                                 f"Already declined (avoid these):\n{declined}"},
                 ],
-                max_tokens=400,
+                model=getattr(self.config, 'structured_model', None),
+                max_tokens=800,
                 temperature=0.7,
             )
             raw = str(result["content"]).strip()

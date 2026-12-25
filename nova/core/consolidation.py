@@ -201,7 +201,9 @@ class Consolidator:
                 {"role": "system", "content": _EXTRACTION_SYSTEM},
                 {"role": "user", "content": transcript},
             ],
-            max_tokens=800,
+            model=getattr(getattr(self.model, 'config', None),
+                          'structured_model', None),
+            max_tokens=1200,
             temperature=0.1,
         )
         content = result.get("content") if isinstance(result, dict) else None

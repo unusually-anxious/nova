@@ -14,6 +14,7 @@ import datetime as _dt
 import json
 import uuid
 import logging
+import os
 from pathlib import Path
 
 from nova.config import AgentConfig
@@ -36,10 +37,30 @@ from nova.db import Database
 logger = logging.getLogger(__name__)
 
 
+def _default_base_dir() -> Path:
+    """Stable home for config/data/secrets, independent of launch cwd.
+
+    Previously base_dir defaulted to "." so starting NOVA from a
+    different directory silently created a fresh database (history,
+    memories and settings appeared lost). Resolution order:
+    $NOVA_HOME, then cwd if it already looks like a NOVA home
+    (config/ or data/ present), else the project root containing
+    the nova package.
+    """
+    env = os.environ.get("NOVA_HOME")
+    if env:
+        return Path(env)
+    cwd = Path.cwd()
+    if (cwd / "config").is_dir() or (cwd / "data").is_dir():
+        return cwd
+    return Path(__file__).resolve().parents[2]
+
+
 class AgentCore:
     def __init__(self, config: AgentConfig | None = None,
-                 base_dir: str | Path = ".") -> None:
-        self.base_dir = Path(base_dir)
+                 base_dir: str | Path | None = None) -> None:
+        self.base_dir = Path(base_dir) if base_dir is not None \
+            else _default_base_dir()
         self.config = config or AgentConfig.from_file(
             self.base_dir / "config" / "app.json")
         # Resolve relative data paths under base_dir consistently.
@@ -80,6 +101,7 @@ class AgentCore:
         self.mcp = McpBridge(self.tools)
         self.autonomy = DeliberationEngine(self.db, self.config, self.tools,
                                            self.model)
+        self.conversation.goal_proposer = self.autonomy.propose_goal
         self.scheduler = Scheduler(self.db)
         self.curiosity = CuriosityEngine(self.db, self.config, self.memory,
                                          self.model)

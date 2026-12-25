@@ -37,6 +37,18 @@ Handler = Callable[[dict[str, Any]], Any]
 DEFAULT_HANDLER_TIMEOUT_SECONDS = 5.0
 
 
+def _is_async_handler(handler: Handler) -> bool:
+    """True for coroutine functions and callable objects whose
+    ``__call__`` is a coroutine function (``iscoroutinefunction`` alone
+    misses the latter, and ``functools.partial`` wrappers are unwrapped
+    by ``inspect``). Sync handlers returning awaitables are handled by
+    the caller awaiting the result."""
+    if inspect.iscoroutinefunction(handler):
+        return True
+    call = getattr(handler, "__call__", None)
+    return call is not None and inspect.iscoroutinefunction(call)
+
+
 class EventBus:
     def __init__(
         self, handler_timeout: float = DEFAULT_HANDLER_TIMEOUT_SECONDS,
@@ -101,13 +113,20 @@ class EventBus:
         def remaining() -> float:
             return max(0.0, deadline - asyncio.get_running_loop().time())
 
-        if inspect.iscoroutinefunction(handler):
-            await asyncio.wait_for(handler(dict(payload)),
-                                   timeout=remaining())
+        if _is_async_handler(handler):
+            result = handler(dict(payload))
+            # Defensive: an async-classified handler must return an
+            # awaitable; if it returns None (or anything non-awaitable),
+            # treat it as completed rather than raising
+            # "TypeError: 'NoneType' object can't be awaited".
+            if inspect.isawaitable(result):
+                await asyncio.wait_for(result, timeout=remaining())
             return
         # Sync handler: worker thread, bounded wait. On timeout wait_for
         # cancels our wait; the thread itself cannot be killed and runs
-        # to completion in the background (documented above).
+        # to completion in the background (documented above). A sync
+        # handler returning None is complete; one returning an awaitable
+        # (e.g. an unwrapped async function) has it awaited here.
         result = await asyncio.wait_for(
             asyncio.to_thread(handler, dict(payload)), timeout=remaining())
         if inspect.isawaitable(result):

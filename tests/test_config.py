@@ -29,8 +29,12 @@ class TestAgentConfig:
     def test_defaults(self):
         cfg = AgentConfig()
         assert cfg.autonomy_level == 1
-        assert cfg.primary_model == "GLM-5.3-Flash"
-        assert cfg.fallback_model == "DeepSeek-V4.1-Flash"
+        # DeepSeek primary (chat/structured), GLM reasoning/fallback:
+        # live-verified reasoning overhead truncates GLM small replies.
+        assert cfg.primary_model == "DeepSeek-V4.1-Flash"
+        assert cfg.fallback_model == "GLM-5.3-Flash"
+        assert cfg.structured_model == "DeepSeek-V4.1-Flash"
+        assert cfg.reasoning_model == "GLM-5.3-Flash"
 
     def test_autonomy_bounds(self):
         for bad in (-1, 5, 2.5, "2"):
