@@ -11,6 +11,12 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
 
+from nova.approval_binding import (ApprovalBindingError,
+                                   canonical_params_hash,
+                                   load_or_create_approval_key, sign_payload,
+                                   validate_ceiling, validate_workspace_id,
+                                   verify_payload)
+
 from .types import ApprovalRecord, ComputeError, CostEstimate, spec_hash
 
 HONEST_LIMIT_NOTE = (
@@ -66,18 +72,70 @@ def consume_approval(record: ApprovalRecord, now: Any = None) -> None:
     object.__setattr__(record, "consumed_at", _now(now).isoformat())
 
 
+def mint_approval_record(signing_key, action: str, params: dict,
+                         workspace_id: str, max_cost_high: float,
+                         approver: str = "kai", ttl_seconds: float = 3600,
+                         max_runtime_seconds: int | None = None,
+                         approval_id: str | None = None,
+                         now: Any = None) -> ApprovalRecord:
+    """Mint a signed, exact-bound ApprovalRecord (approver side only).
+
+    ``signing_key`` is bytes/str, or a path to the local 0600 approver
+    key file (created if absent).  ``params`` is the exact parameter
+    dict the action will run with (for cloud: the merged spec, see
+    adapters.validate_spec); ``max_cost_high`` is the ceiling.
+    """
+    import uuid
+    from datetime import timedelta
+    if isinstance(signing_key, (str,)) and signing_key.endswith(".key"):
+        key = load_or_create_approval_key(signing_key)
+    elif hasattr(signing_key, "__fspath__"):
+        key = load_or_create_approval_key(signing_key)
+    else:
+        key = signing_key
+    if not isinstance(params, dict):
+        raise ComputeError("APPROVAL_REQUIRED",
+                           "approval params must be a dict (exact binding)")
+    try:
+        bound = canonical_params_hash(params)
+        workspace_id = validate_workspace_id(workspace_id)
+        ceiling = validate_ceiling(max_cost_high, "max_cost_high")
+    except ApprovalBindingError as exc:
+        raise ComputeError("APPROVAL_REQUIRED", str(exc)) from None
+    if ceiling is None:
+        raise ComputeError("APPROVAL_REQUIRED",
+                           "max_cost_high ceiling is required")
+    if not isinstance(approver, str) or not approver.strip():
+        raise ComputeError("APPROVAL_REQUIRED", "approver is required")
+    expires = _now(now) + timedelta(seconds=ttl_seconds)
+    record = ApprovalRecord(
+        approval_id=approval_id or uuid.uuid4().hex, action=action,
+        approver=approver.strip(), expires_at=expires.isoformat(),
+        max_cost_high=ceiling, max_runtime_seconds=max_runtime_seconds,
+        spec_hash=bound, workspace_id=workspace_id, params_hash=bound)
+    signature = sign_payload(key, record.signed_payload())
+    object.__setattr__(record, "signature", signature)
+    return record
+
+
 def validate_approval(record: ApprovalRecord | None, action: str,
                       spec: Any = None, estimate: CostEstimate | None = None,
                       now: Any = None,
-                      consume: bool = False) -> ApprovalRecord:
+                      consume: bool = False,
+                      signing_key: Any = None,
+                      workspace_id: str | None = None) -> ApprovalRecord:
     """Return the record if it authorises `action`, else raise.
 
-    Fail-closed: missing, consumed (single-use), expired,
-    action-mismatched, spec-mismatched or over-ceiling approvals all
-    raise ComputeError(APPROVAL_REQUIRED).  Agents can request
-    approval; nothing here can grant or widen it.  With
-    ``consume=True`` a successful validation also marks the record
-    consumed, so it cannot authorise a second action.
+    Fail-closed exact binding (A7): missing, unsigned/forged (bad or
+    absent HMAC, or no signing key configured to verify with),
+    consumed (single-use), expired, action/workspace-mismatched,
+    params-mismatched (cross-parameter), ceiling-less or
+    over-ceiling approvals all raise APPROVAL_REQUIRED.  ``spec`` is
+    the exact parameter dict; ``workspace_id`` the backend/workspace;
+    ``estimate`` the actual cost checked against the ceiling.  All
+    three plus ``signing_key`` are required -- there is no unbound
+    approval path.  With ``consume=True`` a successful validation
+    also marks the record consumed.
     """
     def refuse(reason: str) -> ComputeError:
         return ComputeError("APPROVAL_REQUIRED",
@@ -85,10 +143,27 @@ def validate_approval(record: ApprovalRecord | None, action: str,
 
     if record is None:
         raise refuse("no approval record")
+    if signing_key is None:
+        raise refuse("no approver signing key configured; signed "
+                     "approvals cannot be verified (fail closed)")
+    if spec is None or workspace_id is None or estimate is None:
+        raise refuse("exact params, workspace and estimate are required "
+                     "to validate an approval (unbound check refused)")
     if not record.approval_id or not record.approver:
         raise refuse("approval record lacks id/approver")
+    if not record.signature or not record.params_hash \
+            or not record.workspace_id:
+        raise refuse("approval record is unsigned/unbound (forgery "
+                     "rejected; mint via mint_approval_record)")
+    key = load_or_create_approval_key(signing_key) \
+        if hasattr(signing_key, "__fspath__") else signing_key
+    if not verify_payload(key, record.signed_payload(), record.signature):
+        raise refuse("approval signature invalid (forged approver "
+                     "record rejected)")
     if record.action != action:
         raise refuse(f"approval is for {record.action!r}, not {action!r}")
+    if record.workspace_id != workspace_id:
+        raise refuse("approval bound to another workspace/backend")
     if getattr(record, "consumed_at", None):
         raise refuse(
             f"approval already consumed at {record.consumed_at} "
@@ -99,18 +174,24 @@ def validate_approval(record: ApprovalRecord | None, action: str,
         raise refuse("approval expiry is unparseable") from None
     if expires <= _now(now):
         raise refuse(f"approval expired at {record.expires_at}")
-    if record.spec_hash:
-        if spec is None:
-            raise refuse("approval is spec-bound but no spec was supplied")
-        if spec_hash(spec) != record.spec_hash:
-            raise refuse("spec does not match approved spec_hash")
-    if record.max_cost_high is not None:
-        if estimate is None:
-            raise refuse("approval has a cost ceiling but no estimate given")
-        if estimate.high > record.max_cost_high:
-            raise refuse(
-                f"estimate high {estimate.high:.2f} exceeds approved "
-                f"ceiling {record.max_cost_high:.2f}")
+    try:
+        actual_hash = canonical_params_hash(spec)
+    except ApprovalBindingError as exc:
+        raise refuse(str(exc)) from None
+    if actual_hash != record.params_hash or \
+            (record.spec_hash and actual_hash != record.spec_hash):
+        raise refuse("params do not match approved params_hash "
+                     "(cross-parameter use refused)")
+    if record.max_cost_high is None:
+        raise refuse("approval has no cost ceiling")
+    try:
+        ceiling = validate_ceiling(record.max_cost_high, "max_cost_high")
+    except ApprovalBindingError as exc:
+        raise refuse(str(exc)) from None
+    if estimate.high > ceiling:
+        raise refuse(
+            f"estimate high {estimate.high:.2f} exceeds approved "
+            f"ceiling {ceiling:.2f}")
     if consume:
         consume_approval(record, now=now)
     return record

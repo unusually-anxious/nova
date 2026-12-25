@@ -21,10 +21,15 @@ Security posture (extends, never weakens, ``nova.dashboard``):
   allowlist its directory (that would be self-granting).  Arbitrary
   filesystem browsing is refused.  The terminal is the Phase 2 classified argv runner -- there is
   no raw shell anywhere in this module.
-- Submitting a job only queues it; running it (model spend) stays with the
-  operator CLI/worker.  Approving a pending *operation* uses the existing
-  step-up-gated operations endpoints; resuming an approval-parked job is
-  likewise a worker action, surfaced honestly in the UI.
+- Submitting a job only queues it.  Execution is by a claiming worker
+  (F-B2/F-B5): the operator CLI ``run-next``/``worker``, or the
+  step-up-gated ``POST /api/dev/worker/run-next`` route here, which
+  atomically claims the oldest queued/stale job under a lease and runs
+  it with router (shadow default) + challenge + dev-memory + shared
+  emergency-stop wiring.  A page view never spends model budget.
+  Approving a pending *operation* uses the existing step-up-gated
+  operations endpoints; resuming an approval-parked job is likewise a
+  worker action, surfaced honestly in the UI.
 """
 
 from __future__ import annotations
@@ -131,6 +136,24 @@ def routing_config() -> Any:
     return RoutingConfig(max_cost_per_job_usd=1.0, max_cost_per_day_usd=5.0,
                          max_cost_per_month_usd=50.0,
                          exploration_budget_usd=2.0)
+
+
+def build_worker_loop(core):
+    """Production claiming-worker loop for the dashboard core (F-B2).
+
+    Same factory as the CLI worker: router/challenge/dev-memory/stop
+    injected, paths aligned with DevPaths, core DB as the shared
+    emergency-stop DB.  Module-level so tests can substitute a
+    scripted loop without weakening the route's auth/step-up checks.
+    """
+    from nova.coding.worker import (
+        build_production_loop, fresh_client, paths_for_data_dir,
+        real_router)
+    paths = paths_for_data_dir(
+        getattr(core.config, "data_dir", "data"),
+        core_db=getattr(core.config, "db_path", None))
+    router = real_router(core.model, core.config)
+    return build_production_loop(paths, fresh_client(router))
 
 
 def trusted_projects() -> list:
@@ -574,6 +597,9 @@ def _job_summary(job: dict) -> dict:
         "state": job.get("state"), "autonomy_level": job.get("autonomy_level"),
         "trusted": job.get("trusted"),
         "cancel_requested": job.get("cancel_requested"),
+        "leased": bool(job.get("lease_owner")),
+        "lease_expires_at": job.get("lease_expires_at"),
+        "checkpoint_version": job.get("checkpoint_version"),
         "created_at": job.get("created_at"),
         "updated_at": job.get("updated_at"),
         "finished_at": job.get("finished_at"),
@@ -751,7 +777,9 @@ def register_dev_routes(app, *, get_actor, get_core, get_auth, stepup_header,
                              actor: dict = Depends(get_actor),
                              core=Depends(get_core),
                              auth=Depends(get_auth)):
-        auth.check("POST", "dev/jobs", actor, stepup_header(request))
+        auth.check("POST", "dev/jobs", actor, stepup_header(request),
+                   params=body.model_dump(exclude_unset=True),
+                   workspace_id=body.workspace_root, ceiling_value=1.0)
         limited(actor["session_hash"], "submit", cap=20)
         root = Path(body.workspace_root).expanduser()
         if not root.is_dir():
@@ -769,12 +797,24 @@ def register_dev_routes(app, *, get_actor, get_core, get_auth, stepup_header,
                 project_id=body.project_id,
                 autonomy_level=3 if trusted else 2, trusted=trusted,
                 budget={"max_calls": 20, "max_cost_usd": 1.0,
-                        "max_tokens": 60000, "max_wall_seconds": 1800})
+                        "max_tokens": 60000, "max_wall_seconds": 1800},
+                # Same initial checkpoint loop.submit writes, so a
+                # claiming worker gets stage/deadline/routing inputs
+                # identical to a CLI-submitted job.
+                checkpoint={"stage": "understanding", "iteration": 0,
+                            "step_index": 0,
+                            "privacy_class": "standard",
+                            "risk": "normal",
+                            "failure_signatures": [],
+                            "edit_signatures": [], "edits_made": 0,
+                            "deadline_epoch": time.time() + 1800})
         finally:
             store.close()
         return {**_job_summary(job.to_dict()),
-                "note": "queued; a worker/CLI run executes it (model "
-                        "spend never starts from a page view)"}
+                "note": "queued; a claiming worker executes it "
+                        "(CLI run-next/worker, or the step-up-gated "
+                        "worker route; model spend never starts from "
+                        "a page view)"}
 
     def _get_job_or_404(core, job_id: str):
         store = paths(core).jobs()
@@ -845,7 +885,7 @@ def register_dev_routes(app, *, get_actor, get_core, get_auth, stepup_header,
                              core=Depends(get_core),
                              auth=Depends(get_auth)):
         auth.check("POST", f"dev/jobs/{job_id}/cancel", actor,
-                   stepup_header(request))
+                   stepup_header(request), params={})
         store = paths(core).jobs()
         if store is None:
             raise HTTPException(404, "no coding jobs yet")
@@ -858,6 +898,38 @@ def register_dev_routes(app, *, get_actor, get_core, get_auth, stepup_header,
             store.close()
         return _job_summary(job.to_dict())
 
+    @app.post("/api/dev/worker/run-next")
+    async def dev_worker_run_next(request: Request,
+                                  actor: dict = Depends(get_actor),
+                                  core=Depends(get_core),
+                                  auth=Depends(get_auth)):
+        # Sensitive: claiming + executing a job spends model budget.
+        # Step-up required (stronger than queue-only submit), and an
+        # engaged emergency stop refuses before any claim/spend.
+        auth.check("POST", "dev/worker/run-next", actor,
+                   stepup_header(request), force_sensitive=True,
+                   params={}, ceiling_value=1.0)
+        limited(actor["session_hash"], "worker", cap=10)
+        if emergency_active(core):
+            raise HTTPException(403, "emergency stop is engaged")
+        try:
+            prod = build_worker_loop(core)
+        except Exception as exc:  # noqa: BLE001 - surfaced, not hidden
+            raise HTTPException(400, "worker wiring failed: %s" % exc)
+        try:
+            job = await prod.run_next()
+        except Exception as exc:  # noqa: BLE001 - surfaced, not hidden
+            raise HTTPException(400, "worker run failed: %s" % exc)
+        finally:
+            prod.close()
+        if job is None:
+            return {"job": None,
+                    "note": "no claimable job (queue empty or all "
+                            "jobs leased/parked/terminal)"}
+        return {"job": _job_summary(job.to_dict()),
+                "note": "claimed under lease and executed by the "
+                        "production worker wiring"}
+
     @app.post("/api/dev/jobs/{job_id}/rollback")
     async def dev_job_rollback(job_id: str, request: Request,
                                actor: dict = Depends(get_actor),
@@ -865,29 +937,22 @@ def register_dev_routes(app, *, get_actor, get_core, get_auth, stepup_header,
                                auth=Depends(get_auth)):
         # Sensitive: undoes file edits in the workspace.
         auth.check("POST", f"dev/jobs/{job_id}/rollback", actor,
-                   stepup_header(request), force_sensitive=True)
+                   stepup_header(request), force_sensitive=True, params={})
         limited(actor["session_hash"], "rollback", cap=10)
         _get_job_or_404(core, job_id)
-        from nova.coding.loop import CodingLoop
-        from nova.coding.model_client import JobBudget, StructuredModelClient
-        from nova.coding.policy import ApprovalPolicy
-        from nova.core.inference_backend import FakeInferenceBackend
-        p = paths(core)
-        store = p.jobs(create=True)
+        # Production wiring (shared stop DB fail-closed, lease claim
+        # for non-terminal jobs); rollback itself spends no model
+        # budget and uses actor=user undo.
         try:
-            loop = CodingLoop(
-                store,
-                StructuredModelClient(
-                    FakeInferenceBackend(default_reply=None),
-                    budget=JobBudget()),
-                policy=ApprovalPolicy(),
-                state_root=p.coding_state / "jobs",
-                core_db_path=getattr(core.config, "db_path", None))
-            outcome = await loop.rollback(job_id)
+            prod = build_worker_loop(core)
+        except Exception as exc:  # noqa: BLE001 - surfaced, not hidden
+            raise HTTPException(400, "rollback failed: %s" % exc)
+        try:
+            outcome = await prod.loop.rollback(job_id)
         except Exception as exc:  # noqa: BLE001 - surfaced, not hidden
             raise HTTPException(400, "rollback failed: %s" % exc)
         finally:
-            store.close()
+            prod.close()
         return _cap(outcome)
 
     @app.post("/api/dev/jobs/{job_id}/evidence")
@@ -897,7 +962,7 @@ def register_dev_routes(app, *, get_actor, get_core, get_auth, stepup_header,
                                auth=Depends(get_auth)):
         # Export is sensitive (full job record leaves the store).
         auth.check("POST", f"dev/jobs/{job_id}/evidence", actor,
-                   stepup_header(request), force_sensitive=True)
+                   stepup_header(request), force_sensitive=True, params={})
         job, events = _get_job_or_404(core, job_id)
         bundle = {"job": redact_secrets(job),
                   "events": redact_secrets(events),
@@ -1004,7 +1069,8 @@ def register_dev_routes(app, *, get_actor, get_core, get_auth, stepup_header,
                              auth=Depends(get_auth)):
                 # Curation is sensitive: step-up + actor=user in the store.
                 auth.check("POST", f"dev/lessons/{entry_id}/{action}", actor,
-                           stepup_header(request), force_sensitive=True)
+                           stepup_header(request), force_sensitive=True,
+                           params={})
                 return _lesson_action(core, entry_id, action)
             return _route
         app.post(f"/api/dev/lessons/{{entry_id}}/{_action}")(
@@ -1061,7 +1127,8 @@ def register_dev_routes(app, *, get_actor, get_core, get_auth, stepup_header,
                               core=Depends(get_core),
                               auth=Depends(get_auth)):
         auth.check("POST", "dev/routing/pins", actor,
-                   stepup_header(request), force_sensitive=True)
+                   stepup_header(request), force_sensitive=True,
+                   params=body.model_dump(exclude_unset=True))
         from nova.coding.routing import TASK_TYPES, default_candidates
         known = {c.model for c in default_candidates()}
         if body.model is not None and body.model not in known:
@@ -1191,7 +1258,9 @@ def register_dev_routes(app, *, get_actor, get_core, get_auth, stepup_header,
                                 auth=Depends(get_auth)):
         # Proposing is a write; applying needs a second step-up approval.
         auth.check("POST", "dev/explorer/edit-proposal", actor,
-                   stepup_header(request))
+                   stepup_header(request),
+                   params=body.model_dump(exclude_unset=True),
+                   workspace_id=body.workspace_root)
         limited(actor["session_hash"], "proposal", cap=20)
         ws = require_workspace(core, body.workspace_root)
         from nova.coding.explore import read_file
@@ -1233,7 +1302,8 @@ def register_dev_routes(app, *, get_actor, get_core, get_auth, stepup_header,
         # Applying an edit is sensitive (step-up), like other file writes.
         auth.check("POST",
                    f"dev/explorer/proposals/{proposal_id}/decide", actor,
-                   stepup_header(request), force_sensitive=True)
+                   stepup_header(request), force_sensitive=True,
+                   params={"approve": approve})
         items = _load_proposals(core)
         proposal = next((p for p in items if p.get("id") == proposal_id),
                         None)
@@ -1266,7 +1336,10 @@ def register_dev_routes(app, *, get_actor, get_core, get_auth, stepup_header,
                                auth=Depends(get_auth)):
         # Structured command runner: classified argv only, NO raw shell.
         auth.check("POST", "dev/terminal/run", actor,
-                   stepup_header(request), force_sensitive=True)
+                   stepup_header(request), force_sensitive=True,
+                   params=body.model_dump(exclude_unset=True),
+                   workspace_id=body.workspace_root,
+                   ceiling_value=float(body.timeout_seconds))
         limited(actor["session_hash"], "terminal", cap=20)
         if emergency_active(core):
             raise HTTPException(403, "emergency stop is engaged")
@@ -1318,6 +1391,6 @@ def register_dev_routes(app, *, get_actor, get_core, get_auth, stepup_header,
                             core=Depends(get_core),
                             auth=Depends(get_auth)):
         auth.check("POST", "dev/demo/seed", actor, stepup_header(request),
-                   force_sensitive=True)
+                   force_sensitive=True, params={})
         limited(actor["session_hash"], "seed", cap=5)
         return _cap(seed_demo_data(paths(core)))

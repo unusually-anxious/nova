@@ -7,6 +7,7 @@ is never echoed in the message.  Cloud approval cannot be disabled.
 """
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass, field
 from typing import Any
@@ -26,7 +27,10 @@ _SECRET_KEY_RE = re.compile(
     r"(api[_-]?key|access[_-]?key|secret|token|password|passwd|"
     r"credential|private[_-]?key)", re.IGNORECASE)
 _REF_VALUE_RE = re.compile(r"^(env:[A-Z_][A-Z0-9_]*|secret_ref:[A-Za-z0-9_.-]+)$")
-_HOSTNAME_RE = re.compile(r"^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$")
+_HOSTNAME_RE = re.compile(
+    r"^(\*\.)?[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?"
+    r"(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)*$")
+_BACKEND_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
 
 class ConfigError(ValueError):
@@ -100,6 +104,8 @@ def _number(data: dict, key: str, default: float | None, path: str,
         return None
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         _fail(f"{path}.{key}", "must be a number")
+    if not math.isfinite(float(value)):
+        _fail(f"{path}.{key}", "must be finite")
     if value < minimum:
         _fail(f"{path}.{key}", f"must be >= {minimum}, got {value}")
     return float(value)
@@ -154,23 +160,35 @@ class BackendConfig:
             merged["vcpu"] = merged["vcpus"]
         if "ram_gb" in merged and "ram_mb" not in merged:
             gb = merged["ram_gb"]
-            if isinstance(gb, bool) or not isinstance(gb, (int, float)):
-                _fail(f"{path}.ram_gb", "must be a number")
+            if isinstance(gb, bool) or not isinstance(gb, (int, float)) \
+                    or not math.isfinite(float(gb)) \
+                    or not 0.25 <= float(gb) <= 256:
+                _fail(f"{path}.ram_gb", "must be a finite number in "
+                                        "[0.25, 256]")
             merged["ram_mb"] = int(gb * 1024)
         host_os = _str(data, "host_os", "unknown", path)
         if host_os not in HOST_OSES:
             _fail(f"{path}.host_os", f"must be one of {sorted(HOST_OSES)}")
         egress = data.get("egress_allowlist", [])
-        if (not isinstance(egress, (list, tuple))
-                or any(not isinstance(e, str) or not _HOSTNAME_RE.match(e)
+        if (not isinstance(egress, (list, tuple)) or len(egress) > 64
+                or any(not isinstance(e, str) or len(e) > 253
+                       or not _HOSTNAME_RE.match(e)
                        for e in egress)):
             _fail(f"{path}.egress_allowlist",
                   "must be a list of bare hostnames (no scheme/path)")
+        name = _str(data, "name", "", path, required=True)
+        if not _BACKEND_NAME_RE.match(name) or ".." in name:
+            _fail(f"{path}.name",
+                  "must match [A-Za-z0-9][A-Za-z0-9._-]{0,63} with "
+                  "no '..' (it flows into disk paths/hypervisor argv)")
+        workspace_root = _str(data, "workspace_root", "", path)
+        if any(ord(c) < 32 for c in workspace_root):
+            _fail(f"{path}.workspace_root", "must not contain controls")
         return cls(
             kind=kind,
-            name=_str(data, "name", "", path, required=True),
+            name=name,
             host_os=host_os,
-            workspace_root=_str(data, "workspace_root", "", path),
+            workspace_root=workspace_root,
             vcpu=_int_range(merged, "vcpu", 2, 1, 64, path),
             ram_mb=_int_range(merged, "ram_mb", 4096, 256, 262144, path),
             disk_gb=_int_range(merged, "disk_gb", 40, 1, 4096, path),
@@ -377,9 +395,16 @@ class CloudConfig:
             _fail(f"{path}.max_hourly_usd",
                   "required when a real provider is configured "
                   "(hard hourly ceiling)")
+        region = _str(data, "region", "", path)
+        size = _str(data, "size", "", path)
+        for what, value in (("provider", provider or ""),
+                            ("region", region), ("size", size)):
+            if value and not re.fullmatch(
+                    r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", value):
+                _fail(f"{path}.{what}", "invalid characters/length")
         return cls(provider=provider,
-                   region=_str(data, "region", "", path),
-                   size=_str(data, "size", "", path),
+                   region=region,
+                   size=size,
                    approval_required=True,
                    max_hourly_usd=max_hourly,
                    credential_ref=credential_ref)
@@ -437,7 +462,7 @@ class ComputeConfig:
 
     def validate(self) -> None:
         names = [b.name for b in self.backends]
-        if len(names) != len(set(names)):
+        if len(names) != len({n.casefold() for n in names}):
             _fail("config.backends", f"duplicate backend names: {names}")
         kinds = {b.kind for b in self.backends}
         if (self.mobile.tier == "M3"

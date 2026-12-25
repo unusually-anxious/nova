@@ -53,11 +53,14 @@ def _login(client) -> dict:
     return {}
 
 
-def _stepup(client, headers: dict, method: str, resource: str) -> dict:
-    """Mint a step-up nonce bound to exactly this method + resource."""
+def _stepup(client, headers: dict, method: str, resource: str,
+            params: dict | None = None, ceiling=None) -> dict:
+    """Mint a step-up nonce bound to method+resource+exact params (A7)."""
     resp = client.post(
         "/api/security/stepup",
-        json={"token": DASHBOARD_TOKEN, "method": method, "resource": resource},
+        json={"token": DASHBOARD_TOKEN, "method": method,
+              "resource": resource, "params": params or {},
+              "ceiling": ceiling},
         headers=headers,
     )
     assert resp.status_code == 200, resp.text
@@ -133,7 +136,10 @@ class TestMemoriesApi:
             "kind": "fact", "origin": "user_fact",
             "content": "favorite tea is jasmine green tea", "importance": 0.9,
         }).status_code == 403
-        stepped = _stepup(client, headers, "POST", "/api/memories")
+        stepped = _stepup(client, headers, "POST", "/api/memories", params={
+            "kind": "fact", "origin": "user_fact",
+            "content": "favorite tea is jasmine green tea",
+            "importance": 0.9})
         created = client.post("/api/memories", headers=stepped, json={
             "kind": "fact", "origin": "user_fact",
             "content": "favorite tea is jasmine green tea", "importance": 0.9,
@@ -147,7 +153,8 @@ class TestMemoriesApi:
         # Correct/delete are sensitive in v1.1 (M2): step-up required.
         assert client.patch(f"/api/memories/{mid}", headers=headers,
                             json={"content": "x"}).status_code == 403
-        stepped = _stepup(client, headers, "PATCH", f"/api/memories/{mid}")
+        stepped = _stepup(client, headers, "PATCH", f"/api/memories/{mid}",
+                          params={"content": "favorite tea is silver needle"})
         client.patch(f"/api/memories/{mid}", headers=stepped,
                      json={"content": "favorite tea is silver needle"})
         rows = client.get("/api/memories", headers=headers).json()
@@ -173,7 +180,9 @@ class TestMemoriesApi:
         assert client.post("/api/memories", headers=headers,
                            json={"content": "keep me",
                                  "origin": "user_fact"}).status_code == 403
-        stepped = _stepup(client, headers, "POST", "/api/memories")
+        stepped = _stepup(client, headers, "POST", "/api/memories",
+                          params={"content": "keep me",
+                                  "origin": "user_fact"})
         assert client.post("/api/memories", headers=stepped,
                            json={"content": "keep me",
                                  "origin": "user_fact"}).status_code == 200
@@ -200,13 +209,15 @@ class TestStepUp:
         assert "step-up" in denied.json()["detail"].lower()
 
     def test_autonomy_change_with_stepup(self, client):
-        headers = _stepup(client, _login(client), "PATCH", "/api/settings")
+        headers = _stepup(client, _login(client), "PATCH", "/api/settings",
+                          params={"autonomy_level": 3}, ceiling=3)
         ok = client.patch("/api/settings", headers=headers, json={"autonomy_level": 3})
         assert ok.status_code == 200
         assert client.get("/api/health", headers=headers).json()["autonomy_level"] == 3
 
     def test_nonce_is_single_use(self, client):
-        headers = _stepup(client, _login(client), "PATCH", "/api/settings")
+        headers = _stepup(client, _login(client), "PATCH", "/api/settings",
+                          params={"autonomy_level": 2}, ceiling=2)
         first = client.patch("/api/settings", headers=headers, json={"autonomy_level": 2})
         assert first.status_code == 200
         second = client.patch("/api/settings", headers=headers, json={"autonomy_level": 3})
@@ -215,7 +226,8 @@ class TestStepUp:
     def test_stepup_requires_valid_dashboard_token(self, client):
         headers = _login(client)
         bad = client.post("/api/security/stepup", headers=headers, json={
-            "token": "nope", "method": "PATCH", "resource": "/api/settings"})
+            "token": "nope", "method": "PATCH", "resource": "/api/settings",
+            "params": {"autonomy_level": 2}, "ceiling": 2})
         assert bad.status_code == 401
 
     def test_tool_permission_change_requires_stepup(self, client):
@@ -223,7 +235,8 @@ class TestStepUp:
         denied = client.patch("/api/tools/note_write", headers=headers,
                               json={"allowed": False})
         assert denied.status_code == 403
-        stepped = _stepup(client, headers, "PATCH", "/api/tools/note_write")
+        stepped = _stepup(client, headers, "PATCH", "/api/tools/note_write",
+                          params={"allowed": False})
         ok = client.patch("/api/tools/note_write", headers=stepped,
                           json={"allowed": False})
         assert ok.status_code == 200
@@ -258,7 +271,8 @@ class TestGoalsAndOps:
         assert client.post(f"/api/goals/{goal['goal_id']}/approve", headers=headers,
                            json={"approved": True}).status_code == 403
         stepped = _stepup(client, headers, "POST",
-                          f"/api/goals/{goal['goal_id']}/approve")
+                          f"/api/goals/{goal['goal_id']}/approve",
+                          params={"approved": True})
         approved = client.post(f"/api/goals/{goal['goal_id']}/approve", headers=stepped,
                                json={"approved": True}).json()
         assert approved["status"] == "active"
@@ -353,7 +367,8 @@ class TestCuriosityAndLearning:
         assert client.post(f"/api/proposals/{proposal['id']}/decide", headers=headers,
                            json={"accept": True}).status_code == 403
         stepped = _stepup(client, headers, "POST",
-                          f"/api/proposals/{proposal['id']}/decide")
+                          f"/api/proposals/{proposal['id']}/decide",
+                          params={"accept": True})
         decided = client.post(f"/api/proposals/{proposal['id']}/decide", headers=stepped,
                               json={"accept": True}).json()
         assert decided["status"] == "accepted"

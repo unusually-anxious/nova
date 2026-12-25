@@ -28,7 +28,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
 
-from nova.coding.workspace import is_secret_env
+from nova.coding.workspace import (allowlisted_env, neutralise_git_argv,
+                                   scrubbed_env)
+from nova.command_classifier import (classify_declared, classify_program,
+                                     declared_command_violation)
 
 from .protocol import (METHOD_CATALOG, SessionGrant, SessionGuard,
                        build_response, method_info, negotiate_version,
@@ -55,23 +58,16 @@ VM_TIERS = frozenset({IsolationTier.VM, IsolationTier.CLOUD_VM})
 
 def _non_vm_disclosure(tier: IsolationTier) -> str:
     return (f"isolation_tier={tier.value}: not a VM boundary; "
-            "proc.exec is limited to declared commands (no inline "
-            "interpreter code / installer modules / git -c bypasses) "
-            "without a single-use step-up approval token")
+            "classification is a gate, not a sandbox; proc.exec is "
+            "limited to declared commands (no make/npm/npx/node, "
+            "inline interpreter code / installer modules / git -c "
+            "bypasses) without a single-use exact-bound step-up "
+            "approval token")
 
-# Small explicit argv allowlist (C.13.2).  ls/cat deliberately absent: file
-# access goes through jailed fs.* methods, not programs.
-PROGRAM_CATEGORIES = {
-    "echo": "read", "true": "read", "false": "read", "pwd": "read",
-    "whoami": "read",
-    "python3": "build", "python": "build",
-    "pytest": "test",
-}
-_GIT_READ = {"status", "diff", "log", "blame", "show", "rev-parse",
-             "ls-files", "branch"}  # bare `branch` lists; flags checked below
-_GIT_BUILD = {"add", "commit", "checkout", "switch", "restore", "stash",
-              "merge", "rebase", "init", "rm", "mv"}
-_NETWORK_PROGRAMS = {"curl", "wget"}
+# Program classification is single-sourced in nova.command_classifier
+# (A3: identical strength in agent + runners; gate, not sandbox).
+# classify_program / declared_command_violation are re-exported here
+# for existing importers.
 
 
 @dataclass
@@ -104,289 +100,12 @@ class _Op:
     started_at: float = field(default_factory=time.time)
 
 
-# git global options that redirect the repo or inject config: never
-# classified read/build (unclassified => approval required).
-_GIT_GLOBAL_REFUSED = frozenset({
-    "-c", "--config-env", "--git-dir", "--work-tree", "-C",
-    "--exec-path", "--namespace", "--super-prefix",
-})
-_GIT_GLOBAL_VALUE_OPTS = frozenset({
-    "--git-dir", "--work-tree", "--namespace", "--exec-path",
-    "--super-prefix", "--config-env", "-C", "-c",
-})
-_GIT_GLOBAL_FLAGS = frozenset({
-    "-p", "--paginate", "-P", "--no-pager", "--bare",
-    "--literal-pathspecs", "--glob-pathspecs", "--noglob-pathspecs",
-    "--icase-pathspecs", "--no-optional-locks", "--no-replace-objects",
-})
-# Flags that make a nominally read-only git subcommand write, execute
-# helpers, or read outside the repo.
-_GIT_READ_REFUSED_FLAGS = frozenset({
-    "--output", "--ext-diff", "--textconv", "--no-index",
-    "--open-files-in-pager", "-O", "--contents", "--delete", "-d",
-    "-D", "--move", "--copy",
-    "--edit-description", "--set-upstream-to",
-    "--unset-upstream", "--track", "--no-track", "--force",
-    "--create-reflog", "--recurse-submodules",
-})
-
-
-def _classify_git(args: list) -> Optional[str]:
-    """Category for a git argv (args after ``git``), or None.
-
-    Global options are parsed so ``git -c k=v log`` / ``git
-    --git-dir=<outside> log`` cannot masquerade as plain reads, and
-    mutating/output flags demote read subcommands to unclassified.
-    """
-    i = 0
-    sub = None
-    while i < len(args):
-        arg = args[i]
-        if not isinstance(arg, str):
-            return None
-        if not arg.startswith("-"):
-            sub = arg
-            i += 1
-            break
-        name = arg.split("=", 1)[0]
-        if name in _GIT_GLOBAL_REFUSED or \
-                (arg.startswith(("-c", "-C")) and len(arg) > 2):
-            # Config injection / repo redirection.  push stays
-            # sensitive (approval-gated) rather than unclassified.
-            rest = [a for a in args[i:] if not a.startswith("-")]
-            return "sensitive" if rest and rest[-1] == "push" else None
-        if name in _GIT_GLOBAL_VALUE_OPTS:
-            i += 1 if "=" in arg else 2
-            continue
-        if name in _GIT_GLOBAL_FLAGS:
-            i += 1
-            continue
-        return None  # unknown global option: fail closed
-    if sub is None:
-        return None
-    if sub == "push":
-        return "sensitive"
-    rest = args[i:]
-    if sub in _GIT_READ:
-        for arg in rest:
-            if not isinstance(arg, str):
-                return None
-            name = arg.split("=", 1)[0]
-            if name in _GIT_READ_REFUSED_FLAGS or \
-                    (arg.startswith("--delete") or
-                     arg.startswith("--output") or
-                     arg.startswith("--set-upstream")):
-                return None
-            # Combined short flags, e.g. branch -Df, log -O<cmd>.
-            if arg.startswith("-O") and len(arg) > 1:
-                return None  # grep --open-files-in-pager=<cmd>
-            if re.fullmatch(r"-[A-Za-z]+", arg) and sub == "branch" \
-                    and any(f in arg[1:] for f in "dDmMcCfu"):
-                return None
-            # rev:absolute-path / pathspec magic reads outside the repo.
-            if re.match(r"^[^:\s]+:/", arg) or arg.startswith(":/") \
-                    or arg.startswith(":("):
-                return None
-        return "read"
-    if sub in _GIT_BUILD:
-        return "build"
-    return None
-
-
-def classify_program(argv: list) -> tuple:
-    """Return (program, category); category None = unclassified.
-
-    Categories: read | build | test | network | sensitive | None.
-    git is classified by subcommand; push is sensitive (never plain-allowed).
-    """
-    if not argv or not isinstance(argv[0], str) or not argv[0]:
-        raise ComputeError("SCHEMA_INVALID", "argv must be a non-empty list")
-    program = os.path.basename(argv[0]).lower()
-    if program.endswith(".exe"):
-        program = program[:-4]
-    if re.fullmatch(r"python3(\.\d+)?", program):
-        program = "python3"
-    if program in _NETWORK_PROGRAMS:
-        return program, "network"
-    if program == "git":
-        return program, _classify_git(argv[1:])
-    return program, PROGRAM_CATEGORIES.get(program)
-
-
-# ----------------------------------------------------------------------
-# Declared-command classification for non-VM tiers (E10).  Harmonised
-# with nova.coding.runners.Runners.run_declared (allowlisted programs,
-# no shell metacharacters in argv[0], no env-assignment tricks, no
-# inline-code flags, no git bypass subcommands); implemented here
-# because the runners' checks are bound to a Runners instance and
-# raise CodingError, and the compute layer must not depend on the
-# coding loop.  Keep the two rule sets in sync.
-# ----------------------------------------------------------------------
-
-# Modules that install code / bootstrap servers via ``python -m``.
-_PYTHON_FORBIDDEN_MODULES = frozenset({
-    "pip", "ensurepip", "venv", "virtualenv", "zipapp", "compileall",
-    "http.server", "webbrowser", "antigravity",
-})
-# git subcommands that must go through GitOps guards, not proc.exec.
-_GIT_DECLARED_FORBIDDEN = frozenset({
-    "push", "config", "clean", "reset", "checkout", "switch", "restore",
-})
-# git flags that execute a helper command / use an ext transport.
-_GIT_EXEC_FLAGS = ("--upload-pack", "--receive-pack", "--exec")
-# curl/wget flags that write files, read config, or upload local data.
-_NETWORK_WRITE_FLAGS = frozenset({
-    "-o", "-O", "--output", "--output-document", "-K", "--config",
-    "-T", "--upload-file", "--post-file", "--post-data", "-d",
-    "--data", "--data-binary", "-F", "--form",
-})
-
-
-def _outside_jail_arg(arg: str) -> bool:
-    """True if an arg names a path outside the workspace jail."""
-    value = arg.split("=", 1)[-1] if "=" in arg else arg
-    if os.path.isabs(value) or re.match(r"^[A-Za-z]:[\\/]", value) \
-            or value.startswith("\\\\") or value.startswith("~/"):
-        return True
-    return ".." in re.split(r"[/\\]", value)
-
-
-def _python_declared_violation(args: list) -> Optional[str]:
-    """Inline-code / installer-module check (mirrors runners)."""
-    i = 0
-    while i < len(args):
-        arg = args[i]
-        if arg == "--":
-            # Script path follows; it must stay inside the jail.
-            if i + 1 < len(args) and _outside_jail_arg(args[i + 1]):
-                return "python script path is outside the workspace jail"
-            return None
-        if arg == "-":
-            return "python reading a script from stdin is inline code"
-        if not arg.startswith("-"):
-            if _outside_jail_arg(arg):
-                return "python script path is outside the workspace jail"
-            return None  # script inside jail; rest is script argv
-        if arg.startswith("--"):
-            return None  # long interpreter flags carry no inline code
-        cluster = arg[1:]
-        j = 0
-        while j < len(cluster):
-            flag = cluster[j]
-            if flag == "c":
-                return "python -c inline code is not a declared command"
-            if flag == "i":
-                return "python -i interactive mode is not a declared command"
-            if flag == "m":
-                module = cluster[j + 1:]
-                if not module and i + 1 < len(args):
-                    module = args[i + 1]
-                root = module.split(".")[0]
-                if root in _PYTHON_FORBIDDEN_MODULES \
-                        or module in _PYTHON_FORBIDDEN_MODULES:
-                    return (f"python -m {module} must go through the "
-                            "dependency gate, not proc.exec")
-                # Module argv follows; path args must stay in the jail
-                # for the test runner (it executes what it collects).
-                if root == "pytest":
-                    return _pytest_declared_violation(args[i + 2:])
-                return None
-            if flag in "WX":
-                # -W/-X consume the rest of the cluster, or the next
-                # argv element if the cluster ends here -- otherwise
-                # ``python -X dev -c code`` would hide the -c behind
-                # the -X value.
-                if j == len(cluster) - 1:
-                    i += 1
-                j = len(cluster)
-                break
-            j += 1
-        i += 1
-    return None
-
-
-def _pytest_declared_violation(args: list) -> Optional[str]:
-    for idx, arg in enumerate(args):
-        name = arg.split("=", 1)[0]
-        if name in ("-o", "--override-ini", "--pythonpath") \
-                or (arg.startswith("-o") and len(arg) > 2):
-            return f"pytest {name} can inject code/config"
-        if arg.startswith("-p") and len(arg) > 2 \
-                and not arg[2:].startswith("no:"):
-            return "pytest -p loads an arbitrary plugin module"
-        if arg == "-p" and not (idx + 1 < len(args)
-                                and args[idx + 1].startswith("no:")):
-            return "pytest -p loads an arbitrary plugin module"
-        if _outside_jail_arg(arg):
-            return "pytest path is outside the workspace jail"
-    return None
-
-
-def declared_command_violation(argv: list) -> Optional[str]:
-    """Reason ``argv`` is not a declared command, or None if it is.
-
-    Applied to proc.exec on non-VM tiers only; VM tiers keep the
-    existing category classification unchanged.  A violation is not
-    a hard ban on local tiers: it escalates to a single-use step-up
-    approval token (proot excepted -- always denied there).
-    """
-    if not argv or not isinstance(argv[0], str) or not argv[0]:
-        return "argv must be a non-empty list"
-    raw_program = argv[0]
-    if re.search(r"[;&|<>$`\\\n\r*?~(){}!#]", raw_program) \
-            or "=" in raw_program:
-        return (f"program {raw_program!r} contains shell metacharacters "
-                "or an env-assignment")
-    if "/" in raw_program:
-        # A path-qualified program can masquerade as an allowlisted
-        # name (e.g. a workspace-planted ./python3); declared
-        # commands name the program and let PATH resolve it.
-        return (f"path-qualified program {raw_program!r} is not a "
-                "declared command")
-    program, _category = classify_program(argv)
-    args = argv[1:]
-    if program in ("python", "python3"):
-        if args and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", args[0]):
-            return f"env-assignment style argument {args[0]!r}"
-        return _python_declared_violation(args)
-    if program == "pytest":
-        return _pytest_declared_violation(args)
-    if program == "git":
-        # _classify_git already demotes -c/--git-dir/etc. to
-        # unclassified; on non-VM tiers name it as a violation so
-        # the refusal is explicit and tier-labelled.
-        for arg in args:
-            if not arg.startswith("-"):
-                break
-            name = arg.split("=", 1)[0]
-            if name in _GIT_GLOBAL_REFUSED or \
-                    (arg.startswith(("-c", "-C")) and len(arg) > 2):
-                return (f"git global option {name} is config injection / "
-                        "jail redirection")
-        sub = next((a for a in args if not a.startswith("-")), None)
-        if sub in _GIT_DECLARED_FORBIDDEN:
-            return f"git {sub} must go through GitOps, not proc.exec"
-        for arg in args:
-            name = arg.split("=", 1)[0]
-            if name in _GIT_EXEC_FLAGS or arg.startswith("ext::"):
-                return f"git {name} executes a helper command"
-        return None
-    if program in _NETWORK_PROGRAMS:
-        for arg in args:
-            name = arg.split("=", 1)[0]
-            if name in _NETWORK_WRITE_FLAGS or (
-                    len(arg) > 2 and arg[:2] in ("-o", "-O", "-K", "-T")):
-                return (f"{program} {name} writes/uploads "
-                        "files; not a declared read")
-        return None
-    return None
-
-
 def scrub_env(base: Optional[dict] = None) -> dict:
-    """Child env with secrets and proxy credentials removed (C.13.3/4)."""
-    env = {k: v for k, v in (base if base is not None else os.environ).items()
-           if not is_secret_env(k, v)}
+    """Allowlisted child env (F-C3): sentinel/model keys and any other
+    non-allowlisted parent variable never reach proc.exec children."""
+    env = allowlisted_env(base=base)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env["PYTHONNOUSERSITE"] = "1"
     env["NOVA_AGENT"] = "1"
     return env
 
@@ -630,9 +349,14 @@ class Agent:
                 raise ComputeError("AUTH_FAILED",
                                    "session not authenticated (hello first)")
             self.guard.check_seq(request.get("seq"))
+            if params.get("workspace_id") not in (None, self.workspace_id):
+                raise ComputeError(
+                    "POLICY_DENIED",
+                    "params workspace_id does not match this agent's "
+                    "workspace (self-asserted scope refused)")
             self.guard.check_grant(
                 method, job_id=request.get("job_id"),
-                workspace_id=params.get("workspace_id", self.workspace_id),
+                workspace_id=self.workspace_id,
                 quota_class=request.get("quota_class") or "read")
             recorded = self.guard.check_idempotency(
                 request.get("idempotency_key"), method, params)
@@ -650,7 +374,9 @@ class Agent:
             self._tier_gate(method, params)
             self.guard.require_approval_if_sensitive(
                 method, request.get("approval_token"),
-                job_id=request.get("job_id"))
+                job_id=request.get("job_id"), params=params,
+                workspace_id=self.workspace_id,
+                ceiling_value=float(deadline))
             result = self._dispatch(method, params, request, deadline)
         except ComputeError as exc:
             self._audit(method if isinstance(method, str) else "unknown",
@@ -895,7 +621,8 @@ class Agent:
                 raise ComputeError("SCHEMA_INVALID",
                                    "proc.exec requires argv: list[str]")
             program, category = classify_program(argv)
-            category = self._classify_gate(program, category, argv, request)
+            category = self._classify_gate(program, category, argv, request,
+                                           params, deadline_ms)
         cwd = self._resolve(params.get("cwd", "."))
         if not cwd.is_dir():
             raise ComputeError("SCHEMA_INVALID", "cwd is not a directory")
@@ -919,7 +646,8 @@ class Agent:
         thread.join()
         return dict(op.result or {"op_id": op.op_id, "state": op.state})
 
-    def _step_up(self, request: dict, reason: str) -> None:
+    def _step_up(self, request: dict, reason: str, params: dict,
+                 deadline_ms: int) -> None:
         """Consume a single-use step-up approval token, tier-labelled.
 
         Raises APPROVAL_REQUIRED/APPROVAL_EXPIRED (fail closed, incl.
@@ -927,9 +655,11 @@ class Agent:
         absent, invalid, expired, wrong-scope, or already used.
         """
         try:
-            self.guard.check_approval("proc.exec",
-                                      request.get("approval_token"),
-                                      job_id=request.get("job_id"))
+            self.guard.check_approval(
+                "proc.exec", request.get("approval_token"),
+                job_id=request.get("job_id"), params=params,
+                workspace_id=self.workspace_id,
+                ceiling_value=float(deadline_ms))
         except ComputeError as exc:
             raise ComputeError(
                 exc.code,
@@ -938,7 +668,8 @@ class Agent:
                 retryable=exc.retryable) from None
 
     def _classify_gate(self, program: str, category: Optional[str],
-                       argv: list, request: dict) -> str:
+                       argv: list, request: dict, params: dict,
+                       deadline_ms: int) -> str:
         """Category + (non-VM) declared-command gate for proc.exec.
 
         VM tiers: unchanged category behaviour.  Non-VM tiers: a
@@ -958,19 +689,19 @@ class Agent:
         if category == "network":
             # Egress first: a doomed request must not burn the
             # single-use step-up token.
-            host = self._extract_host(argv)
-            if host is None or not self.egress_allowed(host):
+            hosts = self._extract_hosts(argv)
+            if not hosts or any(not self.egress_allowed(h) for h in hosts):
                 raise ComputeError(
                     "POLICY_DENIED",
-                    f"egress to {host!r} not in allowlist (default-deny) "
+                    f"egress to {hosts!r} not in allowlist (default-deny) "
                     f"on isolation_tier={self.tier.value}")
             if violation is not None:
-                self._step_up(request, violation)
+                self._step_up(request, violation, params, deadline_ms)
                 return "network-approved"
             return category
         if category in ("read", "build", "test"):
             if violation is not None:
-                self._step_up(request, violation)
+                self._step_up(request, violation, params, deadline_ms)
                 return f"{category}-approved"
             return category
         # unclassified or sensitive (e.g. git push)
@@ -981,16 +712,26 @@ class Agent:
                 "always denied on proot")
         reason = violation or (
             f"unclassified/sensitive program {program!r}")
-        self._step_up(request, reason)
+        self._step_up(request, reason, params, deadline_ms)
         return category or "unclassified-approved"
 
     @staticmethod
     def _extract_host(argv: list) -> Optional[str]:
+        hosts = Agent._extract_hosts(argv)
+        return hosts[0] if hosts else None
+
+    @staticmethod
+    def _extract_hosts(argv: list) -> list:
+        from urllib.parse import urlparse
+        hosts = []
         for arg in argv[1:]:
-            match = re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://([^/@:]+)", arg)
-            if match:
-                return match.group(1).lower()
-        return None
+            if "://" not in arg:
+                continue
+            parsed = urlparse(arg)
+            if parsed.username or parsed.password or not parsed.hostname:
+                return []  # userinfo spoof / unparseable: fail closed
+            hosts.append(parsed.hostname.lower())
+        return hosts
 
     def _run_op(self, op: _Op, argv: list, cwd: Path, deadline_ms: int,
                 shell: bool) -> None:
@@ -1001,20 +742,17 @@ class Agent:
         state = "failed"
         detail = ""
         try:
-            env = scrub_env()
-            if not self._is_vm_tier:
-                # Env-borne code/config injection must not bypass the
-                # declared-command gate (e.g. GIT_CONFIG_* is git -c
-                # by another name; PYTHONSTARTUP/PYTHONPATH inject
-                # interpreter code; LD_PRELOAD injects native code).
-                for key in list(env):
-                    if key.startswith(("GIT_CONFIG", "DYLD_")) or key in (
-                            "PYTHONPATH", "PYTHONSTARTUP", "PYTHONHOME",
-                            "LD_PRELOAD", "LD_LIBRARY_PATH", "NODE_OPTIONS",
-                            "GIT_DIR", "GIT_WORK_TREE", "GIT_EXEC_PATH",
-                            "GIT_TEMPLATE_DIR", "GIT_SSH", "GIT_SSH_COMMAND",
-                            "GIT_EXTERNAL_DIFF", "GIT_PAGER", "PAGER"):
-                        del env[key]
+            if not shell and argv and os.path.basename(
+                    argv[0]).lower() in ("git", "git.exe"):
+                # Hostile-repo neutralisation on every tier (A4):
+                # hooks/fsmonitor/filters/pager/ssh/etc. pinned, env
+                # allowlisted.  Shell strings cannot be neutralised
+                # this way (sensitive-approved only; residual).
+                argv = neutralise_git_argv(argv, self.workspace_root,
+                                           worktree=self.workspace_root)
+                env = scrubbed_env()
+            else:
+                env = scrub_env()
             popen_kw: dict = dict(cwd=str(cwd), env=env,
                                   stdin=subprocess.DEVNULL,
                                   stdout=subprocess.PIPE,
@@ -1250,9 +988,10 @@ def serve_stdio(agent: Agent, stdin=None, stdout=None) -> int:
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(prog="nova-vm-agent")
     parser.add_argument("--workspace", required=True)
-    parser.add_argument("--token-env", required=True,
-                        help="env var holding the session token "
-                             "(token itself never goes on argv)")
+    parser.add_argument(
+        "--bootstrap-stdin", action="store_true", required=True,
+        help="read {kind:bootstrap, token, approval_secret} as the "
+             "first stdin line; secrets are never passed via env/argv")
     parser.add_argument("--shell-enabled", action="store_true")
     # Fail closed: a bare local launch is the local (none) tier, not
     # a VM.  A deployment inside a real VM must say so explicitly
@@ -1263,18 +1002,20 @@ def main(argv=None) -> int:
                         help="allowlisted egress host (repeatable)")
     parser.add_argument("--audit-path", default=None)
     parser.add_argument("--workspace-id", default="default")
-    parser.add_argument(
-        "--approval-secret-env", default=None,
-        help="env var holding the approval secret (distinct from the "
-             "session token); unset = approval-gated ops denied")
     args = parser.parse_args(argv)
-    token = os.environ.get(args.token_env)
-    if not token:
-        print(f"nova-vm-agent: token env var {args.token_env} unset/empty",
+    line = sys.stdin.readline()
+    try:
+        bootstrap = json.loads(line) if line.strip() else {}
+    except ValueError:
+        bootstrap = {}
+    if not isinstance(bootstrap, dict) \
+            or bootstrap.get("kind") != "bootstrap" \
+            or not bootstrap.get("token"):
+        print("nova-vm-agent: bootstrap line with token required on stdin",
               file=sys.stderr)
         return 2
-    approval_secret = (os.environ.get(args.approval_secret_env)
-                       if args.approval_secret_env else None)
+    token = bootstrap["token"]
+    approval_secret = bootstrap.get("approval_secret") or None
     agent = Agent(args.workspace, token, shell_enabled=args.shell_enabled,
                   approval_secret=approval_secret,
                   tier=IsolationTier(args.tier),

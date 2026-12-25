@@ -7,7 +7,13 @@ last checkpoint.  Design points:
 - WAL journaling, a generous ``busy_timeout``, and ``BEGIN IMMEDIATE``
   write transactions, so several processes/threads can share one store
   and :meth:`JobStore.claim_next` hands each queued job to exactly one
-  claimant.
+  claimant.  Claims carry a lease (owner fencing token + expiry +
+  heartbeat, F-B5): a live lease blocks every other claimant, a stale
+  lease (or a legacy unleased active job) is reclaimable exactly once
+  and is flagged ``verify_first_recovery`` in its checkpoint so the
+  resuming worker re-verifies workspace state before new effects.
+  Checkpoint writes are compare-and-swap on ``checkpoint_version``
+  and, when a lease owner is supplied, fenced to that owner.
 - All SQL is parameterized; job state moves only along the explicit
   :data:`TRANSITIONS` graph (terminal states have no outgoing edges).
 - Checkpoints are JSON dicts capped at :data:`CHECKPOINT_MAX_BYTES`.
@@ -23,10 +29,12 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 import logging
 import os
 import sqlite3
 import threading
+import time
 import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -45,6 +53,9 @@ __all__ = [
     "JobError",
     "InvalidTransition",
     "JobNotFound",
+    "CheckpointConflict",
+    "LeaseLost",
+    "DEFAULT_LEASE_SECONDS",
     "Job",
     "JobStore",
     "redact_secrets",
@@ -119,7 +130,10 @@ CHECKPOINT_MAX_BYTES = 256 * 1024
 MAX_CHECKPOINT_BYTES = CHECKPOINT_MAX_BYTES
 
 _BUSY_TIMEOUT_MS = 10_000
-_SCHEMA_VERSION = "2"
+_SCHEMA_VERSION = "3"
+
+#: Default job-claim lease length; workers heartbeat well inside it.
+DEFAULT_LEASE_SECONDS = 120.0
 
 # Key fragments (lowercase) whose values are stripped from exported bundles.
 _SECRET_KEY_FRAGMENTS = (
@@ -158,6 +172,10 @@ CREATE TABLE IF NOT EXISTS jobs(
   result_json TEXT,
   error TEXT,
   cancel_requested INTEGER NOT NULL DEFAULT 0 CHECK(cancel_requested IN (0, 1)),
+  lease_owner TEXT,
+  lease_expires_at REAL,
+  heartbeat_at REAL,
+  checkpoint_version INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   started_at TEXT,
@@ -188,6 +206,14 @@ class JobNotFound(JobError):
     """Raised when no job exists with the given id."""
 
 
+class CheckpointConflict(JobError):
+    """CAS checkpoint write lost: version moved under the writer."""
+
+
+class LeaseLost(JobError):
+    """Fenced write refused: the lease is held by another owner."""
+
+
 @dataclass
 class Job:
     """One coding job.  Timestamps are ISO-8601 UTC strings."""
@@ -204,6 +230,10 @@ class Job:
     result: Optional[Dict[str, Any]] = None
     error: Optional[str] = None
     cancel_requested: bool = False
+    lease_owner: Optional[str] = None
+    lease_expires_at: Optional[float] = None
+    heartbeat_at: Optional[float] = None
+    checkpoint_version: int = 0
     created_at: str = ""
     updated_at: str = ""
     started_at: Optional[str] = None
@@ -224,6 +254,10 @@ class Job:
             "result": copy.deepcopy(self.result),
             "error": self.error,
             "cancel_requested": self.cancel_requested,
+            "lease_owner": self.lease_owner,
+            "lease_expires_at": self.lease_expires_at,
+            "heartbeat_at": self.heartbeat_at,
+            "checkpoint_version": self.checkpoint_version,
             "created_at": self.created_at,
             "updated_at": self.updated_at,
             "started_at": self.started_at,
@@ -293,6 +327,21 @@ def _validate_limit(limit: int) -> int:
     return limit
 
 
+def _validate_lease(owner: Optional[str],
+                    lease_seconds: float) -> tuple:
+    """Normalise (owner, lease_seconds); owner defaults to a fresh token."""
+    if owner is None:
+        owner = "worker-%d-%s" % (os.getpid(), uuid.uuid4().hex)
+    if not isinstance(owner, str) or not owner.strip() or len(owner) > 200:
+        raise JobError(f"lease owner must be a short string, got {owner!r}")
+    if (isinstance(lease_seconds, bool)
+            or not isinstance(lease_seconds, (int, float))
+            or not math.isfinite(lease_seconds) or lease_seconds <= 0):
+        raise JobError(
+            f"lease_seconds must be a positive number, got {lease_seconds!r}")
+    return owner, float(lease_seconds)
+
+
 class JobStore:
     """SQLite-backed durable store for coding jobs.
 
@@ -343,6 +392,7 @@ class JobStore:
                     if statement.strip():
                         self._conn.execute(statement)
                 self._migrate_verifying_state()
+                self._migrate_lease_columns()
                 self._conn.execute(
                     "INSERT INTO meta(key, value) VALUES (?, ?) "
                     "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
@@ -478,6 +528,27 @@ class JobStore:
         finally:
             pass
 
+    def _migrate_lease_columns(self) -> None:
+        """F-B5 (schema v3): lease + checkpoint-version columns.
+
+        Idempotent ALTERs inside the caller's BEGIN IMMEDIATE tx; rows
+        keep NULL lease (unclaimed) and checkpoint_version 0, so a
+        pre-v3 active job is reclaimable verify-first, never lost.
+        """
+        columns = set(self._columns_of("jobs"))
+        for name, ddl in (
+                ("lease_owner", "TEXT"),
+                ("lease_expires_at", "REAL"),
+                ("heartbeat_at", "REAL"),
+                ("checkpoint_version",
+                 "INTEGER NOT NULL DEFAULT 0")):
+            if name not in columns:
+                self._conn.execute(
+                    "ALTER TABLE jobs ADD COLUMN %s %s" % (name, ddl))
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_jobs_lease "
+            "ON jobs(state, lease_expires_at, seq)")
+
     @staticmethod
     def _restrict_perms(path: Path, create: bool = False) -> None:
         try:
@@ -525,6 +596,10 @@ class JobStore:
             ),
             error=row["error"],
             cancel_requested=bool(row["cancel_requested"]),
+            lease_owner=row["lease_owner"],
+            lease_expires_at=row["lease_expires_at"],
+            heartbeat_at=row["heartbeat_at"],
+            checkpoint_version=int(row["checkpoint_version"] or 0),
             created_at=row["created_at"],
             updated_at=row["updated_at"],
             started_at=row["started_at"],
@@ -669,12 +744,29 @@ class JobStore:
         error: Optional[str] = None,
         event_kind: str = "transition",
         event_detail: Optional[Dict[str, Any]] = None,
+        lease_owner: Optional[str] = None,
+        expected_checkpoint_version: Optional[int] = None,
     ) -> Job:
         """Validate + persist a transition.  Caller holds lock and write tx.
 
         ``checkpoint``/``result``/``error`` replace the stored values when
-        given (not None) and are left untouched otherwise.
+        given (not None) and are left untouched otherwise.  When
+        ``lease_owner`` is given the write is fenced to that owner
+        (:class:`LeaseLost` otherwise); when
+        ``expected_checkpoint_version`` is given it must match the
+        stored version (:class:`CheckpointConflict` otherwise).  Moves
+        to a terminal/parked/queued state release the lease.
         """
+        if lease_owner is not None and job.lease_owner != lease_owner:
+            raise LeaseLost(
+                f"job {job.id}: lease held by {job.lease_owner!r}, "
+                f"not {lease_owner!r}")
+        if (expected_checkpoint_version is not None
+                and job.checkpoint_version != expected_checkpoint_version):
+            raise CheckpointConflict(
+                f"job {job.id}: checkpoint version "
+                f"{job.checkpoint_version} != expected "
+                f"{expected_checkpoint_version}")
         if new_state not in STATES:
             raise JobError(f"unknown state: {new_state!r}")
         if new_state not in TRANSITIONS[job.state]:
@@ -699,10 +791,16 @@ class JobStore:
             cancel_requested = True
         elif new_state == "queued":
             cancel_requested = False  # fresh start after escalation
-        self._conn.execute(
+        # Terminal/parked/queued jobs hold no lease: nobody is
+        # executing them, and a later claim/approve starts clean.
+        release = new_state in TERMINAL_STATES or new_state in (
+            "awaiting_approval", "escalated", "queued")
+        cursor = self._conn.execute(
             "UPDATE jobs SET state = ?, checkpoint_json = ?, result_json = ?, "
             "error = ?, cancel_requested = ?, updated_at = ?, started_at = ?, "
-            "finished_at = ? WHERE id = ?",
+            "finished_at = ?, lease_owner = ?, lease_expires_at = ?, "
+            "heartbeat_at = ?, checkpoint_version = ? "
+            "WHERE id = ? AND checkpoint_version = ?",
             (
                 new_state,
                 _dumps(
@@ -719,9 +817,18 @@ class JobStore:
                 now,
                 started_at,
                 finished_at,
+                None if release else job.lease_owner,
+                None if release else job.lease_expires_at,
+                None if release else job.heartbeat_at,
+                job.checkpoint_version + (1 if checkpoint_dict is not None
+                                          else 0),
                 job.id,
+                job.checkpoint_version,
             ),
         )
+        if cursor.rowcount != 1:
+            raise CheckpointConflict(
+                f"job {job.id}: checkpoint changed concurrently")
         detail: Dict[str, Any] = {"from": job.state, "to": new_state}
         if event_detail:
             detail.update(event_detail)
@@ -738,6 +845,8 @@ class JobStore:
         checkpoint: Optional[Dict[str, Any]] = None,
         result: Optional[Dict[str, Any]] = None,
         error: Optional[str] = None,
+        lease_owner: Optional[str] = None,
+        expected_checkpoint_version: Optional[int] = None,
     ) -> Job:
         """Move a job along :data:`TRANSITIONS`, stamping timestamps.
 
@@ -751,13 +860,28 @@ class JobStore:
             with self._write_tx():
                 job = self._fetch(job_id)
                 return self._apply_transition(
-                    job, new_state, checkpoint=checkpoint, result=result, error=error
-                )
+                    job, new_state, checkpoint=checkpoint, result=result,
+                    error=error, lease_owner=lease_owner,
+                    expected_checkpoint_version=expected_checkpoint_version)
 
     def update_checkpoint(
-        self, job_id: str, checkpoint: Dict[str, Any], *, merge: bool = True
+        self, job_id: str, checkpoint: Dict[str, Any], *,
+        merge: bool = True,
+        expected_version: Optional[int] = None,
+        lease_owner: Optional[str] = None,
     ) -> Job:
-        """Replace the checkpoint, or shallow-merge into it (default)."""
+        """Replace the checkpoint, or shallow-merge into it (default).
+
+        Compare-and-swap (F-B5): every write increments
+        ``checkpoint_version`` and is conditional on the version read
+        in the same write transaction.  ``expected_version`` pins the
+        caller's view (:class:`CheckpointConflict` on mismatch) and
+        ``lease_owner`` fences the write to the current lease holder
+        (:class:`LeaseLost` when another worker reclaimed the job),
+        so a stale worker can never overwrite its successor's state.
+        Omitting both preserves the legacy unconditional behaviour for
+        operator/test callers; the production loop always passes both.
+        """
         job_id = self._validate_job_id(job_id)
         if not isinstance(checkpoint, dict):
             raise JobError(
@@ -772,13 +896,29 @@ class JobStore:
                     raise InvalidTransition(
                         f"job {job.id} is {job.state}; checkpoint is final"
                     )
+                if lease_owner is not None \
+                        and job.lease_owner != lease_owner:
+                    raise LeaseLost(
+                        f"job {job.id}: lease held by "
+                        f"{job.lease_owner!r}, not {lease_owner!r}")
+                if (expected_version is not None
+                        and job.checkpoint_version != expected_version):
+                    raise CheckpointConflict(
+                        f"job {job.id}: checkpoint version "
+                        f"{job.checkpoint_version} != expected "
+                        f"{expected_version}")
                 merged = {**job.checkpoint, **incoming} if merge else incoming
                 merged = _checked_checkpoint(merged)
-                self._conn.execute(
-                    "UPDATE jobs SET checkpoint_json = ?, updated_at = ? "
-                    "WHERE id = ?",
-                    (_dumps(merged, "checkpoint"), _now(), job_id),
+                cursor = self._conn.execute(
+                    "UPDATE jobs SET checkpoint_json = ?, updated_at = ?, "
+                    "checkpoint_version = checkpoint_version + 1 "
+                    "WHERE id = ? AND checkpoint_version = ?",
+                    (_dumps(merged, "checkpoint"), _now(), job_id,
+                     job.checkpoint_version),
                 )
+                if cursor.rowcount != 1:
+                    raise CheckpointConflict(
+                        f"job {job.id}: checkpoint changed concurrently")
                 return self._fetch(job_id)
 
     # -- cancellation -----------------------------------------------------
@@ -870,29 +1010,182 @@ class JobStore:
 
     # -- scheduling / recovery ---------------------------------------------
 
-    def claim_next(self) -> Optional[Job]:
-        """Atomically claim the oldest queued job (-> ``understanding``).
+    @staticmethod
+    def _lease_live(job: Job, now: Optional[float] = None) -> bool:
+        """True when a lease owner holds an unexpired lease."""
+        return bool(job.lease_owner) and job.lease_expires_at is not None \
+            and job.lease_expires_at > (time.time() if now is None else now)
 
-        The select-and-update runs under ``BEGIN IMMEDIATE``, so when
-        several claimants race (threads or processes) exactly one wins
-        each job; losers see the next queued job or ``None``.
+    def _claim_row(self, job: Job, owner: str, lease_seconds: float,
+                   via: str) -> Job:
+        """Claim/reclaim ``job`` for ``owner``.  Caller holds write tx
+        and has verified the job is claimable (queued, or active with
+        no live lease).  Queued jobs move to ``understanding``; active
+        jobs keep their state, gain ``verify_first_recovery`` in the
+        checkpoint (the resumer must re-verify before new effects),
+        and bump the checkpoint version so the previous owner's CAS
+        writes fail.  The lease fields land in the same transaction,
+        so concurrent claimants serialise and exactly one wins."""
+        now_epoch = time.time()
+        expires = now_epoch + lease_seconds
+        if job.state == "queued":
+            claimed = self._apply_transition(
+                job, "understanding", event_kind="claimed",
+                event_detail={"via": via, "lease_owner": owner,
+                              "lease_expires_at": expires})
+            self._conn.execute(
+                "UPDATE jobs SET lease_owner = ?, lease_expires_at = ?, "
+                "heartbeat_at = ? WHERE id = ?",
+                (owner, expires, now_epoch, job.id))
+            return self._fetch(job.id)
+        # Reclaim of an interrupted/stale active (or parked, when the
+        # caller explicitly allowed it) job.
+        checkpoint = dict(job.checkpoint or {})
+        checkpoint["verify_first_recovery"] = True
+        checkpoint["recovery_count"] = int(
+            checkpoint.get("recovery_count") or 0) + 1
+        checkpoint["reclaimed_from"] = job.lease_owner
+        checkpoint = _checked_checkpoint(checkpoint)
+        cursor = self._conn.execute(
+            "UPDATE jobs SET checkpoint_json = ?, "
+            "checkpoint_version = checkpoint_version + 1, "
+            "lease_owner = ?, lease_expires_at = ?, heartbeat_at = ?, "
+            "updated_at = ? WHERE id = ? AND checkpoint_version = ?",
+            (_dumps(checkpoint, "checkpoint"), owner, expires,
+             now_epoch, _now(), job.id, job.checkpoint_version))
+        if cursor.rowcount != 1:
+            raise CheckpointConflict(
+                f"job {job.id}: checkpoint changed concurrently")
+        self._insert_event(job.id, "lease_reclaimed", {
+            "via": via, "state": job.state,
+            "previous_owner": job.lease_owner, "lease_owner": owner,
+            "lease_expires_at": expires, "verify_first": True})
+        return self._fetch(job.id)
+
+    def claim_next(self, owner: Optional[str] = None,
+                   lease_seconds: float = DEFAULT_LEASE_SECONDS
+                   ) -> Optional[Job]:
+        """Atomically claim the oldest claimable job under a lease.
+
+        Claimable = ``queued`` with no live lease, or an active
+        working state whose lease is stale/absent (interrupted or
+        legacy job; reclaimed verify-first).  Parked
+        (awaiting_approval/escalated) and terminal jobs are never
+        handed out.  The select-and-claim runs under
+        ``BEGIN IMMEDIATE``, so when several claimants race (threads
+        or processes) exactly one wins each job; losers see the next
+        claimable job or ``None``.  The returned job's
+        ``lease_owner`` is the fencing token for heartbeat/CAS writes.
         """
+        owner, lease_seconds = _validate_lease(owner, lease_seconds)
+        placeholders = ", ".join("?" for _ in _RECOVERABLE_STATES)
         with self._lock:
             self._ensure_open()
             with self._write_tx():
                 row = self._conn.execute(
-                    "SELECT * FROM jobs WHERE state = 'queued' "
-                    "ORDER BY seq ASC LIMIT 1"
-                ).fetchone()
+                    "SELECT * FROM jobs WHERE "
+                    "(state = 'queued' OR state IN (%s)) AND "
+                    "(lease_owner IS NULL OR lease_expires_at IS NULL "
+                    " OR lease_expires_at <= ?) "
+                    "ORDER BY seq ASC LIMIT 1" % placeholders,
+                    (*_RECOVERABLE_STATES, time.time())).fetchone()
                 if row is None:
                     return None
-                job = self._row_to_job(row)
-                return self._apply_transition(
-                    job,
-                    "understanding",
-                    event_kind="claimed",
-                    event_detail={"via": "claim_next"},
-                )
+                return self._claim_row(
+                    self._row_to_job(row), owner, lease_seconds,
+                    via="claim_next")
+
+    def claim_job(self, job_id: str, owner: Optional[str] = None,
+                  lease_seconds: float = DEFAULT_LEASE_SECONDS,
+                  *, allow_parked: bool = False) -> Optional[Job]:
+        """Atomically claim one specific job; ``None`` when another
+        worker holds a live lease (or the job is terminal, or parked
+        without ``allow_parked``).  This is the gate that makes
+        concurrent ``run(job_id)`` execute exactly once.  Raises
+        :class:`JobNotFound` for an unknown id."""
+        job_id = self._validate_job_id(job_id)
+        owner, lease_seconds = _validate_lease(owner, lease_seconds)
+        with self._lock:
+            self._ensure_open()
+            with self._write_tx():
+                job = self._fetch(job_id)
+                if job.state in TERMINAL_STATES:
+                    return None
+                if job.state in ("awaiting_approval", "escalated") \
+                        and not allow_parked:
+                    return None
+                if job.lease_owner == owner and job.state != "queued":
+                    # Same owner re-claiming (e.g. approve -> run):
+                    # renew in place, no verify-first flag.
+                    now_epoch = time.time()
+                    self._conn.execute(
+                        "UPDATE jobs SET lease_expires_at = ?, "
+                        "heartbeat_at = ?, updated_at = ? WHERE id = ?",
+                        (now_epoch + lease_seconds, now_epoch, _now(),
+                         job_id))
+                    return self._fetch(job_id)
+                if self._lease_live(job):
+                    return None
+                return self._claim_row(job, owner, lease_seconds,
+                                       via="claim_job")
+
+    def heartbeat(self, job_id: str, owner: str,
+                  lease_seconds: float = DEFAULT_LEASE_SECONDS) -> bool:
+        """Extend the lease iff ``owner`` still holds it.
+
+        Returns False when the lease was lost (reclaimed by another
+        worker, released, or the job reached a terminal state) --
+        the caller must stop effectful work immediately.  An expired
+        but un-reclaimed lease held by ``owner`` is renewed: fencing
+        is by owner token inside the write transaction, so renewal
+        and a competing reclaim serialise and exactly one wins.
+        """
+        job_id = self._validate_job_id(job_id)
+        owner, lease_seconds = _validate_lease(owner, lease_seconds)
+        with self._lock:
+            self._ensure_open()
+            with self._write_tx():
+                job = self._fetch(job_id)
+                if job.state in TERMINAL_STATES \
+                        or job.lease_owner != owner:
+                    return False
+                now_epoch = time.time()
+                self._conn.execute(
+                    "UPDATE jobs SET lease_expires_at = ?, "
+                    "heartbeat_at = ?, updated_at = ? WHERE id = ? "
+                    "AND lease_owner = ?",
+                    (now_epoch + lease_seconds, now_epoch, _now(),
+                     job_id, owner))
+                return True
+
+    def release_lease(self, job_id: str, owner: str) -> bool:
+        """Release the lease iff ``owner`` holds it (idempotent)."""
+        job_id = self._validate_job_id(job_id)
+        if not isinstance(owner, str) or not owner:
+            raise JobError(f"lease owner must be a string, got {owner!r}")
+        with self._lock:
+            self._ensure_open()
+            with self._write_tx():
+                cursor = self._conn.execute(
+                    "UPDATE jobs SET lease_owner = NULL, "
+                    "lease_expires_at = NULL, heartbeat_at = NULL, "
+                    "updated_at = ? WHERE id = ? AND lease_owner = ?",
+                    (_now(), job_id, owner))
+                return cursor.rowcount == 1
+
+    def stale_leases(self) -> List[Job]:
+        """Active jobs whose lease is stale/absent (reclaimable),
+        oldest first.  Read-only health/recovery surface."""
+        placeholders = ", ".join("?" for _ in _RECOVERABLE_STATES)
+        with self._lock:
+            self._ensure_open()
+            rows = self._conn.execute(
+                "SELECT * FROM jobs WHERE state IN (%s) AND "
+                "(lease_owner IS NULL OR lease_expires_at IS NULL "
+                " OR lease_expires_at <= ?) ORDER BY seq ASC"
+                % placeholders,
+                (*_RECOVERABLE_STATES, time.time())).fetchall()
+            return [self._row_to_job(row) for row in rows]
 
     def recover_interrupted(self) -> List[Job]:
         """Jobs left mid-work by a dead process, oldest first.
@@ -935,7 +1228,11 @@ class JobStore:
             job = self._fetch(job_id)
             events = self._all_events(job_id)
         dest.mkdir(parents=True, exist_ok=True)
-        self._write_json(dest / "job.json", redact_secrets(job.to_dict()))
+        bundle_job = redact_secrets(job.to_dict())
+        if bundle_job.get("lease_owner"):
+            # Fencing token: evidence bundles must not carry it.
+            bundle_job["lease_owner"] = _REDACTED
+        self._write_json(dest / "job.json", bundle_job)
         self._write_json(dest / "events.json", redact_secrets(events))
         return dest
 

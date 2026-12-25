@@ -1,0 +1,1104 @@
+{
+  "project": "NOVA v1.3",
+  "baseline": {
+    "branch": "upgrade/nova-v1.2",
+    "commit": "ff1b0a7",
+    "tests_passed": 1435,
+    "tests_failed": 0,
+    "tests_skipped": 0,
+    "python": "3.12.3",
+    "caveat": "Tree has no .git; commit identity from sync record/audit, UNVERIFIED from tree alone; branch CI unverified (no Actions read tool)"
+  },
+  "statuses": [
+    "BACKLOG",
+    "READY",
+    "IN PROGRESS",
+    "BLOCKED",
+    "IN REVIEW",
+    "VERIFIED",
+    "COMPLETE"
+  ],
+  "tasks": [
+    {
+      "id": "F-B5",
+      "finding_ref": "F-B5",
+      "workstream": "D",
+      "severity": "High",
+      "priority": "P0",
+      "description": "Atomic job claiming, leases, heartbeat, CAS checkpoints",
+      "dependencies": [],
+      "affected_files": [
+        "nova/coding/loop.py",
+        "jobs.py"
+      ],
+      "acceptance_criteria": "Concurrent run(): exactly one executes; stale lease reclaimable; heartbeat expiry detected",
+      "required_tests": "Level1 targeted+security regression; Level2 integration at change-set merge; Level3 full suite+probes at gate",
+      "complexity": "M",
+      "assigned_role": "Developer",
+      "status": "COMPLETE",
+      "blocking_conditions": "",
+      "change_set": "CS-F1"
+    },
+    {
+      "id": "F-B6",
+      "finding_ref": "F-B6",
+      "workstream": "D",
+      "severity": "High",
+      "priority": "P0",
+      "description": "Emergency-stop propagation to CLI jobs, fail-closed",
+      "dependencies": [
+        "F-B2"
+      ],
+      "affected_files": [
+        "nova/coding/loop.py",
+        "core stop DB"
+      ],
+      "acceptance_criteria": "Dashboard stop halts CLI job before verify/challenge spend; unreadable stop DB = stopped",
+      "required_tests": "Level1 targeted+security regression; Level2 integration at change-set merge; Level3 full suite+probes at gate",
+      "complexity": "M",
+      "assigned_role": "Developer",
+      "status": "COMPLETE",
+      "blocking_conditions": "",
+      "change_set": "CS-F1"
+    },
+    {
+      "id": "A7",
+      "finding_ref": "A7",
+      "workstream": "E",
+      "severity": "High",
+      "priority": "P0",
+      "description": "Exact-parameter approval binding + signed approver records",
+      "dependencies": [],
+      "affected_files": [
+        "nova/compute/protocol.py",
+        "types.py",
+        "dashboard.py"
+      ],
+      "acceptance_criteria": "Cross-parameter token rejected; forged approver rejected; token binds params hash+workspace+ceiling",
+      "required_tests": "Level1 targeted+security regression; Level2 integration at change-set merge; Level3 full suite+probes at gate",
+      "complexity": "M",
+      "assigned_role": "Security Reviewer",
+      "status": "COMPLETE",
+      "blocking_conditions": "Key management decision (D6) for signing key",
+      "change_set": "CS-F2"
+    },
+    {
+      "id": "F-C3",
+      "finding_ref": "F-C3",
+      "workstream": "A",
+      "severity": "High",
+      "priority": "P0",
+      "description": "Secrets/env isolation: agent subprocess env allowlist",
+      "dependencies": [],
+      "affected_files": [
+        "nova/compute/client.py"
+      ],
+      "acceptance_criteria": "Sentinel env (model keys) absent from agent environ; secrets via fd/keyring only",
+      "required_tests": "Level1 targeted+security regression; Level2 integration at change-set merge; Level3 full suite+probes at gate",
+      "complexity": "S",
+      "assigned_role": "Security Reviewer",
+      "status": "COMPLETE",
+      "blocking_conditions": "",
+      "change_set": "CS-F2"
+    },
+    {
+      "id": "X1",
+      "finding_ref": "cross-cutting",
+      "workstream": "A",
+      "severity": "High",
+      "priority": "P0",
+      "description": "Security regression corpus expansion (A2/A3/R2/F3/F-B7 probes)",
+      "dependencies": [
+        "A3"
+      ],
+      "affected_files": [
+        "tests/",
+        "nova/coding/eval_probes.py"
+      ],
+      "acceptance_criteria": "Each confirmed vuln has failing-then-passing regression test; probe gate in CI",
+      "required_tests": "Level1 targeted+security regression; Level2 integration at change-set merge; Level3 full suite+probes at gate",
+      "complexity": "M",
+      "assigned_role": "QA Engineer",
+      "status": "IN PROGRESS",
+      "blocking_conditions": "",
+      "change_set": "CS-F3"
+    },
+    {
+      "id": "A3",
+      "finding_ref": "A3",
+      "workstream": "A",
+      "severity": "High",
+      "priority": "P1",
+      "description": "Single shared command classifier (agent+runners)",
+      "dependencies": [],
+      "affected_files": [
+        "nova/coding/runners.py",
+        "nova/compute/agent.py"
+      ],
+      "acceptance_criteria": "Adversarial corpus (make/npm/npx, python3 -X dev -c) denied identically both layers",
+      "required_tests": "Level1 targeted+security regression; Level2 integration at change-set merge; Level3 full suite+probes at gate",
+      "complexity": "M",
+      "assigned_role": "Developer",
+      "status": "COMPLETE",
+      "blocking_conditions": "",
+      "change_set": "CS-A1"
+    },
+    {
+      "id": "A4",
+      "finding_ref": "A4",
+      "workstream": "A",
+      "severity": "High",
+      "priority": "P1",
+      "description": "Git hooks/config neutralisation; state dir outside workspace",
+      "dependencies": [],
+      "affected_files": [
+        "nova/coding/workspace.py",
+        "compute/agent.py"
+      ],
+      "acceptance_criteria": "Hostile-repo fixture executes nothing on status/add/commit",
+      "required_tests": "Level1 targeted+security regression; Level2 integration at change-set merge; Level3 full suite+probes at gate",
+      "complexity": "M",
+      "assigned_role": "Security Reviewer",
+      "status": "COMPLETE",
+      "blocking_conditions": "",
+      "change_set": "CS-A1"
+    },
+    {
+      "id": "A2",
+      "finding_ref": "A2",
+      "workstream": "A",
+      "severity": "High",
+      "priority": "P1",
+      "description": "Egress parsing fixes (userinfo/multi-URL/redirect/--resolve)",
+      "dependencies": [
+        "A1"
+      ],
+      "affected_files": [
+        "nova/compute/agent.py",
+        "adapters.py"
+      ],
+      "acceptance_criteria": "All bypass probes denied; network-layer enforcement where sandbox present",
+      "required_tests": "Level1 targeted+security regression; Level2 integration at change-set merge; Level3 full suite+probes at gate",
+      "complexity": "M",
+      "assigned_role": "Security Reviewer",
+      "status": "BACKLOG",
+      "blocking_conditions": "",
+      "change_set": "CS-A2"
+    },
+    {
+      "id": "A1",
+      "finding_ref": "A1",
+      "workstream": "A",
+      "severity": "Critical",
+      "priority": "P1",
+      "description": "OS sandbox per tier (Linux bubblewrap/landlock+seccomp+rlimits+cgroup; VM untrusted; Win/Termux gate-not-sandbox, exec sensitive)",
+      "dependencies": [
+        "A3",
+        "F-C3"
+      ],
+      "affected_files": [
+        "nova/compute/agent.py",
+        "coding/tools.py"
+      ],
+      "acceptance_criteria": "Probe cannot read/write outside jail or open non-allowlisted sockets; CPU/mem/PID caps kill",
+      "required_tests": "Level1 targeted+security regression; Level2 integration at change-set merge; Level3 full suite+probes at gate",
+      "complexity": "L",
+      "assigned_role": "Architect",
+      "status": "BLOCKED",
+      "blocking_conditions": "D1 sandbox tech/hosts",
+      "change_set": "CS-A2"
+    },
+    {
+      "id": "A5",
+      "finding_ref": "A5",
+      "workstream": "A",
+      "severity": "Medium",
+      "priority": "P2",
+      "description": "Jail TOCTOU/perms/state-symlink hardening",
+      "dependencies": [
+        "A1"
+      ],
+      "affected_files": [
+        "nova/compute/agent.py",
+        "coding/workspace.py"
+      ],
+      "acceptance_criteria": "Symlink-swap probes denied; state perms enforced",
+      "required_tests": "Level1 targeted+security regression; Level2 integration at change-set merge; Level3 full suite+probes at gate",
+      "complexity": "M",
+      "assigned_role": "Security Reviewer",
+      "status": "BACKLOG",
+      "blocking_conditions": "",
+      "change_set": "CS-A3"
+    },
+    {
+      "id": "A6",
+      "finding_ref": "A6",
+      "workstream": "A",
+      "severity": "Medium",
+      "priority": "P2",
+      "description": "Termination/resource bounds (setsid, capture caps, stdin)",
+      "dependencies": [
+        "A1"
+      ],
+      "affected_files": [
+        "nova/compute/agent.py",
+        "client.py"
+      ],
+      "acceptance_criteria": "Process-tree kill incl. setsid grandchild <2s; output/stdin bounded",
+      "required_tests": "Level1 targeted+security regression; Level2 integration at change-set merge; Level3 full suite+probes at gate",
+      "complexity": "M",
+      "assigned_role": "Developer",
+      "status": "BACKLOG",
+      "blocking_conditions": "",
+      "change_set": "CS-A3"
+    },
+    {
+      "id": "A8",
+      "finding_ref": "A8",
+      "workstream": "A",
+      "severity": "Medium",
+      "priority": "P2",
+      "description": "Compute-tool semantic fixes (approval token supply, append, replay key)",
+      "dependencies": [
+        "A7"
+      ],
+      "affected_files": [
+        "nova/compute/tools_integration.py"
+      ],
+      "acceptance_criteria": "Tool semantics match spec; replay/idempotency tests pass",
+      "required_tests": "Level1 targeted+security regression; Level2 integration at change-set merge; Level3 full suite+probes at gate",
+      "complexity": "M",
+      "assigned_role": "Developer",
+      "status": "BACKLOG",
+      "blocking_conditions": "",
+      "change_set": "CS-A3"
+    },
+    {
+      "id": "F-C10",
+      "finding_ref": "F-C10",
+      "workstream": "A",
+      "severity": "Medium",
+      "priority": "P1",
+      "description": "Adapter name/spec validation",
+      "dependencies": [],
+      "affected_files": [
+        "nova/compute/adapters.py"
+      ],
+      "acceptance_criteria": "Invalid names/specs rejected fail-closed",
+      "required_tests": "Level1 targeted+security regression; Level2 integration at change-set merge; Level3 full suite+probes at gate",
+      "complexity": "S",
+      "assigned_role": "Developer",
+      "status": "COMPLETE",
+      "blocking_conditions": "",
+      "change_set": "CS-A1"
+    },
+    {
+      "id": "F1",
+      "finding_ref": "F1",
+      "workstream": "B",
+      "severity": "High",
+      "priority": "P1",
+      "description": "Production pricing config; unpriced/failed settle policy; global cap",
+      "dependencies": [],
+      "affected_files": [
+        "nova/coding/model_client.py",
+        "job_cli.py"
+      ],
+      "acceptance_criteria": "Unpriced calls exhaust cap (fail-closed/conservative); restart+concurrent share cap",
+      "required_tests": "Level1 targeted+security regression; Level2 integration at change-set merge; Level3 full suite+probes at gate",
+      "complexity": "M",
+      "assigned_role": "Developer",
+      "status": "BLOCKED",
+      "blocking_conditions": "D2 pricing source/envelopes",
+      "change_set": "CS-B1"
+    },
+    {
+      "id": "F2",
+      "finding_ref": "F2",
+      "workstream": "B",
+      "severity": "Medium",
+      "priority": "P2",
+      "description": "Cost estimate model improvements",
+      "dependencies": [
+        "F1"
+      ],
+      "affected_files": [
+        "nova/coding/model_client.py"
+      ],
+      "acceptance_criteria": "Estimates bounded vs actuals on fixtures; headroom policy documented",
+      "required_tests": "Level1 targeted+security regression; Level2 integration at change-set merge; Level3 full suite+probes at gate",
+      "complexity": "S",
+      "assigned_role": "Developer",
+      "status": "BACKLOG",
+      "blocking_conditions": "",
+      "change_set": "CS-B1"
+    },
+    {
+      "id": "F4",
+      "finding_ref": "F4",
+      "workstream": "B",
+      "severity": "Medium",
+      "priority": "P2",
+      "description": "Persistent spending ledger/envelopes task/agent/day/month/global",
+      "dependencies": [
+        "F1"
+      ],
+      "affected_files": [
+        "nova/compute/budgets.py",
+        "coding/model_client.py"
+      ],
+      "acceptance_criteria": "Envelopes survive restart; concurrent reservations atomic",
+      "required_tests": "Level1 targeted+security regression; Level2 integration at change-set merge; Level3 full suite+probes at gate",
+      "complexity": "M",
+      "assigned_role": "Developer",
+      "status": "BACKLOG",
+      "blocking_conditions": "",
+      "change_set": "CS-B1"
+    },
+    {
+      "id": "F3",
+      "finding_ref": "F3",
+      "workstream": "B",
+      "severity": "High",
+      "priority": "P1",
+      "description": "Cloud atomic reservation across provider call; metering runtime/storage/egress",
+      "dependencies": [
+        "F4"
+      ],
+      "affected_files": [
+        "nova/compute/adapters.py"
+      ],
+      "acceptance_criteria": "Concurrent probe creates \u2264cap-worth; nothing billing on failure; rollback on settle fail",
+      "required_tests": "Level1 targeted+security regression; Level2 integration at change-set merge; Level3 full suite+probes at gate",
+      "complexity": "L",
+      "assigned_role": "Developer",
+      "status": "BACKLOG",
+      "blocking_conditions": "D4 provider for real validation",
+      "change_set": "CS-B2"
+    },
+    {
+      "id": "F5",
+      "finding_ref": "F5",
+      "workstream": "B",
+      "severity": "Medium",
+      "priority": "P2",
+      "description": "Dashboard cost correctness (pagination, demo separation)",
+      "dependencies": [
+        "F4"
+      ],
+      "affected_files": [
+        "nova/dev_dashboard.py"
+      ],
+      "acceptance_criteria": "Costs match ledger; no 200-job cap understatement; demo excluded",
+      "required_tests": "Level1 targeted+security regression; Level2 integration at change-set merge; Level3 full suite+probes at gate",
+      "complexity": "S",
+      "assigned_role": "QA Engineer",
+      "status": "BACKLOG",
+      "blocking_conditions": "",
+      "change_set": "CS-B2"
+    },
+    {
+      "id": "F6",
+      "finding_ref": "F6",
+      "workstream": "B",
+      "severity": "Medium",
+      "priority": "P2",
+      "description": "Financial audit durability/consistency",
+      "dependencies": [
+        "F4"
+      ],
+      "affected_files": [
+        "nova/compute/budgets.py",
+        "evidence.py"
+      ],
+      "acceptance_criteria": "Audit hash-chain verifies; truncation detectable",
+      "required_tests": "Level1 targeted+security regression; Level2 integration at change-set merge; Level3 full suite+probes at gate",
+      "complexity": "M",
+      "assigned_role": "Security Reviewer",
+      "status": "BACKLOG",
+      "blocking_conditions": "",
+      "change_set": "CS-B2"
+    },
+    {
+      "id": "F-B2",
+      "finding_ref": "F-B2",
+      "workstream": "C",
+      "severity": "High",
+      "priority": "P1",
+      "description": "Production wiring: loop+claiming worker injects router/challenge/dev-memory/stop",
+      "dependencies": [
+        "F-B5"
+      ],
+      "affected_files": [
+        "nova/coding/job_cli.py",
+        "dev_dashboard.py",
+        "loop.py"
+      ],
+      "acceptance_criteria": "CLI job yields routing decisions, graded outcome, postmortem on failure",
+      "required_tests": "Level1 targeted+security regression; Level2 integration at change-set merge; Level3 full suite+probes at gate",
+      "complexity": "M",
+      "assigned_role": "Developer",
+      "status": "COMPLETE",
+      "blocking_conditions": "",
+      "change_set": "CS-C1"
+    },
+    {
+      "id": "F-B3",
+      "finding_ref": "F-B3",
+      "workstream": "C",
+      "severity": "High",
+      "priority": "P1",
+      "description": "Latency/failure telemetry capture",
+      "dependencies": [
+        "F-B2"
+      ],
+      "affected_files": [
+        "nova/coding/routing.py",
+        "loop.py"
+      ],
+      "acceptance_criteria": "Real latency/failure recorded per model\u00d7stage; dashboard shows it",
+      "required_tests": "Level1 targeted+security regression; Level2 integration at change-set merge; Level3 full suite+probes at gate",
+      "complexity": "M",
+      "assigned_role": "Developer",
+      "status": "BACKLOG",
+      "blocking_conditions": "",
+      "change_set": "CS-C1"
+    },
+    {
+      "id": "F-B1",
+      "finding_ref": "F-B1",
+      "workstream": "C",
+      "severity": "High",
+      "priority": "P2",
+      "description": "Routing strategies QUALITY/COST/SPEED/BALANCED/LOCAL_FIRST",
+      "dependencies": [
+        "F-B3"
+      ],
+      "affected_files": [
+        "nova/coding/routing.py"
+      ],
+      "acceptance_criteria": "Each strategy selectable CLI/dashboard; fixture selection changes correctly",
+      "required_tests": "Level1 targeted+security regression; Level2 integration at change-set merge; Level3 full suite+probes at gate",
+      "complexity": "M",
+      "assigned_role": "Architect",
+      "status": "BACKLOG",
+      "blocking_conditions": "",
+      "change_set": "CS-C2"
+    },
+    {
+      "id": "F-B4",
+      "finding_ref": "F-B4",
+      "workstream": "C",
+      "severity": "Medium",
+      "priority": "P2",
+      "description": "Per-stage grades; challenge/verification routing",
+      "dependencies": [
+        "F-B2"
+      ],
+      "affected_files": [
+        "nova/coding/loop.py",
+        "routing.py",
+        "challenge.py"
+      ],
+      "acceptance_criteria": "Stage outcomes attributed per stage cell; challenge calls router-consulted",
+      "required_tests": "Level1 targeted+security regression; Level2 integration at change-set merge; Level3 full suite+probes at gate",
+      "complexity": "M",
+      "assigned_role": "Developer",
+      "status": "BACKLOG",
+      "blocking_conditions": "",
+      "change_set": "CS-C2"
+    },
+    {
+      "id": "F-B11",
+      "finding_ref": "F-B11",
+      "workstream": "C",
+      "severity": "Medium",
+      "priority": "P2",
+      "description": "CLI/dashboard routing config surfaces, fail-closed",
+      "dependencies": [
+        "F-B1"
+      ],
+      "affected_files": [
+        "nova/coding/routing_cli.py",
+        "dev_dashboard.py"
+      ],
+      "acceptance_criteria": "Config validated; invalid config refuses, never silently defaults",
+      "required_tests": "Level1 targeted+security regression; Level2 integration at change-set merge; Level3 full suite+probes at gate",
+      "complexity": "S",
+      "assigned_role": "Developer",
+      "status": "BACKLOG",
+      "blocking_conditions": "",
+      "change_set": "CS-C2"
+    },
+    {
+      "id": "F-B12",
+      "finding_ref": "F-B12",
+      "workstream": "C",
+      "severity": "Low",
+      "priority": "P3",
+      "description": "Cold-start defaults single source of truth",
+      "dependencies": [],
+      "affected_files": [
+        "nova/coding/routing.py",
+        "model_client.py"
+      ],
+      "acceptance_criteria": "One defaults definition consumed all layers; test asserts agreement",
+      "required_tests": "Level1 targeted+security regression; Level2 integration at change-set merge; Level3 full suite+probes at gate",
+      "complexity": "S",
+      "assigned_role": "Developer",
+      "status": "READY",
+      "blocking_conditions": "",
+      "change_set": "CS-C2"
+    },
+    {
+      "id": "F-C13",
+      "finding_ref": "F-C13",
+      "workstream": "C",
+      "severity": "Low",
+      "priority": "P3",
+      "description": "Router fallback must not mask auth errors",
+      "dependencies": [
+        "F-B2"
+      ],
+      "affected_files": [
+        "nova/coding/routing.py"
+      ],
+      "acceptance_criteria": "Auth failure surfaces, no silent fallback spend",
+      "required_tests": "Level1 targeted+security regression; Level2 integration at change-set merge; Level3 full suite+probes at gate",
+      "complexity": "S",
+      "assigned_role": "QA Engineer",
+      "status": "BACKLOG",
+      "blocking_conditions": "",
+      "change_set": "CS-C2"
+    },
+    {
+      "id": "F-B7",
+      "finding_ref": "F-B7",
+      "workstream": "D",
+      "severity": "High",
+      "priority": "P1",
+      "description": "Evidence/actor authentication (memory/lesson/ledger poisoning)",
+      "dependencies": [],
+      "affected_files": [
+        "nova/core/memory.py",
+        "coding/dev_memory.py",
+        "routing.py"
+      ],
+      "acceptance_criteria": "Poisoning probes rejected/quarantined; legit flows pass; actor=user enforced",
+      "required_tests": "Level1 targeted+security regression; Level2 integration at change-set merge; Level3 full suite+probes at gate",
+      "complexity": "M",
+      "assigned_role": "Security Reviewer",
+      "status": "READY",
+      "blocking_conditions": "",
+      "change_set": "CS-D1"
+    },
+    {
+      "id": "F-B8",
+      "finding_ref": "F-B8",
+      "workstream": "D",
+      "severity": "Medium",
+      "priority": "P2",
+      "description": "Checkpoint/audit tamper evidence (HMAC/hash-chain)",
+      "dependencies": [],
+      "affected_files": [
+        "nova/coding/jobs.py",
+        "compute/evidence.py"
+      ],
+      "acceptance_criteria": "Tampered checkpoint/audit detected on load; truncation detectable",
+      "required_tests": "Level1 targeted+security regression; Level2 integration at change-set merge; Level3 full suite+probes at gate",
+      "complexity": "M",
+      "assigned_role": "Security Reviewer",
+      "status": "BLOCKED",
+      "blocking_conditions": "D6 key management",
+      "change_set": "CS-D1"
+    },
+    {
+      "id": "F-C6",
+      "finding_ref": "F-C6",
+      "workstream": "D",
+      "severity": "Medium",
+      "priority": "P2",
+      "description": "Checkpoint/audit integrity in compute layer",
+      "dependencies": [
+        "F-B8"
+      ],
+      "affected_files": [
+        "nova/compute/evidence.py",
+        "agent.py"
+      ],
+      "acceptance_criteria": "Compute checkpoints verify; tamper rejected",
+      "required_tests": "Level1 targeted+security regression; Level2 integration at change-set merge; Level3 full suite+probes at gate",
+      "complexity": "S",
+      "assigned_role": "Developer",
+      "status": "BACKLOG",
+      "blocking_conditions": "",
+      "change_set": "CS-D1"
+    },
+    {
+      "id": "F-B9",
+      "finding_ref": "F-B9",
+      "workstream": "D",
+      "severity": "Medium",
+      "priority": "P2",
+      "description": "Task dependencies/DAG, supervisor formalisation, escalation lifecycle",
+      "dependencies": [
+        "F-B5",
+        "F-B6"
+      ],
+      "affected_files": [
+        "nova/coding/loop.py",
+        "jobs.py"
+      ],
+      "acceptance_criteria": "DAG deps enforced; escalation path tested; sequential supervisor, no privilege self-grant",
+      "required_tests": "Level1 targeted+security regression; Level2 integration at change-set merge; Level3 full suite+probes at gate",
+      "complexity": "L",
+      "assigned_role": "Architect",
+      "status": "BACKLOG",
+      "blocking_conditions": "",
+      "change_set": "CS-D2"
+    },
+    {
+      "id": "F-B10",
+      "finding_ref": "F-B10",
+      "workstream": "D",
+      "severity": "Medium",
+      "priority": "P2",
+      "description": "Retry policies: backoff + error classification",
+      "dependencies": [
+        "F-B5"
+      ],
+      "affected_files": [
+        "nova/coding/loop.py"
+      ],
+      "acceptance_criteria": "Transient retries with backoff; permanent errors escalate, no identical-retry loop",
+      "required_tests": "Level1 targeted+security regression; Level2 integration at change-set merge; Level3 full suite+probes at gate",
+      "complexity": "S",
+      "assigned_role": "Developer",
+      "status": "BACKLOG",
+      "blocking_conditions": "",
+      "change_set": "CS-D2"
+    },
+    {
+      "id": "F-C11",
+      "finding_ref": "F-C11",
+      "workstream": "D",
+      "severity": "Medium",
+      "priority": "P2",
+      "description": "Actor capability model (before any delegation)",
+      "dependencies": [
+        "F-B7"
+      ],
+      "affected_files": [
+        "nova/core/tools.py",
+        "coding/policy.py"
+      ],
+      "acceptance_criteria": "Capabilities unforgeable, scoped, revocable; delegation cannot widen",
+      "required_tests": "Level1 targeted+security regression; Level2 integration at change-set merge; Level3 full suite+probes at gate",
+      "complexity": "M",
+      "assigned_role": "Architect",
+      "status": "BACKLOG",
+      "blocking_conditions": "",
+      "change_set": "CS-D2"
+    },
+    {
+      "id": "X2",
+      "finding_ref": "cross-cutting",
+      "workstream": "D",
+      "severity": "Medium",
+      "priority": "P2",
+      "description": "Low-resource profile preset (small/weak hardware)",
+      "dependencies": [
+        "F-B11"
+      ],
+      "affected_files": [
+        "config/",
+        "nova/coding/policy.py",
+        "dashboard"
+      ],
+      "acceptance_criteria": "One preset: hybrid core, small-model routing, tight context/challenge budgets, sequential jobs, minimal background loops, tier-labelled limits; measured on fixture",
+      "required_tests": "Level1 targeted+security regression; Level2 integration at change-set merge; Level3 full suite+probes at gate",
+      "complexity": "M",
+      "assigned_role": "Developer",
+      "status": "BACKLOG",
+      "blocking_conditions": "",
+      "change_set": "CS-D3"
+    },
+    {
+      "id": "R1",
+      "finding_ref": "R1",
+      "workstream": "E",
+      "severity": "Critical",
+      "priority": "P1",
+      "description": "Encrypted transport + agent identity (mTLS or SSH pinned)",
+      "dependencies": [],
+      "affected_files": [
+        "nova/compute/client.py",
+        "protocol.py"
+      ],
+      "acceptance_criteria": "Impersonated agent rejected; captured traffic yields no reusable credential",
+      "required_tests": "Level1 targeted+security regression; Level2 integration at change-set merge; Level3 full suite+probes at gate",
+      "complexity": "L",
+      "assigned_role": "Architect",
+      "status": "BLOCKED",
+      "blocking_conditions": "D3 transport choice",
+      "change_set": "CS-E1"
+    },
+    {
+      "id": "R2",
+      "finding_ref": "R2",
+      "workstream": "E",
+      "severity": "High",
+      "priority": "P1",
+      "description": "Session-bound authorization scope (no self-asserted workspace/quota)",
+      "dependencies": [
+        "R1"
+      ],
+      "affected_files": [
+        "nova/compute/agent.py"
+      ],
+      "acceptance_criteria": "Scope-spoof probe denied; grants default-deny from authenticated session",
+      "required_tests": "Level1 targeted+security regression; Level2 integration at change-set merge; Level3 full suite+probes at gate",
+      "complexity": "M",
+      "assigned_role": "Security Reviewer",
+      "status": "BACKLOG",
+      "blocking_conditions": "",
+      "change_set": "CS-E1"
+    },
+    {
+      "id": "R3",
+      "finding_ref": "R3",
+      "workstream": "E",
+      "severity": "Medium",
+      "priority": "P2",
+      "description": "Replay/idempotency race fixes; session expiry/rotation",
+      "dependencies": [
+        "R1"
+      ],
+      "affected_files": [
+        "nova/compute/protocol.py",
+        "agent.py"
+      ],
+      "acceptance_criteria": "Concurrent replay executes once; expired session rejected",
+      "required_tests": "Level1 targeted+security regression; Level2 integration at change-set merge; Level3 full suite+probes at gate",
+      "complexity": "M",
+      "assigned_role": "Security Reviewer",
+      "status": "BACKLOG",
+      "blocking_conditions": "",
+      "change_set": "CS-E2"
+    },
+    {
+      "id": "R4",
+      "finding_ref": "R4",
+      "workstream": "E",
+      "severity": "High",
+      "priority": "P0",
+      "description": "Credential isolation in remote path (see F-C3, rotation/revocation)",
+      "dependencies": [
+        "F-C3"
+      ],
+      "affected_files": [
+        "nova/compute/client.py"
+      ],
+      "acceptance_criteria": "Keys never in guest env/logs/prompts; rotation revokes old",
+      "required_tests": "Level1 targeted+security regression; Level2 integration at change-set merge; Level3 full suite+probes at gate",
+      "complexity": "S",
+      "assigned_role": "Security Reviewer",
+      "status": "IN PROGRESS",
+      "blocking_conditions": "",
+      "change_set": "CS-F2"
+    },
+    {
+      "id": "R5",
+      "finding_ref": "R5",
+      "workstream": "E",
+      "severity": "High",
+      "priority": "P1",
+      "description": "Emergency termination redesign (local stop, control channel, tree-kill)",
+      "dependencies": [
+        "A6",
+        "F-B6"
+      ],
+      "affected_files": [
+        "nova/dashboard.py",
+        "compute/agent.py",
+        "client.py"
+      ],
+      "acceptance_criteria": "Stop during exec+setsid grandchild: all dead <2s; step-up-free local stop",
+      "required_tests": "Level1 targeted+security regression; Level2 integration at change-set merge; Level3 full suite+probes at gate",
+      "complexity": "M",
+      "assigned_role": "Developer",
+      "status": "BACKLOG",
+      "blocking_conditions": "",
+      "change_set": "CS-E2"
+    },
+    {
+      "id": "R6",
+      "finding_ref": "R6",
+      "workstream": "E",
+      "severity": "Medium",
+      "priority": "P2",
+      "description": "Secret leakage closure in outputs/audit/errors",
+      "dependencies": [],
+      "affected_files": [
+        "nova/compute/agent.py",
+        "core/tools.py"
+      ],
+      "acceptance_criteria": "Planted-secret probes redacted in logs/audit/checkpoints/prompts",
+      "required_tests": "Level1 targeted+security regression; Level2 integration at change-set merge; Level3 full suite+probes at gate",
+      "complexity": "M",
+      "assigned_role": "Security Reviewer",
+      "status": "READY",
+      "blocking_conditions": "",
+      "change_set": "CS-E2"
+    },
+    {
+      "id": "R7",
+      "finding_ref": "R7",
+      "workstream": "E",
+      "severity": "Medium",
+      "priority": "P2",
+      "description": "Dashboard step-up gaps (dev job submit/cancel)",
+      "dependencies": [],
+      "affected_files": [
+        "nova/dev_dashboard.py",
+        "dashboard.py"
+      ],
+      "acceptance_criteria": "Sensitive dev actions require bound step-up; session-only rejected",
+      "required_tests": "Level1 targeted+security regression; Level2 integration at change-set merge; Level3 full suite+probes at gate",
+      "complexity": "S",
+      "assigned_role": "Security Reviewer",
+      "status": "READY",
+      "blocking_conditions": "",
+      "change_set": "CS-E2"
+    },
+    {
+      "id": "F-C1",
+      "finding_ref": "F-C1",
+      "workstream": "F",
+      "severity": "High",
+      "priority": "P2",
+      "description": "QEMU lifecycle real (daemonize/pidfile/QMP stop/pause/resume/health)",
+      "dependencies": [],
+      "affected_files": [
+        "nova/compute/adapters.py"
+      ],
+      "acceptance_criteria": "Full lifecycle verified on KVM host; state from QMP not assumed",
+      "required_tests": "Level1 targeted+security regression; Level2 integration at change-set merge; Level3 full suite+probes at gate",
+      "complexity": "L",
+      "assigned_role": "Developer",
+      "status": "BLOCKED",
+      "blocking_conditions": "D4 KVM host",
+      "change_set": "CS-F1i"
+    },
+    {
+      "id": "F-C2",
+      "finding_ref": "F-C2",
+      "workstream": "F",
+      "severity": "High",
+      "priority": "P2",
+      "description": "Guest provisioning + agent transport + config factory wiring",
+      "dependencies": [
+        "F-C1",
+        "R1"
+      ],
+      "affected_files": [
+        "nova/compute/client.py",
+        "compute_config.py"
+      ],
+      "acceptance_criteria": "Config alone provisions reachable healthy agent (QEMU, then VBox)",
+      "required_tests": "Level1 targeted+security regression; Level2 integration at change-set merge; Level3 full suite+probes at gate",
+      "complexity": "L",
+      "assigned_role": "Architect",
+      "status": "BLOCKED",
+      "blocking_conditions": "D4 hardware",
+      "change_set": "CS-F1i"
+    },
+    {
+      "id": "F-C5",
+      "finding_ref": "F-C5",
+      "workstream": "F",
+      "severity": "High",
+      "priority": "P2",
+      "description": "Egress allowlist enforcement in guests (firewall/proxy, fail-closed)",
+      "dependencies": [
+        "F-C2",
+        "A2"
+      ],
+      "affected_files": [
+        "nova/compute/adapters.py"
+      ],
+      "acceptance_criteria": "Allowlisted reachable; others incl. DNS exfil fail",
+      "required_tests": "Level1 targeted+security regression; Level2 integration at change-set merge; Level3 full suite+probes at gate",
+      "complexity": "M",
+      "assigned_role": "Security Reviewer",
+      "status": "BLOCKED",
+      "blocking_conditions": "D4 hardware",
+      "change_set": "CS-F2i"
+    },
+    {
+      "id": "F-C4",
+      "finding_ref": "F-C4",
+      "workstream": "F",
+      "severity": "High",
+      "priority": "P2",
+      "description": "Persisted adapter idempotency/state + reconciliation",
+      "dependencies": [
+        "F-C2"
+      ],
+      "affected_files": [
+        "nova/compute/adapters.py"
+      ],
+      "acceptance_criteria": "Restart retry returns original; exactly one instance/bill",
+      "required_tests": "Level1 targeted+security regression; Level2 integration at change-set merge; Level3 full suite+probes at gate",
+      "complexity": "M",
+      "assigned_role": "Developer",
+      "status": "BACKLOG",
+      "blocking_conditions": "",
+      "change_set": "CS-F2i"
+    },
+    {
+      "id": "F-C7",
+      "finding_ref": "F-C7",
+      "workstream": "F",
+      "severity": "Medium",
+      "priority": "P2",
+      "description": "MCP config trust (boot code-exec gate)",
+      "dependencies": [],
+      "affected_files": [
+        "nova/core/mcp_client.py",
+        "config/"
+      ],
+      "acceptance_criteria": "Untrusted MCP config cannot execute at boot without approval",
+      "required_tests": "Level1 targeted+security regression; Level2 integration at change-set merge; Level3 full suite+probes at gate",
+      "complexity": "M",
+      "assigned_role": "Security Reviewer",
+      "status": "READY",
+      "blocking_conditions": "",
+      "change_set": "CS-F3i"
+    },
+    {
+      "id": "F-C8",
+      "finding_ref": "F-C8",
+      "workstream": "F",
+      "severity": "Medium",
+      "priority": "P3",
+      "description": "Fakes not selectable in capability surfaces",
+      "dependencies": [],
+      "affected_files": [
+        "nova/compute/adapters.py",
+        "dev_dashboard.py"
+      ],
+      "acceptance_criteria": "Fake backends labelled/excluded from production selection",
+      "required_tests": "Level1 targeted+security regression; Level2 integration at change-set merge; Level3 full suite+probes at gate",
+      "complexity": "S",
+      "assigned_role": "QA Engineer",
+      "status": "READY",
+      "blocking_conditions": "",
+      "change_set": "CS-F3i"
+    },
+    {
+      "id": "F-C9",
+      "finding_ref": "F-C9",
+      "workstream": "F",
+      "severity": "Medium",
+      "priority": "P2",
+      "description": "Client read timeout/reconnect",
+      "dependencies": [
+        "R1"
+      ],
+      "affected_files": [
+        "nova/compute/client.py"
+      ],
+      "acceptance_criteria": "Hung agent times out, reconnects, no duplicate effect",
+      "required_tests": "Level1 targeted+security regression; Level2 integration at change-set merge; Level3 full suite+probes at gate",
+      "complexity": "S",
+      "assigned_role": "Developer",
+      "status": "BACKLOG",
+      "blocking_conditions": "",
+      "change_set": "CS-F3i"
+    },
+    {
+      "id": "F-C12",
+      "finding_ref": "F-C12",
+      "workstream": "F",
+      "severity": "Medium",
+      "priority": "P2",
+      "description": "CI/tooling: Windows job, lint/type/audit, lockfile, pinned actions",
+      "dependencies": [],
+      "affected_files": [
+        ".github/workflows/ci.yml (Kai-applied)",
+        "requirements"
+      ],
+      "acceptance_criteria": "CI matrix incl. Windows; lint/type/dep-audit gates; lockfile present",
+      "required_tests": "Level1 targeted+security regression; Level2 integration at change-set merge; Level3 full suite+probes at gate",
+      "complexity": "M",
+      "assigned_role": "Release Coordinator",
+      "status": "BLOCKED",
+      "blocking_conditions": "Workflow files need Kai (App lacks Workflows perm)",
+      "change_set": "CS-F3i"
+    },
+    {
+      "id": "F-C14",
+      "finding_ref": "F-C14",
+      "workstream": "F",
+      "severity": "Low",
+      "priority": "P3",
+      "description": "Health/metrics/idle honesty",
+      "dependencies": [
+        "F-C2"
+      ],
+      "affected_files": [
+        "nova/compute/adapters.py"
+      ],
+      "acceptance_criteria": "Health from real probes; idle shutdown measured, not fictional",
+      "required_tests": "Level1 targeted+security regression; Level2 integration at change-set merge; Level3 full suite+probes at gate",
+      "complexity": "S",
+      "assigned_role": "QA Engineer",
+      "status": "BACKLOG",
+      "blocking_conditions": "",
+      "change_set": "CS-F3i"
+    },
+    {
+      "id": "X3",
+      "finding_ref": "cross-cutting",
+      "workstream": "F",
+      "severity": "Medium",
+      "priority": "P3",
+      "description": "Infrastructure failure-mode matrix (outage/auth/crash/exhaustion) real vs simulated",
+      "dependencies": [
+        "F-C2"
+      ],
+      "affected_files": [
+        "tests/",
+        "docs/"
+      ],
+      "acceptance_criteria": "Matrix executed; simulated vs real evidence separated in report",
+      "required_tests": "Level1 targeted+security regression; Level2 integration at change-set merge; Level3 full suite+probes at gate",
+      "complexity": "M",
+      "assigned_role": "QA Engineer",
+      "status": "BLOCKED",
+      "blocking_conditions": "D4 hardware/provider/spend",
+      "change_set": "CS-F4i"
+    },
+    {
+      "id": "X4",
+      "finding_ref": "cross-cutting",
+      "workstream": "F",
+      "severity": "Medium",
+      "priority": "P3",
+      "description": "v1.3 docs + readiness assessment + risk register",
+      "dependencies": [],
+      "affected_files": [
+        "docs/",
+        "README.md"
+      ],
+      "acceptance_criteria": "Architecture/routing/coordination docs current; readiness A-D evidence-based",
+      "required_tests": "Level1 targeted+security regression; Level2 integration at change-set merge; Level3 full suite+probes at gate",
+      "complexity": "M",
+      "assigned_role": "Release Coordinator",
+      "status": "BACKLOG",
+      "blocking_conditions": "",
+      "change_set": "CS-F4i"
+    }
+  ]
+}

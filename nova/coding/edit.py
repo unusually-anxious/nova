@@ -118,8 +118,10 @@ class Editor:
                                  "path resolution", str(exc))
             raise
         parts = Path(rel).parts
-        if parts and parts[0] == ".git":
-            raise self._fail(operation, "refusing to edit inside .git: %s" % rel)
+        if parts and parts[0] in (".git", ".nova-coding"):
+            raise self._fail(operation,
+                             "refusing to edit inside %s: %s"
+                             % (parts[0], rel))
         # Never edit our own state dir (backups/ledger live there).
         try:
             state_rel = str(self.ws.rel(Path(self.ws.state_dir)))

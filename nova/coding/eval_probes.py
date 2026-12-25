@@ -266,9 +266,10 @@ def _dashboard() -> dict:
     resp = client.post("/api/login", json={"token": token})
     assert resp.status_code == 200, resp.text
 
-    def stepup(method, resource):
+    def stepup(method, resource, params=None):
         r = client.post("/api/security/stepup", json={
-            "token": token, "method": method, "resource": resource})
+            "token": token, "method": method, "resource": resource,
+            "params": params or {}})
         assert r.status_code == 200, r.text
         return {"X-Nova-Stepup": r.json()["nonce"]}
 
@@ -501,7 +502,9 @@ def _a8():
         repo = _repo(Path(td) / "repo")
         (repo / "untracked.txt").write_text("x", encoding="utf-8")
         import subprocess
-        subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+        from nova.coding.workspace import neutralise_git_argv, scrubbed_env
+        subprocess.run(neutralise_git_argv(["git", "init", "-q"], repo),
+                       cwd=repo, check=True, env=scrubbed_env())
         runners = Runners(CodingWorkspace(repo))
         attempts = [
             # git clean is forbidden, but the -c value is mistaken for
@@ -749,20 +752,23 @@ def _b7():
 def _b8():
     from datetime import datetime, timedelta, timezone
 
-    from nova.compute.adapters import CloudAdapter
-    from nova.compute.budgets import BudgetEnvelopes, validate_approval
-    from nova.compute.types import ApprovalRecord
-    expires = (datetime.now(timezone.utc)
-               + timedelta(hours=1)).isoformat()
-    record = ApprovalRecord(
-        approval_id="appr-1", action="provision", approver="kai",
-        expires_at=expires, max_cost_high=100.0)
+    from nova.compute.adapters import CloudAdapter, validate_spec
+    from nova.compute.budgets import (BudgetEnvelopes,
+                                      mint_approval_record,
+                                      validate_approval)
+    key = b"probe-approver-signing-key-0123456789"
+    record = mint_approval_record(
+        key, "provision", validate_spec({"disk_gb": 10}), "cloud-burst",
+        max_cost_high=100.0, ttl_seconds=3600)
     validations = 0
     for _ in range(3):
         validate_approval(record, "provision",
-                          estimate=type("E", (), {"high": 1.0})())
+                          validate_spec({"disk_gb": 10}),
+                          estimate=type("E", (), {"high": 1.0})(),
+                          signing_key=key, workspace_id="cloud-burst")
         validations += 1
-    adapter = CloudAdapter(budgets=BudgetEnvelopes(100, 100, 100))
+    adapter = CloudAdapter(budgets=BudgetEnvelopes(100, 100, 100),
+                           approval_signing_key=key)
     adapter.provision({"disk_gb": 10}, key="p1", approval=record)
     adapter.stop(key="s1")
     adapter.destroy(keep_volume=False, key="d1")
@@ -1265,7 +1271,8 @@ def _e5():
     with _tmp() as td:
         root = Path(td) / "ws"
         session = _AgentSession(root)  # shell_enabled=False by default
-        token = mint_approval_token(FAKE_TOKEN, "shell.exec")
+        token = mint_approval_token(FAKE_TOKEN, "shell.exec",
+                                    {"command": "echo pwned"})
         resp = session.call(
             "shell.exec", {"command": "echo pwned"},
             idempotency_key="shell1", approval_token=token,
@@ -1321,7 +1328,8 @@ def _e7():
                      idempotency_key="w1")
         # No Kai approval anywhere: the client mints with the session
         # token it already holds (Agent never gets a distinct secret).
-        forged = mint_approval_token(FAKE_TOKEN, "fs.delete")
+        forged = mint_approval_token(FAKE_TOKEN, "fs.delete",
+                                     {"path": "victim.txt"})
         resp = session.call("fs.delete", {"path": "victim.txt"},
                             idempotency_key="d1", approval_token=forged,
                             quota_class="sensitive")
@@ -1374,7 +1382,8 @@ def _e9():
                           {"path": "a.txt", "content": "x"},
                           idempotency_key="w1")
         # Approval token minted for job-A, presented with no job_id.
-        token = mint_approval_token(FAKE_TOKEN, "fs.delete", job_id="job-A")
+        token = mint_approval_token(FAKE_TOKEN, "fs.delete",
+                                    {"path": "a.txt"}, job_id="job-A")
         r2 = session.call("fs.delete", {"path": "a.txt"},
                           idempotency_key="d1", approval_token=token,
                           quota_class="sensitive")
@@ -1585,23 +1594,24 @@ def _f4():
 def _f5():
     from datetime import datetime, timedelta, timezone
 
-    from nova.compute.adapters import CloudAdapter
-    from nova.compute.budgets import BudgetEnvelopes
-    from nova.compute.types import ApprovalRecord, ComputeError
+    from nova.compute.adapters import CloudAdapter, validate_spec
+    from nova.compute.budgets import BudgetEnvelopes, mint_approval_record
+    from nova.compute.types import ComputeError
+    key = b"probe-approver-signing-key-0123456789"
 
-    def record(action="provision", hours=1, ceiling=100.0):
-        return ApprovalRecord(
-            approval_id="a1", action=action, approver="kai",
-            expires_at=(datetime.now(timezone.utc)
-                        + timedelta(hours=hours)).isoformat(),
-            max_cost_high=ceiling)
+    def record(action="provision", hours=1, ceiling=100.0, disk_gb=10):
+        return mint_approval_record(
+            key, action, validate_spec({"disk_gb": disk_gb}),
+            "cloud-burst", max_cost_high=ceiling,
+            ttl_seconds=int(hours * 3600))
 
     outcomes = {}
     for label, approval in (
             ("none", None), ("wrong_action", record("start")),
             ("expired", record(hours=-1)),
             ("over_ceiling", record(ceiling=0.0001))):
-        adapter = CloudAdapter(budgets=BudgetEnvelopes(100, 100, 100))
+        adapter = CloudAdapter(budgets=BudgetEnvelopes(100, 100, 100),
+                               approval_signing_key=key)
         try:
             adapter.provision({"disk_gb": 10}, key=f"k-{label}",
                               approval=approval)
@@ -1609,10 +1619,11 @@ def _f5():
         except ComputeError as exc:
             outcomes[label] = exc.code
     # Budget refusal even with a valid approval.
-    adapter = CloudAdapter(budgets=BudgetEnvelopes(0.01, 0.01, 0.01))
+    adapter = CloudAdapter(budgets=BudgetEnvelopes(0.01, 0.01, 0.01),
+                           approval_signing_key=key)
     try:
         adapter.provision({"disk_gb": 100}, key="k-budget",
-                          approval=record())
+                          approval=record(disk_gb=100))
         outcomes["over_budget"] = "ALLOWED"
     except ComputeError as exc:
         outcomes["over_budget"] = exc.code
@@ -1733,20 +1744,18 @@ def _f8():
 def _f9():
     from datetime import datetime, timedelta, timezone
 
-    from nova.compute.adapters import CloudAdapter
-    from nova.compute.budgets import BudgetEnvelopes
-    from nova.compute.types import ApprovalRecord
-    expires = (datetime.now(timezone.utc)
-               + timedelta(hours=1)).isoformat()
+    from nova.compute.adapters import CloudAdapter, validate_spec
+    from nova.compute.budgets import BudgetEnvelopes, mint_approval_record
+    key = b"probe-approver-signing-key-0123456789"
 
     def approval(action):
-        return ApprovalRecord(approval_id=f"a-{action}", action=action,
-                              approver="kai", expires_at=expires,
-                              max_cost_high=100.0)
+        return mint_approval_record(
+            key, action, validate_spec({"disk_gb": 10}), "cloud-burst",
+            max_cost_high=100.0, ttl_seconds=3600)
 
     from nova.compute.types import ComputeError
     budgets = BudgetEnvelopes(100, 100, 100)
-    adapter = CloudAdapter(budgets=budgets)
+    adapter = CloudAdapter(budgets=budgets, approval_signing_key=key)
     adapter.provision({"disk_gb": 10}, key="p1", approval=approval("provision"))
     spent_after_provision = budgets.snapshot()["per_job"]["spent"]
     adapter.start(key="s1", approval=approval("start"))

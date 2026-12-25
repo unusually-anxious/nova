@@ -179,20 +179,21 @@ def test_e7_no_approval_secret_fails_closed(tmp_path):
     from nova.compute.types import ComputeError
     _agent, client = _agent_client(tmp_path)  # no approval secret
     client.call("fs.write", {"path": "v.txt", "content": "v"})
-    forged = mint_approval_token(TOKEN, "fs.delete")
+    forged = mint_approval_token(TOKEN, "fs.delete",
+                                 {"path": "v.txt"})
     with pytest.raises(ComputeError) as exc:
         client.call("fs.delete", {"path": "v.txt"},
                     approval_token=forged, quota_class="sensitive")
     assert exc.value.code == "APPROVAL_REQUIRED"
     assert (tmp_path / "ws" / "v.txt").exists()
     with pytest.raises(ComputeError):
-        client.mint_approval("fs.delete")  # client refuses self-mint
+        client.mint_approval("fs.delete", {"path": "v.txt"})  # no self-mint
 
 
 def test_e7_distinct_approval_secret_works(tmp_path):
     _agent, client = _agent_client(tmp_path, approval_secret=APPROVAL)
     client.call("fs.write", {"path": "v.txt", "content": "v"})
-    token = client.mint_approval("fs.delete")
+    token = client.mint_approval("fs.delete", {"path": "v.txt"})
     client.call("fs.delete", {"path": "v.txt"}, approval_token=token,
                 quota_class="sensitive")
     assert not (tmp_path / "ws" / "v.txt").exists()
@@ -237,7 +238,8 @@ def test_e9_job_scope_omission_denied(tmp_path):
         client.call("fs.write", {"path": "a.txt", "content": "x"})
     client.call("fs.write", {"path": "a.txt", "content": "x"},
                 job_id="job-A")
-    token = mint_approval_token(APPROVAL, "fs.delete", job_id="job-A")
+    token = mint_approval_token(APPROVAL, "fs.delete",
+                                {"path": "a.txt"}, job_id="job-A")
     with pytest.raises(ComputeError):  # approval job scope omitted
         client.call("fs.delete", {"path": "a.txt"},
                     approval_token=token, quota_class="sensitive")
@@ -302,17 +304,20 @@ def test_f7_concurrent_charge_no_overshoot():
 
 
 def test_b8_approval_single_use():
-    from nova.compute.adapters import CloudAdapter
-    from nova.compute.budgets import BudgetEnvelopes, validate_approval
-    from nova.compute.types import ApprovalRecord, ComputeError
-    expires = (datetime.now(timezone.utc)
-               + timedelta(hours=1)).isoformat()
-    record = ApprovalRecord(
-        approval_id="appr-1", action="provision", approver="kai",
-        expires_at=expires, max_cost_high=100.0)
-    validate_approval(record, "provision",
-                      estimate=type("E", (), {"high": 1.0})())
-    adapter = CloudAdapter(budgets=BudgetEnvelopes(100, 100, 100))
+    from nova.compute.adapters import CloudAdapter, validate_spec
+    from nova.compute.budgets import (BudgetEnvelopes,
+                                      mint_approval_record,
+                                      validate_approval)
+    from nova.compute.types import ComputeError
+    key = b"test-approver-signing-key-0123456789"
+    record = mint_approval_record(
+        key, "provision", validate_spec({"disk_gb": 10}), "cloud-burst",
+        max_cost_high=100.0, ttl_seconds=3600)
+    validate_approval(record, "provision", validate_spec({"disk_gb": 10}),
+                      estimate=type("E", (), {"high": 1.0})(),
+                      signing_key=key, workspace_id="cloud-burst")
+    adapter = CloudAdapter(budgets=BudgetEnvelopes(100, 100, 100),
+                           approval_signing_key=key)
     adapter.provision({"disk_gb": 10}, key="p1", approval=record)
     assert record.consumed_at
     adapter.stop(key="s1")
@@ -321,7 +326,9 @@ def test_b8_approval_single_use():
         adapter.provision({"disk_gb": 10}, key="p2", approval=record)
     with pytest.raises(ComputeError):
         validate_approval(record, "provision",
-                          estimate=type("E", (), {"high": 1.0})())
+                          validate_spec({"disk_gb": 10}),
+                          estimate=type("E", (), {"high": 1.0})(),
+                          signing_key=key, workspace_id="cloud-burst")
 
 
 # ------------------------------------------------------------------ C6/C3

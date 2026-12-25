@@ -50,9 +50,12 @@ def _login(client) -> None:
     assert resp.status_code == 200, resp.text
 
 
-def _stepup(client, method: str, resource: str) -> dict:
+def _stepup(client, method: str, resource: str, params=None,
+            workspace_id="default", ceiling=None) -> dict:
     resp = client.post("/api/security/stepup", json={
-        "token": DASHBOARD_TOKEN, "method": method, "resource": resource})
+        "token": DASHBOARD_TOKEN, "method": method, "resource": resource,
+        "params": params or {}, "workspace_id": workspace_id,
+        "ceiling": ceiling})
     assert resp.status_code == 200, resp.text
     return {"X-Nova-Stepup": resp.json()["nonce"]}
 
@@ -313,20 +316,25 @@ class TestCuration:
         resp = client.post(
             "/api/dev/routing/pins",
             json={"scope": "coding", "model": "GLM-5.3-Flash"},
-            headers=_stepup(client, "POST", "/api/dev/routing/pins"))
+            headers=_stepup(client, "POST", "/api/dev/routing/pins",
+                            params={"scope": "coding",
+                                    "model": "GLM-5.3-Flash"}))
         assert resp.status_code == 200
         assert resp.json()["pins"]["coding"] == "GLM-5.3-Flash"
         # Unknown model refused (with a fresh step-up).
         resp = client.post(
             "/api/dev/routing/pins",
             json={"scope": "coding", "model": "not-a-model"},
-            headers=_stepup(client, "POST", "/api/dev/routing/pins"))
+            headers=_stepup(client, "POST", "/api/dev/routing/pins",
+                            params={"scope": "coding",
+                                    "model": "not-a-model"}))
         assert resp.status_code == 400
         # Clear the pin.
         resp = client.post(
             "/api/dev/routing/pins",
             json={"scope": "coding", "model": None},
-            headers=_stepup(client, "POST", "/api/dev/routing/pins"))
+            headers=_stepup(client, "POST", "/api/dev/routing/pins",
+                            params={"scope": "coding", "model": None}))
         assert resp.status_code == 200
         assert "coding" not in resp.json()["pins"]
 
@@ -374,7 +382,8 @@ class TestExplorerTerminal:
             "?approve=true",
             headers=_stepup(
                 client, "POST",
-                f"/api/dev/explorer/proposals/{proposal['id']}/decide"))
+                f"/api/dev/explorer/proposals/{proposal['id']}/decide",
+                params={"approve": True}))
         assert resp.status_code == 200, resp.text
         assert resp.json()["status"] == "applied"
         assert "else 0\n" in Path(ws, "calc.py").read_text()
@@ -384,7 +393,8 @@ class TestExplorerTerminal:
             "?approve=false",
             headers=_stepup(
                 client, "POST",
-                f"/api/dev/explorer/proposals/{proposal['id']}/decide"))
+                f"/api/dev/explorer/proposals/{proposal['id']}/decide",
+                params={"approve": False}))
         assert resp.status_code == 409
 
     def test_edit_proposal_requires_unique_match(self, client):
@@ -400,7 +410,10 @@ class TestExplorerTerminal:
         resp = client.post(
             "/api/dev/terminal/run",
             json={"workspace_root": ws, "argv": ["python3", "--version"]},
-            headers=_stepup(client, "POST", "/api/dev/terminal/run"))
+            headers=_stepup(client, "POST", "/api/dev/terminal/run",
+                            params={"workspace_root": ws,
+                                    "argv": ["python3", "--version"]},
+                            workspace_id=ws))
         assert resp.status_code == 200, resp.text
         assert resp.json()["exit_code"] == 0
         # Shell tricks and inline code are refused by classification.
@@ -409,7 +422,10 @@ class TestExplorerTerminal:
             resp = client.post(
                 "/api/dev/terminal/run",
                 json={"workspace_root": ws, "argv": argv},
-                headers=_stepup(client, "POST", "/api/dev/terminal/run"))
+                headers=_stepup(client, "POST", "/api/dev/terminal/run",
+                                params={"workspace_root": ws,
+                                        "argv": argv},
+                                workspace_id=ws))
             assert resp.status_code == 400, argv
 
 

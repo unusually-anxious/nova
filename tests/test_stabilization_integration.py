@@ -58,9 +58,10 @@ def _login(client) -> None:
     assert resp.status_code == 200, resp.text
 
 
-def _stepup(client, method: str, resource: str) -> dict:
+def _stepup(client, method: str, resource: str, params=None) -> dict:
     resp = client.post("/api/security/stepup", json={
-        "token": DASHBOARD_TOKEN, "method": method, "resource": resource})
+        "token": DASHBOARD_TOKEN, "method": method, "resource": resource,
+        "params": params or {}})
     assert resp.status_code == 200, resp.text
     return {"X-Nova-Stepup": resp.json()["nonce"]}
 
@@ -160,7 +161,8 @@ class TestContradictionResolveViaDashboard:
                            json={"accept": True}).status_code == 403
         assert core.memory.get(old)["status"] == "active"
         stepped = _stepup(client, "POST",
-                          f"/api/memories/contradictions/{cid}/resolve")
+                          f"/api/memories/contradictions/{cid}/resolve",
+                          params={"accept": True})
         resp = client.post(f"/api/memories/contradictions/{cid}/resolve",
                            headers=stepped, json={"accept": True})
         assert resp.status_code == 200, resp.text

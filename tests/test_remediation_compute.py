@@ -18,9 +18,10 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from nova.compute.adapters import (CloudAdapter, FakeCloudProvider,
-                                   LocalAgentAdapter, TermuxAdapter)
+                                   LocalAgentAdapter, TermuxAdapter,
+                                   validate_spec)
 from nova.compute.agent import Agent, declared_command_violation
-from nova.compute.budgets import BudgetEnvelopes
+from nova.compute.budgets import BudgetEnvelopes, mint_approval_record
 from nova.compute.client import AgentClient
 from nova.compute.types import (ApprovalRecord, ComputeError, IsolationTier,
                                 LifecycleState, spec_hash)
@@ -38,19 +39,19 @@ def make_client(tmp_path, tier=IsolationTier.NONE, **agent_kw):
                               approval_secret=APPROVAL_SECRET)
 
 
-def approval(action, spec=None, hours=2, max_cost_high=100.0):
-    return ApprovalRecord(
-        approval_id=f"appr-{action}-{id(object())}", action=action,
-        approver="kai",
-        expires_at=(NOW + timedelta(hours=hours)).isoformat(),
-        max_cost_high=max_cost_high,
-        spec_hash=spec_hash(spec) if spec is not None else "")
+APPROVAL_KEY = b"test-approver-signing-key-0123456789"  # WS2 A7
+def approval(action, spec=None, hours=2, max_cost_high=100.0,
+             workspace_id="cloud-burst"):
+    return mint_approval_record(
+        APPROVAL_KEY, action, validate_spec(spec or SPEC), workspace_id,
+        max_cost_high=max_cost_high, ttl_seconds=int(hours * 3600), now=NOW)
 
 
 def cloud(budgets=None):
     return CloudAdapter(provider=FakeCloudProvider(),
                         budgets=budgets or BudgetEnvelopes(50, 100, 500),
-                        clock=lambda: NOW)
+                        clock=lambda: NOW,
+                        approval_signing_key=APPROVAL_KEY)
 
 
 def running_cloud(budgets=None):
@@ -122,7 +123,9 @@ def test_e10_python_c_refused_tier_labelled(tmp_path, tier):
 
 def test_e10_step_up_token_allows_once(tmp_path):
     _agent, client = make_client(tmp_path)
-    token = client.mint_approval("proc.exec")
+    token = client.mint_approval(
+        "proc.exec",
+        {"argv": ["python3", "-c", "print('stepped-up')"]})
     result = client.call(
         "proc.exec", {"argv": ["python3", "-c", "print('stepped-up')"]},
         approval_token=token)
@@ -151,7 +154,9 @@ def test_e10_proot_no_step_up_override(tmp_path):
     with pytest.raises(ComputeError) as exc:
         client.call("proc.exec",
                     {"argv": ["python3", "-c", "print(1)"]},
-                    approval_token=client.mint_approval("proc.exec"))
+                    approval_token=client.mint_approval(
+                        "proc.exec",
+                        {"argv": ["python3", "-c", "print(1)"]}))
     assert exc.value.code == "POLICY_DENIED"
     assert "isolation_tier=proot" in exc.value.detail
     # Declared read commands still work on proot.
@@ -175,7 +180,8 @@ def test_e10_shell_local_tier_needs_step_up(tmp_path):
     assert exc.value.code == "APPROVAL_REQUIRED"
     result = client.call(
         "shell.exec", {"command": "echo hi"},
-        approval_token=client.mint_approval("shell.exec"))
+        approval_token=client.mint_approval(
+            "shell.exec", {"command": "echo hi"}))
     assert result["state"] == "succeeded"
 
 
@@ -242,7 +248,8 @@ def test_f9_snapshot_approval_single_use_and_budget():
 
 def test_f9_no_budgets_configured_refuses_billable():
     adapter = CloudAdapter(provider=FakeCloudProvider(), budgets=None,
-                           clock=lambda: NOW)
+                           clock=lambda: NOW,
+                           approval_signing_key=APPROVAL_KEY)
     with pytest.raises(ComputeError) as exc:
         adapter.provision(SPEC, "p", approval("provision", SPEC))
     assert exc.value.code == "BUDGET_EXCEEDED"
@@ -299,11 +306,11 @@ def test_f9_illegal_transition_does_not_burn_approval():
 
 def test_f9_termux_m3_snapshot_and_start_gated_charged():
     budgets = BudgetEnvelopes(50, 100, 500)
-    adapter = TermuxAdapter(mode="M3", budgets=budgets)
-    future = lambda action: ApprovalRecord(  # noqa: E731
-        f"a-{action}", action, "kai",
-        (datetime.now(timezone.utc) + timedelta(days=1)).isoformat(),
-        max_cost_high=100.0, spec_hash=spec_hash(SPEC))
+    adapter = TermuxAdapter(mode="M3", budgets=budgets,
+                            approval_signing_key=APPROVAL_KEY)
+    future = lambda action: mint_approval_record(  # noqa: E731
+        APPROVAL_KEY, action, validate_spec(SPEC), "phone",
+        max_cost_high=100.0, ttl_seconds=86400)
     with pytest.raises(ComputeError):
         adapter.provision(SPEC, "p-ungated")
     adapter.provision(SPEC, "p", future("provision"))

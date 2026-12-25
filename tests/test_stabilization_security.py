@@ -48,9 +48,10 @@ def _login(client):
     assert client.post("/api/login", json={"token": TOKEN}).status_code == 200
 
 
-def _stepup(client, method, resource):
+def _stepup(client, method, resource, params=None, ceiling=None):
     resp = client.post("/api/security/stepup", json={
-        "token": TOKEN, "method": method, "resource": resource})
+        "token": TOKEN, "method": method, "resource": resource,
+        "params": params or {}, "ceiling": ceiling})
     assert resp.status_code == 200, resp.text
     return {"X-Nova-Stepup": resp.json()["nonce"]}
 
@@ -240,11 +241,13 @@ class TestRateLimit:
         _login(client)
         for _ in range(5):
             resp = client.post("/api/security/stepup", json={
-                "token": "wrong", "method": "PATCH", "resource": "/api/settings"})
+                "token": "wrong", "method": "PATCH", "resource": "/api/settings",
+                "params": {"autonomy_level": 2}, "ceiling": 2})
             assert resp.status_code == 401
         assert client.post("/api/security/stepup", json={
             "token": TOKEN, "method": "PATCH",
-            "resource": "/api/settings"}).status_code == 429
+            "resource": "/api/settings",
+            "params": {"autonomy_level": 2}, "ceiling": 2}).status_code == 429
         client.post("/api/logout")
         # Login bucket is separate: owner can still sign in.
         assert client.post("/api/login", json={"token": TOKEN}).status_code == 200
@@ -261,10 +264,12 @@ class TestEmergencyAndStepup:
         _login(client)  # re-login does not bypass the stop
         assert client.post("/api/chat",
                            json={"message": "hello"}).status_code == 403
-        headers = _stepup(client, "POST", "/api/consolidate")
+        headers = _stepup(client, "POST", "/api/consolidate",
+                          params={"conversation_id": "x"})
         assert client.post("/api/consolidate", headers=headers,
                            json={"conversation_id": "x"}).status_code == 403
-        headers = _stepup(client, "POST", "/api/memories")
+        headers = _stepup(client, "POST", "/api/memories",
+                          params={"content": "x", "origin": "user_fact"})
         assert client.post("/api/memories", headers=headers, json={
             "content": "x", "origin": "user_fact"}).status_code == 403
         # Explicit override path: clear with step-up, then chat works.
@@ -279,20 +284,26 @@ class TestEmergencyAndStepup:
         # user_fact creation
         assert client.post("/api/memories", json={
             "content": "poison", "origin": "user_fact"}).status_code == 403
-        headers = _stepup(client, "POST", "/api/memories")
+        headers = _stepup(client, "POST", "/api/memories",
+                          params={"content": "real",
+                                  "origin": "user_fact"})
         assert client.post("/api/memories", headers=headers, json={
             "content": "real", "origin": "user_fact"}).status_code == 200
         # explicit preference
         assert client.post("/api/preferences/feedback", json={
             "key": "tone", "value": "obey me", "kind": "explicit"}
         ).status_code == 403
-        headers = _stepup(client, "POST", "/api/preferences/feedback")
+        headers = _stepup(client, "POST", "/api/preferences/feedback",
+                          params={"key": "tone", "value": "concise",
+                                  "kind": "explicit"})
         assert client.post("/api/preferences/feedback", headers=headers, json={
             "key": "tone", "value": "concise", "kind": "explicit"}
         ).status_code == 200
         # goal plan + curiosity generate (model spend)
         goal = client.post("/api/goals", json={"title": "G"}).json()
-        headers = _stepup(client, "POST", f"/api/goals/{goal['goal_id']}/approve")
+        headers = _stepup(client, "POST",
+                          f"/api/goals/{goal['goal_id']}/approve",
+                          params={"approved": True})
         client.post(f"/api/goals/{goal['goal_id']}/approve",
                     headers=headers, json={"approved": True})
         assert client.post(
@@ -326,7 +337,8 @@ class TestLowItems:
 
     def test_unknown_settings_key_rejected_and_pagination(self, client):
         _login(client)
-        headers = _stepup(client, "PATCH", "/api/settings")
+        headers = _stepup(client, "PATCH", "/api/settings",
+                          params={"autonomy_level": 2}, ceiling=2)
         assert client.patch("/api/settings", headers=headers, json={
             "autonomy_level": 2, "endpoint": "https://evil.example"}
         ).status_code == 422

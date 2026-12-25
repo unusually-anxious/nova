@@ -3,17 +3,26 @@
 A :class:`CodingWorkspace` is rooted at one directory.  Every path that
 crosses the API boundary is resolved against that root and rejected if it
 escapes -- via ``..``, an absolute path, or a symlink pointing outside.
-Git is only ever invoked as an argv list (never a shell string), with a
-scrubbed environment and hooks disabled, so a hostile repository cannot
-smuggle code execution or credentials through git configuration.
+Git is only ever invoked as an argv list (never a shell string), with an
+allowlisted environment and hostile-repo configuration neutralised
+(hooks, fsmonitor, pager/editor, filter/diff/merge drivers, ssh/askpass/
+credential helpers, submodule recursion, ext transport -- see
+:func:`git_neutralisation_args`), so a hostile repository executes
+nothing on status/add/commit/diff/checkout.  Classification of declared
+commands is a gate, not a sandbox (nova.command_classifier).
 
 State that belongs to NOVA rather than the project (worktrees, the code
-index, an empty hooks directory) lives under ``<root>/.nova-coding`` and
-is excluded from git via ``.git/info/exclude`` -- a local, untracked
-mechanism that never modifies the project's own ``.gitignore``.
+index, an empty hooks directory, backups, evidence) lives OUTSIDE the
+workspace (v1.3 A4): ``$NOVA_CODING_STATE_ROOT/<root-hash>`` or the
+platform state dir (``$XDG_STATE_HOME/nova-coding/<root-hash>`` /
+``%LOCALAPPDATA%\\nova-coding\\<root-hash>``).  A state dir inside the
+workspace would be writable by the very code/repo being contained and
+could plant hooks or a forged index.  The legacy in-workspace name
+``.nova-coding`` is still refused/excluded wherever it appears.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -26,7 +35,7 @@ from urllib.parse import unquote, urlparse
 
 PathLike = Union[str, "os.PathLike[str]"]
 
-STATE_DIR_NAME = ".nova-coding"
+STATE_DIR_NAME = ".nova-coding"  # legacy in-workspace name; refused
 
 # Env names that must never reach a subprocess.  Deliberately broad:
 # a marker anywhere in the name (MY_SECRET_VALUE, AUTH_HEADER,
@@ -81,23 +90,345 @@ class JailError(CodingError):
     """A path tried to escape the workspace root."""
 
 
-def scrubbed_env(extra: Optional[dict] = None) -> dict:
-    """Environment for subprocesses: no secrets, no git redirection."""
-    env = {}
-    for key, value in os.environ.items():
-        if is_secret_env(key, value):
-            continue
-        if key in _GIT_REDIRECT_ENV:
-            continue
-        env[key] = value
-    env["GIT_CONFIG_NOSYSTEM"] = "1"
-    env["GIT_TERMINAL_PROMPT"] = "0"
-    env["GIT_DISCOVERY_ACROSS_FILESYSTEM"] = "0"
-    env["GIT_PAGER"] = "cat"
-    env["PAGER"] = "cat"
-    if extra:
-        env.update(extra)
+# Environment allowlist (v1.3 F-C3): subprocesses inherit ONLY these
+# names.  Denylist scrubbing (is_secret_env) remains as a second layer
+# for explicitly supplied extras, but a novel secret name in the parent
+# environment must not reach a child by default -- sentinel model keys
+# included.  Secrets are never passed via env at all (agent bootstrap
+# is a stdin pipe; see nova.compute.client).
+ENV_ALLOWLIST = (
+    "PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE",
+    "LC_MESSAGES", "TZ", "TMPDIR", "TEMP", "TMP", "TERM", "NO_COLOR",
+    "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE",
+    "NODE_EXTRA_CA_CERTS",
+    # Windows essentials (harmless names on POSIX if present).
+    "SystemRoot", "SYSTEMROOT", "windir", "COMSPEC", "PATHEXT",
+    "USERPROFILE", "APPDATA", "LOCALAPPDATA", "ProgramFiles",
+    "ProgramFiles(x86)", "CommonProgramFiles", "NUMBER_OF_PROCESSORS",
+    "PROCESSOR_ARCHITECTURE",
+)
+# Names that inject code/config into a child interpreter or git; an
+# explicit extra carrying one is refused, never passed through.
+_ENV_INJECTION_NAMES = frozenset({
+    "LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT", "DYLD_INSERT_LIBRARIES",
+    "DYLD_LIBRARY_PATH", "PYTHONSTARTUP", "PYTHONHOME", "PYTHONPATH",
+    "NODE_OPTIONS", "RUBYOPT", "PERL5OPT", "GIT_DIR", "GIT_WORK_TREE",
+    "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_COMMON_DIR",
+    "GIT_NAMESPACE", "GIT_PREFIX", "GIT_EXEC_PATH", "GIT_TEMPLATE_DIR",
+    "GIT_SSH", "GIT_SSH_COMMAND", "GIT_EXTERNAL_DIFF", "GIT_ASKPASS",
+    "SSH_ASKPASS", "GIT_CONFIG", "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_PARAMETERS", "GIT_ATTR_SOURCE",
+})
+
+
+def allowlisted_env(base: Optional[dict] = None,
+                    extra: Optional[dict] = None) -> dict:
+    """Child env from the allowlist only (F-C3).
+
+    ``extra`` entries are validated: secret-shaped or code-injection
+    names raise CodingError (fail closed) instead of leaking.
+    """
+    source = os.environ if base is None else base
+    env = {k: source[k] for k in ENV_ALLOWLIST
+           if k in source and not is_secret_env(k, source[k])}
+    for key, value in (extra or {}).items():
+        if not isinstance(key, str) or not key or "=" in key \
+                or "\x00" in key:
+            raise CodingError(f"invalid env name {key!r}")
+        if key in _ENV_INJECTION_NAMES or key.startswith(
+                ("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_", "DYLD_")):
+            raise CodingError(
+                f"env {key} injects code/config into subprocesses; refused")
+        if key not in ("GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL",
+                       "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL",
+                       "GIT_CEILING_DIRECTORIES") \
+                and is_secret_env(key, str(value)):
+            raise CodingError(
+                f"env {key} looks secret-bearing; secrets are not "
+                "passed via environment")
+        env[key] = str(value)
     return env
+
+
+def scrubbed_env(extra: Optional[dict] = None) -> dict:
+    """Allowlisted environment for subprocesses (git-safe defaults).
+
+    Historical name kept for callers; semantics are now allowlist
+    (F-C3), not denylist scrubbing of the full parent environment.
+    """
+    env = allowlisted_env()
+    env.update({
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_CONFIG_SYSTEM": os.devnull,
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_DISCOVERY_ACROSS_FILESYSTEM": "0",
+        "GIT_PAGER": "cat",
+        "PAGER": "cat",
+        "GIT_EDITOR": ":",
+        "GIT_SEQUENCE_EDITOR": ":",
+        "GIT_SSH_COMMAND": "ssh",
+        "GIT_ASKPASS": "true",
+        "SSH_ASKPASS": "true",
+        "GIT_EXTERNAL_DIFF": "",
+        "GIT_ATTR_NOSYSTEM": "1",
+    })
+    if extra:
+        # Extras go through the same validation, then may override
+        # the safe defaults above only for non-injection names.
+        env.update(allowlisted_env(base={}, extra=extra))
+    return env
+
+
+# ----------------------------------------------------------------------
+# Git hostile-repo neutralisation (v1.3 A4)
+# ----------------------------------------------------------------------
+# Repo-local config (.git/config, config.worktree, included files) and
+# attributes (.gitattributes, info/attributes) are attacker-controlled
+# in a hostile repo.  Command-line -c overrides have the highest
+# precedence, so every exec-capable key is pinned there.  Driver keys
+# (filter.<name>.*, diff.<name>.*, merge.<name>.*,
+# submodule.<name>.update) have no wildcard override, so driver names
+# are enumerated from config + attributes (following include.path
+# recursively, over-approximating includeIf) and each is pinned to a
+# no-op.  Filter clean/smudge become identity (cat): LFS-style files
+# are stored/checked out as-is rather than executing a driver --
+# labelled behaviour change, not silent correctness.
+
+_GIT_SAFE_CONFIG = (
+    "core.fsmonitor=false",
+    "core.pager=cat",
+    "core.editor=:",
+    "sequence.editor=:",
+    "core.askPass=true",
+    "credential.helper=",
+    "core.sshCommand=ssh",
+    "core.gitProxy=",
+    "core.alternateRefsCommand=",
+    "diff.external=",
+    "merge.tool=",
+    "diff.tool=",
+    "commit.gpgsign=false",
+    "tag.gpgsign=false",
+    "log.showSignature=false",
+    "gpg.program=false",
+    "gpg.ssh.program=false",
+    "protocol.ext.allow=never",
+    "protocol.fd.allow=never",
+    "submodule.recurse=false",
+    "fetch.recurseSubmodules=false",
+    "push.recurseSubmodules=no",
+    "status.submoduleSummary=false",
+    "gc.auto=0",
+    "maintenance.auto=false",
+    "core.untrackedCache=false",
+    "core.checkStat=default",
+    "transfer.fsckObjects=true",
+    "fetch.fsckObjects=true",
+    "receive.fsckObjects=true",
+)
+
+
+def _git_dir_for(root: Path) -> Optional[Path]:
+    marker = root / ".git"
+    if marker.is_dir():
+        return marker
+    if marker.is_file():
+        try:
+            text = marker.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return None
+        for line in text.splitlines():
+            if line.startswith("gitdir:"):
+                gitdir = Path(line.split(":", 1)[1].strip()).expanduser()
+                if not gitdir.is_absolute():
+                    gitdir = (root / gitdir).resolve()
+                return gitdir
+    return None
+
+
+def _git_common_dir_for(root: Path) -> Optional[Path]:
+    gitdir = _git_dir_for(root)
+    if gitdir is None:
+        return None
+    common = gitdir / "commondir"
+    if common.is_file():
+        try:
+            target = Path(common.read_text(encoding="utf-8").strip())
+        except OSError:
+            return gitdir
+        if not target.is_absolute():
+            target = (gitdir / target).resolve()
+        return target
+    return gitdir
+
+
+_SECTION_RE = re.compile(
+    r'^\s*\[\s*([A-Za-z0-9.-]+)(?:\s+"((?:[^"\\]|\\.)*)")?\s*\]')
+_ATTR_DRIVER_RE = re.compile(r'\b(filter|diff|merge)=([A-Za-z0-9._-]+)')
+
+
+def _enumerate_git_drivers(root: Path) -> dict:
+    """Driver names from config/attributes/includes under *root*.
+
+    Returns {kind: {name, ...}} for filter/diff/merge/submodule.
+    Best-effort but over-approximate: unreadable files, includeIf
+    conditions and nested .gitattributes are all treated as present.
+    Bounded (files/bytes/depth) so a hostile repo cannot make
+    enumeration itself a DoS.
+    """
+    drivers = {"filter": set(), "diff": set(), "merge": set(),
+               "submodule": set()}
+    gitdir = _git_dir_for(root)
+    common = _git_common_dir_for(root)
+    config_files: list = []
+    seen: set = set()
+
+    def add_config(path: Path, depth: int) -> None:
+        if depth > 8 or len(config_files) > 64:
+            return
+        try:
+            resolved = path.resolve()
+        except OSError:
+            return
+        if resolved in seen or not resolved.is_file():
+            return
+        seen.add(resolved)
+        config_files.append(resolved)
+        try:
+            text = resolved.read_text(encoding="utf-8",
+                                      errors="replace")[:1_000_000]
+        except OSError:
+            return
+        section = subsection = None
+        for line in text.splitlines():
+            match = _SECTION_RE.match(line)
+            if match:
+                section = match.group(1).lower()
+                subsection = match.group(2)
+                if section in drivers and subsection:
+                    drivers[section].add(subsection)
+                elif "." in section:
+                    head, _, tail = section.partition(".")
+                    if head in drivers and tail:
+                        drivers[head].add(tail)
+                continue
+            stripped = line.strip()
+            if section in ("include",) or (
+                    section and section.startswith("includeif")):
+                if stripped.lower().startswith("path"):
+                    _, _, value = stripped.partition("=")
+                    value = value.strip().strip('"')
+                    if value:
+                        inc = Path(value).expanduser()
+                        if not inc.is_absolute():
+                            inc = resolved.parent / inc
+                        add_config(inc, depth + 1)
+
+    if common is not None:
+        add_config(common / "config", 0)
+    if gitdir is not None and gitdir != common:
+        add_config(gitdir / "config", 0)
+        add_config(gitdir / "config.worktree", 0)
+    if common is not None:
+        add_config(common / "config.worktree", 0)
+    # .gitmodules names submodules even without config entries.
+    modules = root / ".gitmodules"
+    if modules.is_file():
+        add_config(modules, 0)
+    # Attributes: repo root + info/attributes + nested (bounded walk,
+    # never descending into .git or symlinked dirs).
+    attr_files = []
+    if common is not None:
+        attr_files.append(common / "info" / "attributes")
+    attr_files.append(root / ".gitattributes")
+    try:
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = [d for d in dirnames
+                           if d not in (".git", STATE_DIR_NAME)
+                           and not (Path(dirpath) / d).is_symlink()]
+            if ".gitattributes" in filenames:
+                attr_files.append(Path(dirpath) / ".gitattributes")
+            if len(attr_files) > 256:
+                break
+    except OSError:
+        pass
+    for attr in attr_files[:256]:
+        try:
+            if attr.is_symlink() or not attr.is_file():
+                continue
+            text = attr.read_text(encoding="utf-8",
+                                  errors="replace")[:262_144]
+        except OSError:
+            continue
+        for kind, name in _ATTR_DRIVER_RE.findall(text):
+            if name not in ("unset", "set"):
+                drivers[kind].add(name)
+    return drivers
+
+
+def git_neutralisation_args(root: PathLike,
+                            hooks_dir: Optional[PathLike] = None,
+                            worktree: Optional[PathLike] = None) -> list:
+    """``-c`` argv prefix pinning every exec-capable git config key.
+
+    Insert directly after the git program name, before the subcommand.
+    ``hooks_dir`` defaults to os.devnull (no hook can be found under
+    it); callers with a state dir pass their empty hooks directory.
+    ``worktree`` pins core.worktree so repo config cannot redirect
+    operations outside the workspace.
+    """
+    root_path = Path(root).expanduser()
+    hooks = str(hooks_dir) if hooks_dir is not None else os.devnull
+    args: list = []
+    for item in (f"core.hooksPath={hooks}",
+                 f"core.attributesFile={os.devnull}",
+                 f"core.excludesFile={os.devnull}",
+                 "init.templateDir=") + _GIT_SAFE_CONFIG:
+        args += ["-c", item]
+    if worktree is not None:
+        args += ["-c", f"core.worktree={worktree}"]
+    drivers = _enumerate_git_drivers(root_path)
+    for name in sorted(drivers["filter"]):
+        args += ["-c", f"filter.{name}.clean=cat",
+                 "-c", f"filter.{name}.smudge=cat",
+                 "-c", f"filter.{name}.process=",
+                 "-c", f"filter.{name}.required=false"]
+    for name in sorted(drivers["diff"]):
+        args += ["-c", f"diff.{name}.command=",
+                 "-c", f"diff.{name}.textconv=cat",
+                 "-c", f"diff.{name}.binary=false"]
+    for name in sorted(drivers["merge"]):
+        # A merge driver that fails leaves a conflict (safe) instead
+        # of executing repo-configured code or silently "merging".
+        args += ["-c", f"merge.{name}.driver=false",
+                 "-c", f"merge.{name}.name=neutralised"]
+    for name in sorted(drivers["submodule"]):
+        args += ["-c", f"submodule.{name}.update=none",
+                 "-c", f"submodule.{name}.fetchRecurseSubmodules=false"]
+    return args
+
+
+def neutralise_git_argv(argv: Sequence[str], root: PathLike,
+                        hooks_dir: Optional[PathLike] = None,
+                        worktree: Optional[PathLike] = None) -> list:
+    """Insert neutralisation into a git argv (program at argv[0]).
+
+    Also appends --no-ext-diff/--no-textconv to diff/log/show/blame
+    (belt and braces over the -c pins).  Non-git argv is returned
+    unchanged.
+    """
+    argv = [str(a) for a in argv]
+    if not argv or os.path.basename(argv[0]).lower() not in (
+            "git", "git.exe"):
+        return argv
+    out = [argv[0]] + git_neutralisation_args(root, hooks_dir, worktree) \
+        + argv[1:]
+    sub = next((a for a in argv[1:] if not a.startswith("-")), None)
+    if sub in ("diff", "log", "show", "blame"):
+        idx = out.index(sub, 1)
+        out[idx + 1:idx + 1] = ["--no-ext-diff", "--no-textconv"]
+    return out
 
 
 def sanitize_task_id(task_id: Any) -> str:
@@ -120,14 +451,39 @@ def _validate_ref(ref: str, what: str = "ref") -> str:
     return ref
 
 
+def default_state_dir(root: PathLike) -> Path:
+    """Per-workspace state dir OUTSIDE the workspace (A4)."""
+    resolved = Path(root).expanduser().resolve()
+    digest = hashlib.sha256(str(resolved).encode("utf-8")).hexdigest()[:16]
+    override = os.environ.get("NOVA_CODING_STATE_ROOT")
+    if override:
+        return Path(override).expanduser().resolve() / digest
+    if os.name == "nt":
+        base = os.environ.get("LOCALAPPDATA") or str(Path.home())
+        return Path(base) / "nova-coding" / digest
+    state = os.environ.get("XDG_STATE_HOME")
+    base = Path(state).expanduser() if state else \
+        Path.home() / ".local" / "state"
+    return base / "nova-coding" / digest
+
+
 class CodingWorkspace:
     """One project directory, jailed.  Construct directly for an existing
     directory, or via :meth:`init`, :meth:`open_existing`,
     :meth:`clone_local`."""
 
-    def __init__(self, root: PathLike) -> None:
+    def __init__(self, root: PathLike,
+                 state_dir: Optional[PathLike] = None) -> None:
         self.root = Path(root).expanduser().resolve()
-        self.state_dir = self.root / STATE_DIR_NAME
+        self.state_dir = (Path(state_dir).expanduser().resolve()
+                          if state_dir is not None
+                          else default_state_dir(self.root))
+        if self.state_dir == self.root or \
+                self.root in self.state_dir.parents:
+            raise CodingError(
+                "coding state dir must be outside the workspace "
+                f"(state={self.state_dir}, root={self.root}); in-workspace "
+                "state is writable by the repo/code being contained")
 
     # -- identity helpers ---------------------------------------------------
     def __repr__(self) -> str:  # pragma: no cover - cosmetic
@@ -196,8 +552,23 @@ class CodingWorkspace:
 
     # -- state dir ------------------------------------------------------------
     def _ensure_state(self) -> Path:
+        if self.state_dir.is_symlink():
+            raise CodingError("coding state dir is a symlink; refused")
         hooks = self.state_dir / "hooks"
+        if hooks.is_symlink():
+            raise CodingError("coding hooks dir is a symlink; refused")
         hooks.mkdir(parents=True, exist_ok=True)
+        if os.name == "posix":
+            for directory in (self.state_dir, hooks):
+                try:
+                    os.chmod(directory, 0o700)
+                except OSError:
+                    pass
+        # Hooks dir must stay empty: anything planted there would be
+        # found by git despite hooksPath pointing at "our" dir.
+        for child in hooks.iterdir():
+            if child.is_file() or child.is_symlink():
+                child.unlink()
         self._exclude_state_from_git()
         return self.state_dir
 
@@ -254,16 +625,50 @@ class CodingWorkspace:
         return (self.root / ".git").exists()
 
     def _run_git(self, cwd: Path, args: Sequence[str], timeout: float,
-                 check: bool) -> dict:
+                 check: bool,
+                 env_extra: Optional[dict] = None) -> dict:
         self._ensure_state()
         hooks = self.state_dir / "hooks"
-        argv = [
-            "git",
-            "-c", f"core.hooksPath={hooks}",
-            "-c", "core.fsmonitor=false",
-            "-c", "core.pager=cat",
-        ] + [str(a) for a in args]
-        env = scrubbed_env({"GIT_CEILING_DIRECTORIES": str(self.root.parent)})
+        flat = [str(a) for a in args]
+        # Caller-supplied global options / helper-exec flags are
+        # refused: neutralisation -c pins must not be overridable by
+        # a later -c in the same argv (last one wins in git).
+        sub = None
+        for arg in flat:
+            if sub is None and not arg.startswith("-"):
+                sub = arg
+                continue
+            if sub is None and arg.startswith("-"):
+                raise CodingError(
+                    f"git global option {arg!r} refused; neutralisation "
+                    "owns global config")
+            name = arg.split("=", 1)[0]
+            if name in ("--upload-pack", "--receive-pack", "--exec") \
+                    or arg.startswith(("ext::", "fd::")):
+                raise CodingError(f"git flag {name} executes a helper")
+        if sub == "config" and not (
+                len(flat) == 3
+                and flat[1] in ("user.name", "user.email")):
+            # Only identity config may be written through here; every
+            # other key is potentially exec-capable (hooksPath,
+            # fsmonitor, filter drivers, ...).
+            raise CodingError(
+                "git config is limited to user.name/user.email through "
+                "CodingWorkspace.git")
+        if sub in ("clone", "fetch", "pull", "ls-remote",
+                   "daemon", "instaweb", "credential"):
+            raise CodingError(
+                f"git {sub} is not available through CodingWorkspace.git")
+        argv = neutralise_git_argv(
+            ["git"] + flat, self.root, hooks_dir=hooks,
+            worktree=cwd if Path(cwd).resolve() in (
+                self.root, self._worktrees_dir().resolve())
+            or self._worktrees_dir().resolve()
+            in Path(cwd).resolve().parents else self.root)
+        extra = {"GIT_CEILING_DIRECTORIES": str(self.root.parent)}
+        if env_extra:
+            extra.update(env_extra)
+        env = scrubbed_env(extra)
         try:
             proc = subprocess.run(
                 argv, cwd=str(cwd), env=env, timeout=timeout,
@@ -288,7 +693,8 @@ class CodingWorkspace:
                 f"(exit {proc.returncode}): {detail[:2000]}")
         return result
 
-    def git(self, *args: Any, timeout: float = 30, check: bool = True) -> dict:
+    def git(self, *args: Any, timeout: float = 30, check: bool = True,
+            env_extra: Optional[dict] = None) -> dict:
         """Run git argv-only inside the root; returns
         ``{exit_code, stdout, stderr}``.  A single list/tuple argument is
         accepted as the argv.  Raises :class:`CodingError` on timeout or
@@ -302,7 +708,8 @@ class CodingWorkspace:
             raise CodingError("git argument contains NUL")
         if not self.root.is_dir():
             raise CodingError(f"workspace root does not exist: {self.root}")
-        return self._run_git(self.root, flat, timeout, check)
+        return self._run_git(self.root, flat, timeout, check,
+                             env_extra=env_extra)
 
     def status_porcelain(self) -> List[str]:
         """``git status --porcelain`` lines, excluding NOVA state."""
@@ -408,14 +815,13 @@ class CodingWorkspace:
         dest.parent.mkdir(parents=True, exist_ok=True)
 
         ws = cls(dest_resolved)
-        # Hooks dir lives in the destination state dir; create the parent
-        # state through a throwaway workspace rooted at dest's parent is
-        # wrong (it would create state there), so build argv directly.
-        hooks = dest_resolved / STATE_DIR_NAME / "hooks"
-        argv = [
-            "git", "-c", f"core.hooksPath={hooks}",
-            "-c", "core.fsmonitor=false",
-            "clone", "--no-hardlinks", "--",
+        ws._ensure_state()
+        hooks = ws.state_dir / "hooks"
+        # Enumerate drivers from the SOURCE repo (its config/attrs are
+        # the hostile input); clone checkout must execute none of it.
+        argv = ["git"] + git_neutralisation_args(
+            src_resolved, hooks_dir=hooks) + [
+            "clone", "--no-hardlinks", "--no-recurse-submodules", "--",
             str(src_resolved), str(dest_resolved),
         ]
         try:
@@ -634,4 +1040,6 @@ class WorkspaceRegistry:
 __all__ = [
     "CodingError", "JailError", "CodingWorkspace", "WorkspaceRegistry",
     "STATE_DIR_NAME", "sanitize_task_id", "scrubbed_env", "is_secret_env",
+    "allowlisted_env", "ENV_ALLOWLIST", "default_state_dir",
+    "git_neutralisation_args", "neutralise_git_argv",
 ]

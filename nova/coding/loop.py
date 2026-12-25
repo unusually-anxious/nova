@@ -33,18 +33,35 @@ effectful step.  Tool executions use deterministic intent ids
 (``job:iteration:step``) so a resumed job re-asking the registry for the
 same step gets the recorded outcome instead of a duplicate effect
 (verify-first recovery, inherited from the v1.1.1 registry).
+
+F-B5 claiming: ``run``/``run_next`` atomically claim the job under a
+lease (owner fencing token + heartbeat task) before any effect, so
+concurrent runners execute exactly once; checkpoint writes are CAS +
+lease-fenced, and a worker that loses its lease stops and cannot
+overwrite its successor.  A stale/unleased active job is reclaimed
+verify-first: tests re-run against the current workspace before any
+further model or edit spend.
+
+F-B6 emergency stop: production wiring passes the shared core/stop DB
+(``core_db_path``); a configured stop DB that is missing or unreadable
+is treated as STOPPED (fail closed), and the stop is checked before
+model spend, verification, and challenge review, as well as at every
+stage/step boundary.  The per-job registry DB stop is honoured too.
 """
 from __future__ import annotations
 
 import asyncio
 import hashlib
+import os
+import uuid
 import sqlite3
 import json
 import time
 from pathlib import Path
 from typing import Any, Optional
 
-from nova.coding.jobs import Job, JobStore
+from nova.coding.jobs import (
+    DEFAULT_LEASE_SECONDS, CheckpointConflict, Job, JobStore, LeaseLost)
 from nova.coding.model_client import (
     BudgetExceededError, JobBudget, ModelOutputError, StructuredModelClient)
 from nova.coding.policy import ApprovalPolicy, EarnedTrustTracker
@@ -187,16 +204,21 @@ def _raw_diff_text(diff: Any) -> str:
     return diff if isinstance(diff, str) else ""
 
 
-def _emergency_stop_engaged(db_path: Path) -> bool:
+def _emergency_stop_engaged(db_path: Path, *, required: bool = False) -> bool:
     """Read-only check of a settings DB's emergency_stop flag.
 
-    Never creates the file; a missing/unreadable DB is not a stop
-    (the registry DB is created by _open_runtime before this runs,
-    and the core DB path is operator-configured when supplied).
+    Fail closed (F-B6): a DB that exists but cannot be read as a
+    settings DB (corrupt, no settings table, unexpected value) counts
+    as STOPPED -- an unreadable stop DB must never silently mean
+    "go".  A missing DB counts as stopped only when ``required``
+    (the operator configured a shared stop DB, so its absence is a
+    wiring failure); the per-job registry DB legitimately does not
+    exist before the first run, so it is checked non-required.
+    Never creates the file.
     """
     try:
         if not db_path.is_file():
-            return False
+            return required
         conn = sqlite3.connect(
             "file:%s?mode=ro" % db_path, uri=True, timeout=2.0)
         try:
@@ -205,9 +227,15 @@ def _emergency_stop_engaged(db_path: Path) -> bool:
             ).fetchone()
         finally:
             conn.close()
-        return bool(row) and row[0] == "1"
-    except Exception:  # noqa: BLE001 -- unreadable != engaged
+    except Exception:  # noqa: BLE001 -- unreadable stop DB = stopped
+        return True
+    if row is None:
+        return False  # settings DB present, stop never engaged
+    if row[0] == "1":
+        return True
+    if row[0] in ("0", "", None):
         return False
+    return True  # unexpected value: fail closed
 
 
 _SYSTEM_PROMPT = (
@@ -241,6 +269,7 @@ class CodingLoop:
                  trust_tracker: Optional[EarnedTrustTracker] = None,
                  verification_enabled: bool = True,
                  challenge_reviewer: Any = None,
+                 challenge_reviewer_factory: Any = None,
                  max_verification_rounds: int = 2,
                  dev_memory: Any = None,
                  lesson_retrieval_enabled: bool = True,
@@ -248,7 +277,9 @@ class CodingLoop:
                  adaptive_router: Any = None,
                  routing_config: Any = None,
                  routing_candidates: Any = None,
-                 core_db_path: str | Path | None = None) -> None:
+                 core_db_path: str | Path | None = None,
+                 lease_seconds: float = DEFAULT_LEASE_SECONDS,
+                 heartbeat_interval: float | None = None) -> None:
         if max_iterations < 1:
             raise ValueError("max_iterations must be >= 1")
         self.store = store
@@ -261,7 +292,17 @@ class CodingLoop:
         # Phase 4: independent verification gates "done" by default;
         # challenge reviewer is injected (it spends model budget).
         self.verification_enabled = bool(verification_enabled)
+        if challenge_reviewer is not None \
+                and challenge_reviewer_factory is not None:
+            raise ValueError(
+                "pass challenge_reviewer or challenge_reviewer_factory, "
+                "not both")
         self.challenge_reviewer = challenge_reviewer
+        # Production wiring (F-B2) injects a per-job factory
+        # ``(job, checkpoint) -> reviewer`` because ChallengeReviewer
+        # is bound to one workspace; a single injected reviewer keeps
+        # the legacy/test behaviour.
+        self.challenge_reviewer_factory = challenge_reviewer_factory
         self.max_verification_rounds = max(0, int(max_verification_rounds))
         # Phase 5: developer memory (separate store) -- planning-time
         # lesson retrieval + post-job retrospective.  Injected; None
@@ -314,6 +355,18 @@ class CodingLoop:
         # the registry DB stop is visible -- callers that have a core
         # DB should pass core_db_path.
         self.core_db_path = Path(core_db_path) if core_db_path else None
+        # F-B5 lease/heartbeat for claimed execution.
+        if (isinstance(lease_seconds, bool)
+                or not isinstance(lease_seconds, (int, float))
+                or lease_seconds <= 0):
+            raise ValueError("lease_seconds must be a positive number")
+        self.lease_seconds = float(lease_seconds)
+        if heartbeat_interval is not None and heartbeat_interval <= 0:
+            raise ValueError("heartbeat_interval must be positive")
+        self.heartbeat_interval = heartbeat_interval
+        self._leases: dict = {}            # job_id -> owner token
+        self._checkpoint_versions: dict = {}
+        self._lease_lost: set = set()
 
     def _sync_routing_versions(self) -> None:
         """Version change resets trust; drift state is per version.
@@ -371,13 +424,46 @@ class CodingLoop:
         self.store.record_event(job_id, "cancel_requested", {})
         return job
 
+    def _new_owner(self) -> str:
+        return "loop-%d-%s" % (os.getpid(), uuid.uuid4().hex)
+
+    def _track_lease(self, job: Job, owner: str) -> None:
+        self._leases[job.id] = owner
+        self._checkpoint_versions[job.id] = job.checkpoint_version
+        self._lease_lost.discard(job.id)
+
+    def _untrack_lease(self, job_id: str) -> None:
+        self._leases.pop(job_id, None)
+        self._checkpoint_versions.pop(job_id, None)
+
     async def approve(self, job_id: str) -> Job:
-        """Operator step-up: approve the pending op, then resume the job."""
+        """Operator step-up: approve the pending op, then resume the job.
+
+        Claims the parked job first (F-B5) so two approvers/runners
+        cannot both resume it; the same owner token carries into
+        ``run``.  Emergency stop is checked before the approval
+        effect and again inside ``run`` before any model spend.
+        """
         job = self.store.get(job_id)
         pending = (job.checkpoint or {}).get("pending_op")
         if job.state != "awaiting_approval" or not pending:
             raise LoopError("job %s is not awaiting approval" % job_id)
+        owner = self._leases.get(job_id) or self._new_owner()
+        claimed = self.store.claim_job(
+            job_id, owner, self.lease_seconds, allow_parked=True)
+        if claimed is None:
+            raise LoopError(
+                "job %s is being executed by another worker" % job_id)
+        self._track_lease(claimed, owner)
+        job = claimed
+        pending = (job.checkpoint or {}).get("pending_op")
+        if job.state != "awaiting_approval" or not pending:
+            self.store.release_lease(job_id, owner)
+            self._untrack_lease(job_id)
+            raise LoopError("job %s is not awaiting approval" % job_id)
         if self._emergency_stopped(job):
+            self.store.release_lease(job_id, owner)
+            self._untrack_lease(job_id)
             raise LoopError("emergency stop active")
         registry, db, _coding = self._open_runtime(job)
         try:
@@ -387,22 +473,44 @@ class CodingLoop:
         checkpoint = dict(job.checkpoint)
         checkpoint["pending_op"] = None
         checkpoint["approved_outcome"] = outcome
-        self.store.update_checkpoint(job_id, checkpoint, merge=False)
+        self._checkpoint(job_id, checkpoint)
         self.store.record_event(job_id, "approval_granted",
                                 {"op_id": pending["op_id"]})
-        # Move out of awaiting_approval so run() can resume.
+        # Move out of awaiting_approval so run() can resume.  The
+        # lease survives this transition (only parked/terminal/
+        # queued moves release it) and run() re-claims as same owner.
         resume_state = pending.get("resume_state", "implementing")
-        self.store.transition(job_id, resume_state)
+        self.store.transition(job_id, resume_state, lease_owner=owner)
         return await self.run(job_id)
 
     async def rollback(self, job_id: str) -> dict:
-        """Undo edits made by the job (operator action, actor=user)."""
+        """Undo edits made by the job (operator action, actor=user).
+
+        A non-terminal job must be claimable first: rolling back
+        under a live worker would interleave edits.  Emergency stop
+        blocks rollback tool execution too.
+        """
         job = self.store.get(job_id)
+        if self._emergency_stopped(job):
+            raise LoopError("emergency stop active")
+        owner = None
+        if job.state not in ("done", "failed", "cancelled"):
+            owner = self._leases.get(job_id) or self._new_owner()
+            claimed = self.store.claim_job(
+                job_id, owner, self.lease_seconds, allow_parked=True)
+            if claimed is None:
+                raise LoopError(
+                    "job %s is being executed by another worker"
+                    % job_id)
+            self._track_lease(claimed, owner)
+            job = claimed
         edits = int((job.checkpoint or {}).get("edits_made", 0))
         registry, db, _coding = self._open_runtime(job)
         undone = 0
         try:
             for i in range(edits):
+                if self._emergency_stopped(job):
+                    raise LoopError("emergency stop active")
                 await registry.execute(
                     "user", "coding_undo", {},
                     intent_id="%s:rollback:%d" % (job_id, i),
@@ -410,6 +518,9 @@ class CodingLoop:
                 undone += 1
         finally:
             db.close()
+            if owner is not None:
+                self.store.release_lease(job_id, owner)
+                self._untrack_lease(job_id)
         self.store.record_event(job_id, "rollback", {"undone": undone})
         return {"job_id": job_id, "undone": undone}
 
@@ -439,7 +550,20 @@ class CodingLoop:
         return registry, db, coding
 
     def _checkpoint(self, job_id: str, checkpoint: dict) -> None:
-        self.store.update_checkpoint(job_id, checkpoint, merge=False)
+        """CAS + lease-fenced checkpoint write (F-B5).
+
+        Raises LoopError("lease lost...") when another worker has
+        reclaimed the job, so the stale worker stops instead of
+        overwriting its successor's checkpoint."""
+        try:
+            updated = self.store.update_checkpoint(
+                job_id, checkpoint, merge=False,
+                expected_version=self._checkpoint_versions.get(job_id),
+                lease_owner=self._leases.get(job_id))
+        except (LeaseLost, CheckpointConflict) as exc:
+            self._lease_lost.add(job_id)
+            raise LoopError("lease lost: %s" % exc) from exc
+        self._checkpoint_versions[job_id] = updated.checkpoint_version
 
     def _event(self, job_id: str, kind: str, detail: Any) -> None:
         try:
@@ -456,10 +580,25 @@ class CodingLoop:
         registry_db = self.state_root / job.id / "registry.db"
         if _emergency_stop_engaged(registry_db):
             return True
-        return bool(self.core_db_path
-                    and _emergency_stop_engaged(self.core_db_path))
+        # Configured shared stop DB: missing/unreadable = stopped.
+        return bool(self.core_db_path and _emergency_stop_engaged(
+            self.core_db_path, required=True))
 
     def _check_limits(self, job: Job, checkpoint: dict) -> Optional[str]:
+        if job.id in self._lease_lost:
+            return "lease lost to another worker"
+        owner = self._leases.get(job.id)
+        if owner is not None:
+            # Effect-point heartbeat: proves ownership before spend
+            # and extends the lease; False means we were reclaimed.
+            try:
+                alive = self.store.heartbeat(
+                    job.id, owner, self.lease_seconds)
+            except Exception:  # noqa: BLE001 -- cannot prove ownership
+                alive = False
+            if not alive:
+                self._lease_lost.add(job.id)
+                return "lease lost to another worker"
         if self._emergency_stopped(job):
             return "emergency stop active"
         if self.store.is_cancel_requested(job.id):
@@ -469,12 +608,64 @@ class CodingLoop:
             return "wall-clock budget exceeded"
         return None
 
+    async def _heartbeat_loop(self, job_id: str, owner: str) -> None:
+        """Renew the lease while ``run`` executes (F-B5).
+
+        Losing the lease (reclaimed after expiry, e.g. this process
+        was suspended) flags the job so the next limit check stops
+        effectful work; CAS checkpoint writes fence the rest."""
+        interval = self.heartbeat_interval or max(
+            0.05, min(self.lease_seconds / 3.0, 30.0))
+        while True:
+            await asyncio.sleep(interval)
+            try:
+                alive = self.store.heartbeat(
+                    job_id, owner, self.lease_seconds)
+            except Exception:  # noqa: BLE001 -- cannot prove ownership
+                alive = False
+            if not alive:
+                self._lease_lost.add(job_id)
+                return
+
+    async def run_next(self) -> Optional[Job]:
+        """Claiming-worker entry point (F-B2/F-B5): atomically claim
+        the oldest queued/stale job and execute it.  Returns None
+        when nothing is claimable.  Exactly one worker wins each
+        job, however many call this concurrently."""
+        owner = self._new_owner()
+        claimed = self.store.claim_next(owner, self.lease_seconds)
+        if claimed is None:
+            return None
+        self._track_lease(claimed, owner)
+        return await self.run(claimed.id)
+
     async def run(self, job_id: str) -> Job:
         job = self.store.get(job_id)
         if job.state in ("done", "failed", "cancelled"):
             return job
-        if job.state == "awaiting_approval":
+        if job.state == "awaiting_approval" \
+                and job_id not in self._leases:
             return job  # operator must approve() first
+        # F-B5: claim before any effect.  Concurrent run() calls for
+        # the same job: exactly one claims, the rest return the job
+        # untouched (the owner executes it).
+        owner = self._leases.get(job_id) or self._new_owner()
+        claimed = self.store.claim_job(
+            job_id, owner, self.lease_seconds,
+            allow_parked=job_id in self._leases)
+        if claimed is None:
+            self._event(job_id, "claim_refused",
+                        {"lease_owner": owner,
+                         "reason": "live lease held by another worker"})
+            return self.store.get(job_id)
+        self._track_lease(claimed, owner)
+        job = claimed
+        if job.state == "awaiting_approval":
+            # Claimed via approve() normally transitions first; a
+            # direct run() on a parked job must not execute it.
+            self.store.release_lease(job_id, owner)
+            self._untrack_lease(job_id)
+            return self.store.get(job_id)
         checkpoint = dict(job.checkpoint or {})
         checkpoint.setdefault("stage", "understanding")
         if checkpoint.get("stage") == "queued":
@@ -484,13 +675,38 @@ class CodingLoop:
         checkpoint.setdefault("failure_signatures", [])
         checkpoint.setdefault("edit_signatures", [])
         checkpoint.setdefault("edits_made", 0)
-        if self._emergency_stopped(job):
-            return self._finish(job, checkpoint, success=False,
-                                error="emergency stop active",
-                                escalate=True)
-        registry, db, coding = self._open_runtime(job)
+        heartbeat = asyncio.create_task(
+            self._heartbeat_loop(job_id, owner))
         try:
-            return await self._run_inner(job, checkpoint, registry, coding)
+            if checkpoint.get("verify_first_recovery"):
+                # Reclaimed interrupted job: re-verify the workspace
+                # (real test run) before any model/edit spend, then
+                # resume the interrupted stage if tests pass.
+                # Deterministic intent ids make re-asked steps
+                # return recorded outcomes instead of re-effecting.
+                checkpoint["verify_first_recovery"] = False
+                stage = checkpoint.get("stage")
+                if int(checkpoint.get("edits_made") or 0) > 0 or stage in (
+                        "implementing", "testing", "verifying",
+                        "debugging", "reporting"):
+                    checkpoint["recovery_resume_stage"] = stage
+                    checkpoint.pop("test_result", None)
+                    checkpoint["stage"] = "testing"
+                self._event(job_id, "verify_first_recovery", {
+                    "resume_stage": checkpoint.get(
+                        "recovery_resume_stage"),
+                    "recovery_count": checkpoint.get("recovery_count")})
+                self._checkpoint(job_id, checkpoint)
+            if self._emergency_stopped(job):
+                return self._finish(job, checkpoint, success=False,
+                                    error="emergency stop active",
+                                    escalate=True)
+            registry, db, coding = self._open_runtime(job)
+            try:
+                return await self._run_inner(
+                    job, checkpoint, registry, coding)
+            finally:
+                db.close()
         except (BudgetExceededError, ModelOutputError) as exc:
             return self._finish(job, checkpoint, success=False,
                                 error="model/budget: %s" % exc,
@@ -507,7 +723,22 @@ class CodingLoop:
                 job, checkpoint, success=False,
                 error="%s: %s" % (type(exc).__name__, exc), escalate=False)
         finally:
-            db.close()
+            heartbeat.cancel()
+            try:
+                await heartbeat
+            except asyncio.CancelledError:
+                pass
+            # Parked/terminal/escalated moves already released the
+            # lease in the store; drop local tracking to match.  A
+            # still-active job keeps its lease until expiry/reclaim
+            # (this worker is done with it either way).
+            try:
+                state = self.store.get(job_id).state
+            except Exception:  # noqa: BLE001
+                state = None
+            if state in ("done", "failed", "cancelled",
+                         "awaiting_approval", "escalated", "queued"):
+                self._untrack_lease(job_id)
 
     def _finish(self, job: Job, checkpoint: dict, *, success: bool,
                 error: Optional[str] = None, escalate: bool = False,
@@ -515,6 +746,13 @@ class CodingLoop:
         current = self.store.get(job.id)
         if current.state in ("done", "failed", "cancelled"):
             return current
+        owner = self._leases.get(job.id)
+        if owner is not None and not self.store.heartbeat(
+                job.id, owner, self.lease_seconds):
+            # Reclaimed by a successor: this stale worker must not
+            # finish (or checkpoint over) a job it no longer owns.
+            self._lease_lost.add(job.id)
+            return self.store.get(job.id)
         if success and self.verification_enabled:
             verdict = checkpoint.get("verification_verdict") or {}
             if verdict.get("verdict") != "pass":
@@ -532,7 +770,6 @@ class CodingLoop:
                          "(exit_code=%r failed=%r)"
                          % (test.get("exit_code"), test.get("failed")))
                 escalate = True
-        self._checkpoint(job.id, checkpoint)
         if escalate and not success:
             target = "escalated"
         elif success:
@@ -542,20 +779,36 @@ class CodingLoop:
         else:
             target = "failed"
         try:
+            self._checkpoint(job.id, checkpoint)
+        except LoopError:
+            return self.store.get(job.id)  # lease lost mid-finish
+        # Retrospective + graded routing outcome run BEFORE the
+        # terminal transition so their checkpoint writes
+        # (postmortem_id, routing_outcome_recorded) persist instead
+        # of bouncing off the terminal-state checkpoint guard.
+        # Neither can change the job outcome (both fail-soft inside).
+        self._retrospective(job, checkpoint, target, result)
+        self._record_routing_outcome(job, checkpoint, target, result)
+        try:
             updated = self.store.transition(
-                job.id, target, result=result, error=error)
+                job.id, target, result=result, error=error,
+                lease_owner=owner)
+        except LeaseLost:
+            return self.store.get(job.id)
         except Exception:
             # From reporting/escalated etc. a direct edge may not exist;
             # route via failed which every active state allows.
-            updated = self.store.transition(
-                job.id, "failed" if target != "done" else "done",
-                result=result, error=error)
+            try:
+                updated = self.store.transition(
+                    job.id, "failed" if target != "done" else "done",
+                    result=result, error=error, lease_owner=owner)
+            except LeaseLost:
+                return self.store.get(job.id)
         self._event(job.id, "job_finished",
                     {"state": updated.state, "error": error})
         self.trust.record_outcome(job.project_id or job.workspace_root,
                                   bool(success and target == "done"))
-        self._retrospective(job, checkpoint, updated.state, result)
-        self._record_routing_outcome(job, checkpoint, updated.state, result)
+        self._untrack_lease(job.id)
         return updated
 
     def _record_routing_outcome(self, job: Job, checkpoint: dict,
@@ -761,11 +1014,19 @@ class CodingLoop:
                 if test.get("exit_code") == 0 \
                         and int(test.get("failed", 0)) == 0 \
                         and int(test.get("errors", 0)) == 0:
-                    checkpoint["stage"] = ("verifying"
-                                           if self.verification_enabled
-                                           else "reporting")
+                    resume = checkpoint.pop("recovery_resume_stage", None)
+                    if resume == "implementing" and checkpoint.get("plan"):
+                        # Verify-first recovery passed: resume the
+                        # interrupted plan (intent ids dedupe steps
+                        # already effected) instead of skipping them.
+                        checkpoint["stage"] = "implementing"
+                    else:
+                        checkpoint["stage"] = ("verifying"
+                                               if self.verification_enabled
+                                               else "reporting")
                     self._checkpoint(job_id, checkpoint)
                     continue
+                checkpoint.pop("recovery_resume_stage", None)
                 if iteration >= self.max_iterations:
                     return self._finish(
                         job, checkpoint, success=False, escalate=True,
@@ -878,7 +1139,11 @@ class CodingLoop:
         if current.state == state:
             return
         try:
-            self.store.transition(job_id, state)
+            self.store.transition(
+                job_id, state, lease_owner=self._leases.get(job_id))
+        except LeaseLost as exc:
+            self._lease_lost.add(job_id)
+            raise LoopError("lease lost: %s" % exc) from exc
         except Exception:
             # Resume paths may re-enter a stage from a neighbouring
             # state; only swallow when already past it.
@@ -1089,6 +1354,12 @@ class CodingLoop:
                 and entry.get("chosen"):
             override_model = entry["chosen"]["model"]
             override_provider = entry["chosen"]["provider"]
+        # F-B6: re-check at the spend point (routing decision above
+        # records but does not spend; a stop engaged meanwhile must
+        # prevent the model call).
+        limit = self._check_limits(job, checkpoint)
+        if limit:
+            raise LoopError(limit)
         try:
             reply = await self.model.call_json(
                 role, messages, validator=validator,
@@ -1115,6 +1386,9 @@ class CodingLoop:
                          f"{exc.__cause__}"[:500]}
             self._event(job.id, "routing_fallback", dict(entry["fallback"]))
             self._checkpoint(job.id, checkpoint)
+            limit = self._check_limits(job, checkpoint)
+            if limit:
+                raise LoopError(limit)
             reply = await self.model.call_json(
                 role, messages, validator=validator)
         plan = validate_plan(reply["data"])
@@ -1178,7 +1452,9 @@ class CodingLoop:
                     "resume_state": "implementing"}
                 checkpoint["stage"] = "implementing"
                 self._checkpoint(job.id, checkpoint)
-                self.store.transition(job.id, "awaiting_approval")
+                self.store.transition(
+                    job.id, "awaiting_approval",
+                    lease_owner=self._leases.get(job.id))
                 self._event(job.id, "awaiting_approval",
                             {"op_id": exc.op_id, "tool": step["tool"]})
                 return "awaiting_approval"
@@ -1219,6 +1495,9 @@ class CodingLoop:
 
     async def _run_tests(self, registry: ToolRegistry, job: Job,
                          checkpoint: dict):
+        limit = self._check_limits(job, checkpoint)
+        if limit:
+            raise LoopError(limit)
         if checkpoint.get("test_result", {}).get("failing") and \
                 str(checkpoint["test_result"]["failing"][0]).startswith(
                     "step:"):
@@ -1239,7 +1518,9 @@ class CodingLoop:
             # Clear any synthetic step failure so resume runs real tests.
             checkpoint.pop("test_result", None)
             self._checkpoint(job.id, checkpoint)
-            self.store.transition(job.id, "awaiting_approval")
+            self.store.transition(
+                    job.id, "awaiting_approval",
+                    lease_owner=self._leases.get(job.id))
             self._event(job.id, "awaiting_approval",
                         {"op_id": exc.op_id, "tool": "coding_test_run"})
             return "awaiting_approval"
@@ -1260,6 +1541,13 @@ class CodingLoop:
         author loop cannot write its own verdict: this method is the
         only path that sets checkpoint['verification_verdict'].
         """
+        # F-B6: check before verification work and (below) again
+        # before challenge model spend.
+        if self._emergency_stopped(job):
+            raise LoopError("emergency stop active")
+        limit = self._check_limits(job, checkpoint)
+        if limit:
+            raise LoopError(limit)
         from nova.coding.verification import IndependentVerifier
         diff_text = ""
         try:
@@ -1286,19 +1574,29 @@ class CodingLoop:
             verdict.setdefault("findings", []).append(
                 {"severity": "medium", "category": "security-review-error",
                  "message": str(exc)[:500]})
-        # Challenge reviewer (injected; spends its own budget).
-        if self.challenge_reviewer is not None \
-                and self._emergency_stopped(job):
+        # Challenge reviewer (injected or per-job factory; spends
+        # its own budget).  Factory failure fails closed below.
+        reviewer = self.challenge_reviewer
+        if reviewer is None and self.challenge_reviewer_factory is not None:
+            try:
+                reviewer = self.challenge_reviewer_factory(job, checkpoint)
+            except Exception as exc:  # noqa: BLE001
+                verdict.setdefault("findings", []).append(
+                    {"severity": "medium", "category": "challenge-error",
+                     "message": "challenge reviewer construction failed: "
+                                "%s" % str(exc)[:500]})
+                if verdict.get("verdict") == "pass":
+                    verdict["verdict"] = "needs_changes"
+        if reviewer is not None and self._emergency_stopped(job):
             verdict.setdefault("findings", []).append(
                 {"severity": "medium", "category": "challenge-skipped",
                  "message": "emergency stop active; challenge review "
                             "not run (no model spend)"})
             if verdict.get("verdict") == "pass":
                 verdict["verdict"] = "needs_changes"
-        elif self.challenge_reviewer is not None:
+        elif reviewer is not None:
             try:
-                report = await self.challenge_reviewer.review(
-                    job.task, diff_text)
+                report = await reviewer.review(job.task, diff_text)
                 verdict["challenge_report"] = {
                     k: report.get(k) for k in
                     ("defects", "unreproduced_claims", "tests_run",

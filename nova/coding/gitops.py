@@ -77,8 +77,8 @@ class GitOps:
         return CodingError(detail)
 
     def _git(self, operation: str, *args: str,
-             check: bool = True) -> Dict[str, Any]:
-        result = self.ws.git(*args, check=False)
+             check: bool = True, env_extra: Any = None) -> Dict[str, Any]:
+        result = self.ws.git(*args, check=False, env_extra=env_extra)
         if check and result.get("exit_code") != 0:
             detail = (result.get("stderr") or result.get("stdout")
                       or "git %s failed" % operation).strip()
@@ -343,11 +343,14 @@ class GitOps:
                 "commit",
                 "could not inspect index: %s"
                 % (staged_check.get("stderr") or "").strip()[:1000])
-        result = self._git(
-            "commit",
-            "-c", "user.name=" + name.strip(),
-            "-c", "user.email=" + email.strip(),
-            "commit", "-m", message)
+        # Identity via env, not -c: caller -c is refused by the
+        # workspace so neutralisation pins cannot be overridden.
+        identity = {"GIT_AUTHOR_NAME": name.strip(),
+                    "GIT_AUTHOR_EMAIL": email.strip(),
+                    "GIT_COMMITTER_NAME": name.strip(),
+                    "GIT_COMMITTER_EMAIL": email.strip()}
+        result = self._git("commit", "commit", "-m", message,
+                           env_extra=identity)
         head = self._git("commit", "rev-parse", "HEAD")
         commit_hash = (head.get("stdout") or "").strip()
         branch = self._current_branch()

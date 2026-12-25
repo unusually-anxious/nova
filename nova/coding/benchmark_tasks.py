@@ -27,6 +27,7 @@ from typing import Any, Optional, Union
 from nova.compute.benchmark import BenchmarkRunner, BenchmarkTask
 from nova.compute.evidence import EvidenceLedger, redact_secrets
 from nova.coding.tools import CodingTools
+from nova.coding.workspace import neutralise_git_argv, scrubbed_env
 
 # --------------------------------------------------------------------------
 # Fixture task specs
@@ -141,8 +142,9 @@ def _init_git(root: Path) -> None:
     if not git:
         return
     try:
-        subprocess.run([git, "init", "-q", str(root)],
-                       check=False, timeout=15,
+        subprocess.run(neutralise_git_argv(
+                           [git, "init", "-q", str(root)], root),
+                       check=False, timeout=15, env=scrubbed_env(),
                        stdout=subprocess.DEVNULL,
                        stderr=subprocess.DEVNULL)
     except (OSError, subprocess.SubprocessError):

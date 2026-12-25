@@ -34,6 +34,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional, Union
 
+from nova.coding.workspace import neutralise_git_argv, scrubbed_env
+
 __all__ = [
     "Phase3Benchmark",
     "PHASE3_BENCHMARKS",
@@ -448,7 +450,9 @@ def _git(root: Path, *args: str) -> bool:
         return False
     try:
         result = subprocess.run(
-            [git, "-C", str(root)] + list(args),
+            neutralise_git_argv([git] + list(args), root,
+                                worktree=root),
+            cwd=str(root), env=scrubbed_env(),
             check=False, timeout=30,
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     except (OSError, subprocess.SubprocessError):

@@ -152,7 +152,17 @@ class CostEstimate:
 
 @dataclass(frozen=True)
 class ApprovalRecord:
-    """Kai approval for a billable/destructive action (blueprint 4.7.4)."""
+    """Kai approval for a billable/destructive action (blueprint 4.7.4).
+
+    Exact-bound + signed (v1.3 A7): ``params_hash`` is the canonical
+    hash of the exact parameters, ``workspace_id`` the backend/
+    workspace it authorises, ``max_cost_high`` the ceiling, and
+    ``signature`` an HMAC by the local approver key (0600 file, see
+    nova.approval_binding) over all of it.  Unsigned records, or
+    records whose approver string was typed by the caller, are
+    forgery and are rejected by validate_approval.  Mint records via
+    nova.compute.budgets.mint_approval_record, never by hand.
+    """
     approval_id: str
     action: str
     approver: str
@@ -160,23 +170,31 @@ class ApprovalRecord:
     max_cost_high: float | None = None
     max_runtime_seconds: int | None = None
     spec_hash: str = ""
+    workspace_id: str = ""
+    params_hash: str = ""
+    signature: str = ""
     # Single-use marking: set when the approval authorises an action.
     # Excluded from equality/repr; mutated via object.__setattr__
     # because the record is otherwise frozen.
     consumed_at: str | None = field(default=None, compare=False,
                                     repr=False)
 
-    def to_dict(self) -> dict:
+    def signed_payload(self) -> dict:
+        """Canonical payload covered by ``signature``."""
         return {"approval_id": self.approval_id, "action": self.action,
                 "approver": self.approver, "expires_at": self.expires_at,
                 "max_cost_high": self.max_cost_high,
                 "max_runtime_seconds": self.max_runtime_seconds,
                 "spec_hash": self.spec_hash,
+                "workspace_id": self.workspace_id,
+                "params_hash": self.params_hash}
+
+    def to_dict(self) -> dict:
+        return {**self.signed_payload(), "signature": self.signature,
                 "consumed_at": self.consumed_at}
 
 
 def spec_hash(spec: Any) -> str:
-    import hashlib
-    import json
-    blob = json.dumps(spec, sort_keys=True, default=str).encode("utf-8")
-    return hashlib.sha256(blob).hexdigest()
+    """Canonical hash of a spec/params dict (exact binding, A7)."""
+    from nova.approval_binding import canonical_params_hash
+    return canonical_params_hash(spec)

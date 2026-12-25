@@ -7,11 +7,12 @@ network access.  Runs record evidence; a non-zero exit also appends a
 hypothesis-class :class:`FailureRecord` (diagnosis is a placeholder
 until evidence proves a root cause -- blueprint 9.1).
 
-``run_declared`` is a classification gate, not a sandbox: only
-allowlisted programs, no shell metacharacters in ``argv[0]``, no
-env-assignment tricks, no inline-code flags (``python -c`` /
-``node -e``), and no git subcommands that would bypass GitOps guards
-(push/config/clean/reset/checkout/switch/restore).
+``run_declared`` is a classification GATE, NOT A SANDBOX: it uses the
+single shared classifier (nova.command_classifier, identical to the
+compute agent's proc.exec gate -- make/npm/npx/node denied outright,
+inline code / installer modules / git -c denied in every spelling).
+An allowed declared command still runs workspace code as the host
+user; only a VM tier contains it.
 """
 from __future__ import annotations
 
@@ -27,16 +28,10 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
-from nova.coding.workspace import CodingError, is_secret_env
+from nova.coding.workspace import (CodingError, allowlisted_env,
+                                   neutralise_git_argv, scrubbed_env)
+from nova.command_classifier import ALLOWED_PROGRAMS, classify_declared
 from nova.compute.evidence import FailureRecord
-
-ALLOWED_PROGRAMS = frozenset({
-    "python", "python3", "pytest", "ruff", "flake8", "mypy",
-    "node", "npm", "npx", "git", "make",
-})
-_GIT_FORBIDDEN = frozenset({
-    "push", "config", "clean", "reset", "checkout", "switch", "restore",
-})
 _EXCERPT_CAP = 8000
 _MAX_COMPILE_FILES = 2000
 _SKIP_DIRS = frozenset({
@@ -46,14 +41,12 @@ _SKIP_DIRS = frozenset({
 
 
 def _scrubbed_env() -> Dict[str, str]:
-    env = {}
-    for key, value in os.environ.items():
-        if is_secret_env(key, value):
-            continue
-        env[key] = value
-    env["GIT_TERMINAL_PROMPT"] = "0"
+    """Allowlisted child env (F-C3): sentinel/model keys in the parent
+    environment never reach a runner subprocess."""
+    env = scrubbed_env()
     env["PIP_DISABLE_PIP_VERSION_CHECK"] = "1"
     env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env["PYTHONNOUSERSITE"] = "1"
     return env
 
 
@@ -119,6 +112,13 @@ class Runners:
         On timeout the whole process group is killed.
         """
         argv = [str(a) for a in argv]
+        if argv and os.path.basename(argv[0]).lower() in ("git", "git.exe"):
+            # Hostile-repo neutralisation everywhere git runs (A4),
+            # even if a caller bypassed run_declared classification.
+            argv = neutralise_git_argv(
+                argv, self.ws.root,
+                hooks_dir=Path(self.ws.state_dir) / "hooks",
+                worktree=self.ws.root)
         start = time.monotonic()
         proc = subprocess.Popen(
             argv, cwd=str(cwd or self.ws.root), env=_scrubbed_env(),
@@ -297,108 +297,8 @@ class Runners:
         return result
 
     # ------------------------------------------------------------------
-    # declared commands
+    # declared commands (shared classifier; gate, not sandbox)
     # ------------------------------------------------------------------
-    # Modules that install code / bootstrap package managers: running
-    # them via ``python -m`` bypasses the deps_install gate.
-    _PYTHON_FORBIDDEN_MODULES = frozenset({
-        "pip", "ensurepip", "venv", "virtualenv", "zipapp", "compileall",
-        "http.server", "webbrowser", "antigravity",
-    })
-
-    def _check_python_argv(self, operation: str, args: List[str]) -> None:
-        """Refuse inline code / installer modules in any spelling.
-
-        ``-c<code>``, ``-c code``, combined short flags (``-Ic``),
-        ``-m pip`` / ``-mpip`` / ``-m ensurepip`` etc.  Scanning stops
-        at the script path / ``-m`` module / ``--``: later args belong
-        to the script, not the interpreter.
-        """
-        i = 0
-        while i < len(args):
-            arg = args[i]
-            if arg == "--":
-                return
-            if not arg.startswith("-") or arg == "-":
-                return  # script path; rest is script argv
-            if arg.startswith("--"):
-                return  # long interpreter flags take no inline code here
-            # Short-flag cluster, e.g. -I, -u, -Bc<code>, -mpip.
-            cluster = arg[1:]
-            j = 0
-            while j < len(cluster):
-                flag = cluster[j]
-                if flag == "c":
-                    raise self._fail(
-                        operation, "python -c inline code is not allowed")
-                if flag == "m":
-                    module = cluster[j + 1:]
-                    if not module and i + 1 < len(args):
-                        module = args[i + 1]
-                    root = module.split(".")[0]
-                    if root in self._PYTHON_FORBIDDEN_MODULES \
-                            or module in self._PYTHON_FORBIDDEN_MODULES:
-                        raise self._fail(
-                            operation,
-                            "python -m %s must go through the dependency "
-                            "gate, not run_declared" % module)
-                    return  # module argv follows; not interpreter flags
-                if flag in "WX":
-                    j = len(cluster)  # -W/-X consume the rest/next arg
-                    break
-                j += 1
-            i += 1
-
-    # git global options that redirect git or inject config: refused
-    # outright in declared commands (the jail owns repo location).
-    _GIT_GLOBAL_REFUSED = (
-        "-c", "--config-env", "--git-dir", "--work-tree", "-C",
-        "--exec-path", "--namespace", "--super-prefix",
-    )
-    _GIT_GLOBAL_VALUE_OPTS = frozenset({
-        "--git-dir", "--work-tree", "--namespace", "--exec-path",
-        "--super-prefix", "--config-env", "-C", "-c",
-    })
-    _GIT_GLOBAL_FLAGS = frozenset({
-        "-p", "--paginate", "-P", "--no-pager", "--bare",
-        "--literal-pathspecs", "--glob-pathspecs", "--noglob-pathspecs",
-        "--icase-pathspecs", "--no-optional-locks", "--no-replace-objects",
-        "-v", "--version", "-h", "--help", "--html-path", "--man-path",
-        "--info-path",
-    })
-
-    def _git_subcommand(self, operation: str,
-                        args: List[str]) -> Optional[str]:
-        """Real git subcommand after parsing global options.
-
-        ``git -c k=v clean`` must classify as ``clean`` (and ``-c``
-        config injection is refused regardless); value-taking global
-        options must not be mistaken for the subcommand.
-        """
-        i = 0
-        while i < len(args):
-            arg = args[i]
-            if not arg.startswith("-"):
-                return arg
-            name = arg.split("=", 1)[0]
-            if name in self._GIT_GLOBAL_REFUSED or \
-                    (arg.startswith("-c") and len(arg) > 2) or \
-                    (arg.startswith("-C") and len(arg) > 2):
-                raise self._fail(
-                    operation,
-                    "git global option %s is not allowed in run_declared "
-                    "(config injection / jail redirection)" % name)
-            if name in self._GIT_GLOBAL_VALUE_OPTS:
-                i += 1 if "=" in arg else 2
-                continue
-            if name in self._GIT_GLOBAL_FLAGS:
-                i += 1
-                continue
-            raise self._fail(
-                operation,
-                "unrecognised git global option %r in run_declared" % arg)
-        return None
-
     def run_declared(self, argv: Sequence[str], timeout: float = 120,
                      cwd: Optional[str] = None) -> Dict[str, Any]:
         operation = "run_declared"
@@ -408,39 +308,22 @@ class Runners:
                              "argv must be a non-empty list of strings",
                              context=repr(argv)[:500])
         argv = list(argv)
-        program = argv[0]
-        if re.search(r"[;&|<>$`\\\n\r*?~(){}!#]", program) \
-                or "/" in program or "=" in program:
+        result_cls = classify_declared(argv)
+        if result_cls.violation is not None:
             raise self._fail(
                 operation,
-                "rejected program with shell metacharacters/path/assignment: %r"
-                % (program,))
-        if program not in ALLOWED_PROGRAMS:
+                "declared-command gate (not a sandbox) refused %r: %s"
+                % (argv[0], result_cls.violation))
+        if result_cls.category in ("network", "sensitive", None):
+            # Identical classifier, stricter local policy: runners
+            # have no egress allowlist, so network programs that the
+            # agent may run under its allowlist are denied here.
             raise self._fail(
                 operation,
-                "program %r is not in the allowlist %s"
-                % (program, sorted(ALLOWED_PROGRAMS)))
-        if len(argv) > 1 and program in ("python", "python3", "node") \
-                and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", argv[1]):
-            # A leading assignment token signals shell-env tricks in
-            # declared commands (real env assignment needs a shell).
-            raise self._fail(
-                operation,
-                "rejected env-assignment style argument: %r" % (argv[1],))
-        if program in ("python", "python3"):
-            self._check_python_argv(operation, argv[1:])
-        if program == "node" and any(
-                a == "-e" or a == "--eval" or a.startswith("--eval=")
-                or (a.startswith("-e") and len(a) > 2)
-                for a in argv[1:]):
-            raise self._fail(operation, "node -e inline code is not allowed")
-        if program == "git":
-            subcommand = self._git_subcommand(operation, argv[1:])
-            if subcommand in _GIT_FORBIDDEN:
-                raise self._fail(
-                    operation,
-                    "git %s must go through GitOps, not run_declared"
-                    % subcommand)
+                "program %r category %r is not runnable via run_declared "
+                "(no egress allowlist in runners)"
+                % (result_cls.program, result_cls.category))
+        program = result_cls.program
         run_cwd = Path(self.ws.root)
         if cwd is not None:
             rel = self._jailed_rel(cwd, operation, must_exist=True)
@@ -459,6 +342,8 @@ class Runners:
             resolved_argv = [found] + argv[1:]
         run = self._run(resolved_argv, timeout=timeout, cwd=run_cwd)
         result = {"kind": "command", "argv": argv,
+                  "category": result_cls.category,
+                  "gate_not_sandbox": True,
                   "exit_code": run.get("exit_code"),
                   "stdout_excerpt": (run.get("stdout") or "")[-_EXCERPT_CAP:],
                   "stderr_excerpt": (run.get("stderr") or "")[-_EXCERPT_CAP:]}

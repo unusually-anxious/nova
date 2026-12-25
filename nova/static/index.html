@@ -451,15 +451,23 @@ async function api(path, method, body, stepupNonce) {
 }
 
 /* Step-up: masked dialog; the nonce is bound server-side to this exact
-   method + resource and to this session (M1). */
+   method + resource + canonical params + workspace + ceiling and to
+   this session (M1/A7).  Approval for one parameter set never
+   authorises another. */
 let stepupResolve = null;
 let stepupReject = null;
 let stepupMethod = "";
 let stepupResource = "";
+let stepupParams = {};
+let stepupWorkspace = "default";
+let stepupCeiling = null;
 
-function requireStepup(method, resource) {
+function requireStepup(method, resource, params, workspaceId, ceiling) {
   stepupMethod = method;
   stepupResource = resource;
+  stepupParams = params || {};
+  stepupWorkspace = workspaceId || "default";
+  stepupCeiling = (ceiling === undefined ? null : ceiling);
   $("stepup-action").textContent = method + " " + resource;
   $("stepup-error").textContent = "";
   $("stepup-token").value = "";
@@ -478,7 +486,9 @@ async function confirmStepup() {
   const token = $("stepup-token").value;
   try {
     const out = await api("/api/security/stepup", "POST",
-      { token: token, method: stepupMethod, resource: stepupResource });
+      { token: token, method: stepupMethod, resource: stepupResource,
+        params: stepupParams, workspace_id: stepupWorkspace,
+        ceiling: stepupCeiling });
     closeStepup();
     if (stepupResolve) stepupResolve(out.nonce);
   } catch (e) {
@@ -490,8 +500,13 @@ function cancelStepup() {
   closeStepup();
   if (stepupReject) stepupReject(new Error("cancelled"));
 }
-async function sensitiveApi(path, method, body) {
-  const nonce = await requireStepup(method, path);
+async function sensitiveApi(path, method, body, paramsOverride) {
+  const params = paramsOverride || body || {};
+  const workspaceId = (body && body.workspace_root) || "default";
+  let ceiling = null;
+  if (body && body.autonomy_level !== undefined) ceiling = body.autonomy_level;
+  if (body && body.timeout_seconds !== undefined) ceiling = body.timeout_seconds;
+  const nonce = await requireStepup(method, path, params, workspaceId, ceiling);
   return api(path, method, body, nonce);
 }
 function reportError(e) { if (e.message !== "cancelled") toast(e.message, true); }
@@ -1462,7 +1477,8 @@ async function loadDevProposals() {
         const decide = (label, approve) => button(label, async () => {
           try {
             await sensitiveApi("/api/dev/explorer/proposals/" +
-              encodeURIComponent(p.id) + "/decide?approve=" + approve, "POST");
+              encodeURIComponent(p.id) + "/decide?approve=" + approve,
+              "POST", undefined, { approve: approve === "true" });
             loadDev();
           } catch (e) { reportError(e); }
         });

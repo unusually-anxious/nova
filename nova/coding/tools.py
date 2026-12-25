@@ -621,9 +621,9 @@ class CodingTools:
         if state_root is not None:
             self.state_dir = Path(state_root)
         else:
-            default_state = getattr(self.workspace, "state_dir", None)
-            self.state_dir = (Path(default_state) if default_state
-                              else self.root / ".nova-coding-state")
+            # Default state is the workspace's external state dir
+            # (A4); never a directory inside the workspace.
+            self.state_dir = Path(self.workspace.state_dir)
         self.state_root = self.state_dir
         self.state_dir.mkdir(parents=True, exist_ok=True)
         self.ledger = EvidenceLedger(self.state_dir / "evidence.jsonl")

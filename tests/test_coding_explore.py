@@ -426,7 +426,8 @@ def test_git_env_scrubbed_and_hooks_disabled(repo, monkeypatch):
     env = captured["kwargs"]["env"]
     assert "MY_API_KEY" not in env
     assert "SERVICE_TOKEN" not in env
-    assert env["KEEP_ME"] == "kept"
+    # WS2 F-C3: allowlist env -- unknown vars do not pass.
+    assert "KEEP_ME" not in env
     assert env["GIT_CONFIG_NOSYSTEM"] == "1"
     assert captured["kwargs"].get("shell") in (None, False)
     assert captured["kwargs"]["cwd"] == str(repo.root)

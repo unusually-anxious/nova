@@ -8,9 +8,11 @@ hello handshake (token compared with hmac.compare_digest), then each request
 carries a session-monotonic ``seq`` (replay rejected), mutating methods carry
 an idempotency key, a session grant scopes method classes / workspaces /
 quota ceiling / expiry, and sensitive methods additionally need a single-use,
-expiring, method-scoped approval token.  Approval tokens are HMAC-signed
-payloads so the Agent can verify them without deciding approval itself; the
-used-nonce set enforces single-use.
+expiring approval token bound to the EXACT canonical parameters,
+workspace and ceiling it was minted for (v1.3 A7: approval for A must
+never execute B; unbound tokens are rejected).  Approval tokens are
+HMAC-signed payloads so the Agent can verify them without deciding
+approval itself; the used-nonce set enforces single-use.
 """
 from __future__ import annotations
 
@@ -24,6 +26,10 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from typing import Any, Optional
+
+from nova.approval_binding import (ApprovalBindingError,
+                                   canonical_params_hash, validate_ceiling,
+                                   validate_workspace_id)
 
 from .types import PROTOCOL_NAME, PROTOCOL_VERSION, ComputeError
 
@@ -332,22 +338,43 @@ def _b64decode(text: str) -> bytes:
     return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
 
 
-def mint_approval_token(secret: str, method: str, ttl_seconds: float = 300,
+def mint_approval_token(secret: str, method: str, params: dict,
+                        workspace_id: str = "default",
+                        ceiling: Optional[float] = None,
+                        approver: str = "kai",
+                        ttl_seconds: float = 300,
                         job_id: Optional[str] = None,
                         now: Optional[float] = None) -> str:
     """Core-side minting (after Kai approval).  Agent only verifies.
 
-    ``secret`` MUST be an approval key distinct from the session
-    token: whoever holds only the session token must not be able to
-    mint approvals for themselves.
+    The token binds method + canonical params hash + workspace +
+    ceiling + approver + job + expiry (A7).  ``params`` is required:
+    there is no unbound approval.  ``secret`` MUST be an approval key
+    distinct from the session token: whoever holds only the session
+    token must not be able to mint approvals for themselves.
+    ``ceiling`` caps the caller-supplied actual value at check time
+    (cost estimate for billable ops, deadline_ms for proc/shell exec).
     """
     if not secret:
         raise ComputeError(
             "APPROVAL_REQUIRED",
             "no approval secret configured; approval-gated operations "
             "are denied (fail closed)")
+    if not isinstance(params, dict):
+        raise ComputeError("APPROVAL_REQUIRED",
+                           "approval params must be a dict (exact binding)")
+    if not isinstance(approver, str) or not approver.strip():
+        raise ComputeError("APPROVAL_REQUIRED", "approver is required")
+    try:
+        bound_hash = canonical_params_hash(params)
+        workspace_id = validate_workspace_id(workspace_id)
+        ceiling = validate_ceiling(ceiling)
+    except ApprovalBindingError as exc:
+        raise ComputeError("APPROVAL_REQUIRED", str(exc)) from None
     now = time.time() if now is None else now
-    payload = {"method": method, "job_id": job_id,
+    payload = {"v": 2, "method": method, "job_id": job_id,
+               "params_hash": bound_hash, "workspace_id": workspace_id,
+               "ceiling": ceiling, "approver": approver.strip(),
                "exp": now + ttl_seconds, "nonce": secrets.token_hex(16)}
     body = _b64encode(json.dumps(payload, sort_keys=True).encode("utf-8"))
     sig = hmac.new(secret.encode("utf-8"), body.encode("ascii"),
@@ -466,8 +493,18 @@ class SessionGuard:
     # -- approval ---------------------------------------------------------
     def check_approval(self, method: str, token: Optional[str],
                        job_id: Optional[str] = None,
-                       now: Optional[float] = None) -> None:
-        """Verify + consume a single-use approval token for ``method``."""
+                       now: Optional[float] = None,
+                       params: Optional[dict] = None,
+                       workspace_id: Optional[str] = None,
+                       ceiling_value: Optional[float] = None) -> None:
+        """Verify + consume a single-use exact-bound approval token.
+
+        Fail closed on: missing/unbound (pre-A7) tokens, bad signature
+        (forgery), method/job/workspace mismatch, params hash mismatch
+        (cross-parameter use), ceiling exceeded or unverifiable, expiry,
+        and replay.  The nonce is consumed only on success, so a
+        cross-parameter attempt does not burn the legitimate token.
+        """
         if not self._approval_secret:
             raise ComputeError(
                 "APPROVAL_REQUIRED",
@@ -476,6 +513,11 @@ class SessionGuard:
         if not token:
             raise ComputeError("APPROVAL_REQUIRED",
                                f"{method} requires an approval token")
+        if params is None or workspace_id is None:
+            raise ComputeError(
+                "APPROVAL_REQUIRED",
+                "approval check requires exact params + workspace "
+                "(unbound approval checks are refused)")
         now = time.time() if now is None else now
         try:
             body, sig = token.rsplit(".", 1)
@@ -487,17 +529,54 @@ class SessionGuard:
             payload = json.loads(_b64decode(body).decode("utf-8"))
         except Exception:
             raise ComputeError("APPROVAL_REQUIRED",
-                               "invalid approval token")
+                               "invalid approval token (forgery rejected)")
+        if not isinstance(payload, dict) or payload.get("v") != 2 \
+                or not payload.get("params_hash") \
+                or not payload.get("workspace_id") \
+                or not payload.get("approver"):
+            raise ComputeError(
+                "APPROVAL_REQUIRED",
+                "approval token is not exact-bound (params/workspace/"
+                "approver missing); refused")
         if payload.get("method") != method:
             raise ComputeError(
                 "APPROVAL_REQUIRED",
                 f"approval token scoped to {payload.get('method')!r}, "
                 f"not {method!r}")
-        # Job-scoped approval: omitting job_id does not bypass scope.
         if payload.get("job_id") is not None \
                 and payload["job_id"] != job_id:
             raise ComputeError("APPROVAL_REQUIRED",
                                "approval token scoped to another job")
+        if payload["workspace_id"] != workspace_id:
+            raise ComputeError(
+                "APPROVAL_REQUIRED",
+                "approval token bound to another workspace")
+        try:
+            actual_hash = canonical_params_hash(params)
+        except ApprovalBindingError as exc:
+            raise ComputeError("APPROVAL_REQUIRED", str(exc)) from None
+        if not hmac.compare_digest(actual_hash, payload["params_hash"]):
+            raise ComputeError(
+                "APPROVAL_REQUIRED",
+                "approval token bound to different parameters "
+                "(cross-parameter use refused)")
+        ceiling = payload.get("ceiling")
+        if ceiling is not None:
+            if ceiling_value is None:
+                raise ComputeError(
+                    "APPROVAL_REQUIRED",
+                    "approval has a ceiling but no actual value was "
+                    "supplied to check it against")
+            try:
+                ceiling = validate_ceiling(ceiling)
+                actual = validate_ceiling(ceiling_value, "ceiling_value")
+            except ApprovalBindingError as exc:
+                raise ComputeError("APPROVAL_REQUIRED", str(exc)) from None
+            if actual is not None and ceiling is not None \
+                    and actual > ceiling:
+                raise ComputeError(
+                    "APPROVAL_REQUIRED",
+                    f"actual {actual} exceeds approved ceiling {ceiling}")
         if now > float(payload.get("exp", 0)):
             raise ComputeError("APPROVAL_EXPIRED", "approval token expired")
         nonce = payload.get("nonce")
@@ -507,11 +586,16 @@ class SessionGuard:
                                    "approval token already used (single-use)")
             self._used_approval_nonces.add(nonce)
 
-    def require_approval_if_sensitive(self, method: str,
-                                      token: Optional[str],
-                                      job_id: Optional[str] = None) -> None:
+    def require_approval_if_sensitive(
+            self, method: str, token: Optional[str],
+            job_id: Optional[str] = None,
+            params: Optional[dict] = None,
+            workspace_id: Optional[str] = None,
+            ceiling_value: Optional[float] = None) -> None:
         if method_info(method).sensitive:
-            self.check_approval(method, token, job_id=job_id)
+            self.check_approval(method, token, job_id=job_id,
+                                params=params, workspace_id=workspace_id,
+                                ceiling_value=ceiling_value)
 
 
 # --------------------------------------------------------------------------

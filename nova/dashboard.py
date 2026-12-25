@@ -9,9 +9,11 @@ Security model (v1.1):
   and token verification (PBKDF2) runs off the event loop under a
   concurrency cap.
 - Every mutation routes through AuthorizationService.check(). Sensitive
-  changes additionally require a step-up nonce bound to
-  (session, method, resource), single-use, short-lived, capped per session,
-  and cleared on logout / emergency stop (M1, M2).
+  changes additionally require a step-up nonce bound to (session,
+  method, resource, exact canonical params hash, workspace, ceiling)
+  -- approval for one parameter set never authorises another (A7) --
+  single-use, short-lived, capped per session, and cleared on logout /
+  emergency stop (M1, M2).
 - TrustedHost + Origin/Referer checks, security headers, a request body
   size cap, and no unauthenticated docs/OpenAPI (M7, M12). /api/health does
   not instantiate the core.
@@ -42,6 +44,9 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sse_starlette.sse import EventSourceResponse
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
+from nova.approval_binding import (ApprovalBindingError,
+                                   canonical_params_hash, validate_ceiling,
+                                   validate_workspace_id)
 from nova.config import AgentConfig
 from nova.core.agent_core import AgentCore
 
@@ -157,7 +162,7 @@ def _normalize_resource(resource: str) -> str:
     Accepts '/api/settings', 'api/settings' or 'settings' interchangeably so
     the frontend can bind a nonce to the exact API path it is about to call.
     """
-    text = str(resource or "").strip().strip("/")
+    text = str(resource or "").strip().split("?", 1)[0].strip("/")
     if text.startswith("api/"):
         text = text[4:]
     return text.strip("/")
@@ -238,7 +243,25 @@ class AuthorizationService:
         for nonce in expired:
             del self._stepup[nonce]
 
-    def grant_stepup(self, session_hash: str, method: str, resource: str) -> dict:
+    def grant_stepup(self, session_hash: str, method: str, resource: str,
+                     params: dict | None = None,
+                     workspace_id: str = "default",
+                     ceiling: float | None = None) -> dict:
+        """Mint a step-up nonce bound to exact params/workspace/ceiling.
+
+        ``params`` is required ({} for bodyless actions): there is no
+        unbound step-up (A7).
+        """
+        if not isinstance(params, dict):
+            raise HTTPException(
+                400, "step-up requires exact params ({} if bodyless); "
+                     "unbound step-up is refused")
+        try:
+            params_hash = canonical_params_hash(params)
+            workspace_id = validate_workspace_id(workspace_id)
+            ceiling = validate_ceiling(ceiling)
+        except ApprovalBindingError as exc:
+            raise HTTPException(400, str(exc)) from None
         self._prune_stepups()
         mine = [n for n, rec in self._stepup.items()
                 if rec["session_hash"] == session_hash]
@@ -251,20 +274,48 @@ class AuthorizationService:
             "session_hash": session_hash,
             "method": method.upper(),
             "resource": _normalize_resource(resource),
+            "params_hash": params_hash,
+            "workspace_id": workspace_id,
+            "ceiling": ceiling,
             "expires": _utcnow() + STEPUP_TTL_S,
         }
         return {"nonce": nonce, "expires_in_s": STEPUP_TTL_S,
                 "method": method.upper(),
-                "resource": _normalize_resource(resource)}
+                "resource": _normalize_resource(resource),
+                "params_hash": params_hash, "workspace_id": workspace_id,
+                "ceiling": ceiling}
 
     def consume_stepup(self, nonce: str | None, session_hash: str,
-                       method: str, resource: str) -> bool:
-        """Single-use and bound to (session, method, resource)."""
-        if not nonce:
+                       method: str, resource: str,
+                       params: dict | None = None,
+                       workspace_id: str = "default",
+                       ceiling_value: float | None = None) -> bool:
+        """Single-use, bound to session/method/resource/params/
+        workspace/ceiling.  Cross-parameter use is rejected."""
+        if not nonce or not isinstance(params, dict):
             return False
         record = self._stepup.pop(nonce, None)  # single-use even if invalid
         if record is None or record["expires"] < _utcnow():
             return False
+        try:
+            params_hash = canonical_params_hash(params)
+            workspace_id = validate_workspace_id(workspace_id)
+        except ApprovalBindingError:
+            return False
+        if record.get("params_hash") != params_hash:
+            return False
+        if record.get("workspace_id") != workspace_id:
+            return False
+        ceiling = record.get("ceiling")
+        if ceiling is not None:
+            if ceiling_value is None:
+                return False
+            try:
+                actual = validate_ceiling(ceiling_value, "ceiling_value")
+            except ApprovalBindingError:
+                return False
+            if actual is None or actual > ceiling:
+                return False
         return (
             record["session_hash"] == session_hash
             and record["method"] == method.upper()
@@ -282,7 +333,13 @@ class AuthorizationService:
 
     def check(self, method: str, resource: str, actor: dict,
               stepup_nonce: str | None = None, *,
-              force_sensitive: bool = False) -> None:
+              force_sensitive: bool = False,
+              params: dict | None = None,
+              workspace_id: str = "default",
+              ceiling_value: float | None = None) -> None:
+        """Sensitive checks require ``params`` = the exact request
+        parameters (body fields as sent, {} if bodyless).  A handler
+        that forgets params fails closed, never silently unbound."""
         level = self.classify(method, resource)
         if force_sensitive and level != "read":
             level = "sensitive"
@@ -290,12 +347,15 @@ class AuthorizationService:
             return
         if level == "sensitive":
             if not self.consume_stepup(
-                stepup_nonce, actor.get("session_hash", ""), method, resource
+                stepup_nonce, actor.get("session_hash", ""), method,
+                resource, params=params, workspace_id=workspace_id,
+                ceiling_value=ceiling_value
             ):
                 raise HTTPException(
                     status_code=403,
-                    detail="This change requires fresh authentication. "
-                           "Re-enter your dashboard token first (step-up).",
+                    detail="This change requires fresh authentication "
+                           "bound to these exact parameters. Re-enter "
+                           "your dashboard token first (step-up).",
                 )
         self.audit(actor.get("session_hash", "?"),
                    f"{method.upper()} {_normalize_resource(resource)}", "authorized")
@@ -309,6 +369,17 @@ class AuthorizationService:
 
 def _stepup(request: Request) -> str | None:
     return request.headers.get("x-nova-stepup")
+
+
+def _params(body) -> dict:
+    """Exact request parameters as sent (for step-up binding, A7).
+
+    exclude_unset: fields the client omitted (defaults) are not part
+    of the approved parameter set, matching what the UI binds.
+    """
+    if body is None:
+        return {}
+    return body.model_dump(exclude_unset=True)
 
 
 def _source(request: Request) -> str:
@@ -670,6 +741,11 @@ class StepupBody(BaseModel):
     token: str = Field(min_length=1, max_length=512)
     method: str = Field(min_length=1, max_length=10)
     resource: str = Field(min_length=1, max_length=500)
+    # Exact-parameter binding (A7): required, {} for bodyless actions.
+    params: dict
+    workspace_id: str = Field(default="default", min_length=1,
+                              max_length=512)
+    ceiling: float | None = Field(default=None, ge=0)
 
     @field_validator("method")
     @classmethod
@@ -966,7 +1042,10 @@ def create_app() -> FastAPI:
         resource = _normalize_resource(body.resource)
         state.auth.audit(actor["session_hash"], "stepup_granted",
                          f"{body.method} {resource}")
-        return state.auth.grant_stepup(actor["session_hash"], body.method, resource)
+        return state.auth.grant_stepup(
+            actor["session_hash"], body.method, resource,
+            params=body.params, workspace_id=body.workspace_id,
+            ceiling=body.ceiling)
 
     # -- chat ------------------------------------------------------------------
 
@@ -1047,7 +1126,7 @@ def create_app() -> FastAPI:
                                     auth: AuthorizationService = Depends(get_auth)):
         auth.check("POST",
                    f"memories/contradictions/{contradiction_id}/resolve",
-                   actor, _stepup(request))
+                   actor, _stepup(request), params=_params(body))
         fn = getattr(core.memory, "resolve_contradiction", None)
         if not callable(fn):
             raise HTTPException(501, "contradiction review not available in this core")
@@ -1066,7 +1145,7 @@ def create_app() -> FastAPI:
                               core: AgentCore = Depends(get_core),
                               auth: AuthorizationService = Depends(get_auth)):
         auth.check("POST", f"memories/pending-review/{memory_id}/approve",
-                   actor, _stepup(request), force_sensitive=True)
+                   actor, _stepup(request), force_sensitive=True, params={})
         _require_not_emergency(core, "memory writes")
         return core.memory.approve_pending(memory_id, actor="user")
 
@@ -1076,7 +1155,7 @@ def create_app() -> FastAPI:
                              core: AgentCore = Depends(get_core),
                              auth: AuthorizationService = Depends(get_auth)):
         auth.check("POST", f"memories/pending-review/{memory_id}/reject",
-                   actor, _stepup(request), force_sensitive=True)
+                   actor, _stepup(request), force_sensitive=True, params={})
         _require_not_emergency(core, "memory writes")
         return core.memory.reject_pending(memory_id, actor="user")
 
@@ -1085,7 +1164,8 @@ def create_app() -> FastAPI:
                               actor: dict = Depends(get_actor),
                               core: AgentCore = Depends(get_core),
                               auth: AuthorizationService = Depends(get_auth)):
-        auth.check("POST", "memories/export", actor, _stepup(request))
+        auth.check("POST", "memories/export", actor, _stepup(request),
+                   params=_params(body))
         include_inactive = bool(body and body.include_inactive)
         auth.audit(actor["session_hash"], "memories_export",
                    f"include_inactive={include_inactive}")
@@ -1110,7 +1190,8 @@ def create_app() -> FastAPI:
         # user_fact/confirmed_fact creation requires step-up (B7): a stolen
         # session must not mint high-trust memories. Other origins are writes.
         auth.check("POST", "memories", actor, _stepup(request),
-                   force_sensitive=body.origin in ("user_fact", "confirmed_fact"))
+                   force_sensitive=body.origin in ("user_fact", "confirmed_fact"),
+                   params=_params(body))
         _require_not_emergency(core, "memory writes")
         mid = core.memory.add(body.kind, body.origin, body.content, body.importance,
                               evidence=body.evidence, actor="user")
@@ -1122,7 +1203,8 @@ def create_app() -> FastAPI:
                              actor: dict = Depends(get_actor),
                              core: AgentCore = Depends(get_core),
                              auth: AuthorizationService = Depends(get_auth)):
-        auth.check("PATCH", f"memories/{memory_id}", actor, _stepup(request))
+        auth.check("PATCH", f"memories/{memory_id}", actor, _stepup(request),
+                   params=_params(body))
         _require_not_emergency(core, "memory writes")
         if core.memory.get(memory_id) is None:
             raise HTTPException(404, f"memory {memory_id} not found")
@@ -1135,7 +1217,8 @@ def create_app() -> FastAPI:
                                actor: dict = Depends(get_actor),
                                core: AgentCore = Depends(get_core),
                                auth: AuthorizationService = Depends(get_auth)):
-        auth.check("POST", f"memories/{memory_id}/supersede", actor, _stepup(request))
+        auth.check("POST", f"memories/{memory_id}/supersede", actor, _stepup(request),
+                   params=_params(body))
         _require_not_emergency(core, "memory writes")
         new_id = core.memory.supersede(memory_id, body.kind, body.origin,
                                        body.content, body.importance,
@@ -1148,7 +1231,7 @@ def create_app() -> FastAPI:
                             actor: dict = Depends(get_actor),
                             core: AgentCore = Depends(get_core),
                             auth: AuthorizationService = Depends(get_auth)):
-        auth.check("DELETE", f"memories/{memory_id}", actor, _stepup(request))
+        auth.check("DELETE", f"memories/{memory_id}", actor, _stepup(request), params={})
         _require_not_emergency(core, "memory writes")
         if core.memory.get(memory_id) is None:
             raise HTTPException(404, f"memory {memory_id} not found")
@@ -1159,7 +1242,7 @@ def create_app() -> FastAPI:
     async def purge_all_memories(request: Request, actor: dict = Depends(get_actor),
                                  core: AgentCore = Depends(get_core),
                                  auth: AuthorizationService = Depends(get_auth)):
-        auth.check("DELETE", "memories", actor, _stepup(request))
+        auth.check("DELETE", "memories", actor, _stepup(request), params={})
         _require_not_emergency(core, "memory writes")
         # Hard delete ALL memories including superseded/deleted (M20) — the
         # old soft-delete of active rows retained the content it claimed
@@ -1188,7 +1271,8 @@ def create_app() -> FastAPI:
                         actor: dict = Depends(get_actor),
                         core: AgentCore = Depends(get_core),
                         auth: AuthorizationService = Depends(get_auth)):
-        auth.check("PATCH", "personality/traits", actor, _stepup(request))
+        auth.check("PATCH", "personality/traits", actor, _stepup(request),
+                   params=_params(body))
         _require_not_emergency(core, "personality changes")
         value = core.personality.set_trait(body.trait, body.value)
         return {"trait": body.trait, "value": value}
@@ -1205,7 +1289,9 @@ def create_app() -> FastAPI:
                            auth: AuthorizationService = Depends(get_auth)):
         # Body model enforces int (non-bool) 0-4 (M8); persist so a restart
         # cannot silently restore a higher file value.
-        auth.check("PATCH", "settings", actor, _stepup(request))
+        auth.check("PATCH", "settings", actor, _stepup(request),
+                   params=_params(body),
+                   ceiling_value=float(body.autonomy_level))
         old = core.config.autonomy_level
         core.db.set_setting("autonomy_level", str(body.autonomy_level))
         core.config.autonomy_level = body.autonomy_level
@@ -1236,7 +1322,8 @@ def create_app() -> FastAPI:
                            core: AgentCore = Depends(get_core),
                            auth: AuthorizationService = Depends(get_auth)):
         # Approving a goal authorizes autonomous tool execution: sensitive.
-        auth.check("POST", f"goals/{goal_id}/approve", actor, _stepup(request))
+        auth.check("POST", f"goals/{goal_id}/approve", actor, _stepup(request),
+                   params=_params(body))
         _require_not_emergency(core, "goal approval")
         return core.autonomy.approve_goal(goal_id, body.approved)
 
@@ -1246,7 +1333,7 @@ def create_app() -> FastAPI:
                         core: AgentCore = Depends(get_core),
                         auth: AuthorizationService = Depends(get_auth)):
         # Planning spends model budget and creates executable tasks: step-up.
-        auth.check("POST", f"goals/{goal_id}/plan", actor, _stepup(request))
+        auth.check("POST", f"goals/{goal_id}/plan", actor, _stepup(request), params={})
         _require_not_emergency(core, "goal planning (model spend)")
         return {"tasks": await core.autonomy.plan_goal(goal_id)}
 
@@ -1255,7 +1342,7 @@ def create_app() -> FastAPI:
                         core: AgentCore = Depends(get_core),
                         auth: AuthorizationService = Depends(get_auth)):
         # Executes tools: sensitive (M2).
-        auth.check("POST", "autonomy/run-cycle", actor, _stepup(request))
+        auth.check("POST", "autonomy/run-cycle", actor, _stepup(request), params={})
         _require_not_emergency(core, "autonomy run-cycle")
         return await core.autonomy.run_cycle()
 
@@ -1276,7 +1363,8 @@ def create_app() -> FastAPI:
                               core: AgentCore = Depends(get_core),
                               auth: AuthorizationService = Depends(get_auth)):
         # Trait proposals change personality: sensitive (M2).
-        auth.check("POST", f"proposals/{proposal_id}/decide", actor, _stepup(request))
+        auth.check("POST", f"proposals/{proposal_id}/decide", actor, _stepup(request),
+                   params=_params(body))
         _require_not_emergency(core, "proposal decisions")
         return core.learning.decide_proposal(proposal_id, body.accept, actor="user")
 
@@ -1298,7 +1386,8 @@ def create_app() -> FastAPI:
         # Explicit preferences enter the system prompt at high confidence:
         # step-up required (B7). Implicit feedback remains a session write.
         auth.check("POST", "preferences/feedback", actor, _stepup(request),
-                   force_sensitive=(body.kind == "explicit"))
+                   force_sensitive=(body.kind == "explicit"),
+                   params=_params(body))
         _require_not_emergency(core, "preference writes")
         return core.learning.record_feedback(
             body.key, body.value, body.kind, body.positive, actor="user"
@@ -1348,7 +1437,7 @@ def create_app() -> FastAPI:
                                  actor: dict = Depends(get_actor),
                                  core: AgentCore = Depends(get_core),
                                  auth: AuthorizationService = Depends(get_auth)):
-        auth.check("POST", "curiosity/generate", actor, _stepup(request))
+        auth.check("POST", "curiosity/generate", actor, _stepup(request), params={})
         _require_not_emergency(core, "curiosity generation (model spend)")
         out = await core.curiosity.generate_question()
         return out or {"question": None, "why": "no question this cycle"}
@@ -1471,7 +1560,8 @@ def create_app() -> FastAPI:
                                 actor: dict = Depends(get_actor),
                                 core: AgentCore = Depends(get_core),
                                 auth: AuthorizationService = Depends(get_auth)):
-        auth.check("POST", f"operations/{op_id}/approve", actor, _stepup(request))
+        auth.check("POST", f"operations/{op_id}/approve", actor, _stepup(request),
+                   params={})  # op_id in resource; args pinned in core
         return await core.tools.approve_operation(op_id)
 
     @app.post("/api/operations/{op_id}/decline")
@@ -1479,7 +1569,8 @@ def create_app() -> FastAPI:
                                 actor: dict = Depends(get_actor),
                                 core: AgentCore = Depends(get_core),
                                 auth: AuthorizationService = Depends(get_auth)):
-        auth.check("POST", f"operations/{op_id}/decline", actor, _stepup(request))
+        auth.check("POST", f"operations/{op_id}/decline", actor, _stepup(request),
+                   params={})
         core.tools.decline_operation(op_id)
         return {"ok": True}
 
@@ -1488,7 +1579,8 @@ def create_app() -> FastAPI:
                                 actor: dict = Depends(get_actor),
                                 core: AgentCore = Depends(get_core),
                                 auth: AuthorizationService = Depends(get_auth)):
-        auth.check("POST", f"operations/{op_id}/resolve", actor, _stepup(request))
+        auth.check("POST", f"operations/{op_id}/resolve", actor, _stepup(request),
+                   params=_params(body))
         core.tools.resolve_review(op_id, body.resolution, body.result)
         return {"ok": True}
 
@@ -1502,7 +1594,8 @@ def create_app() -> FastAPI:
                               actor: dict = Depends(get_actor),
                               core: AgentCore = Depends(get_core),
                               auth: AuthorizationService = Depends(get_auth)):
-        auth.check("PATCH", f"tools/{tool_name}", actor, _stepup(request))
+        auth.check("PATCH", f"tools/{tool_name}", actor, _stepup(request),
+                   params=_params(body))
         _require_not_emergency(core, "tool permission changes")
         known = {t.get("name") for t in core.tools.list_tools()}
         if tool_name not in known:
@@ -1516,7 +1609,7 @@ def create_app() -> FastAPI:
     async def emergency_stop(request: Request, actor: dict = Depends(get_actor),
                              core: AgentCore = Depends(get_core),
                              auth: AuthorizationService = Depends(get_auth)):
-        auth.check("POST", "security/emergency-stop", actor, _stepup(request))
+        auth.check("POST", "security/emergency-stop", actor, _stepup(request), params={})
         summary = core.tools.emergency_stop()
         core.db.execute("UPDATE sessions SET revoked = 1 WHERE revoked = 0")
         auth.clear_stepups()  # no nonce survives an emergency stop (M1)
@@ -1533,7 +1626,8 @@ def create_app() -> FastAPI:
     async def emergency_stop_clear(request: Request, actor: dict = Depends(get_actor),
                                    core: AgentCore = Depends(get_core),
                                    auth: AuthorizationService = Depends(get_auth)):
-        auth.check("POST", "security/emergency-stop/clear", actor, _stepup(request))
+        auth.check("POST", "security/emergency-stop/clear", actor, _stepup(request),
+                   params={})
         core.tools.clear_emergency_stop()
         auth.audit(actor["session_hash"], "emergency_stop_cleared", "cleared")
         return {"ok": True}
@@ -1544,7 +1638,8 @@ def create_app() -> FastAPI:
                           core: AgentCore = Depends(get_core),
                           auth: AuthorizationService = Depends(get_auth)):
         # Writes memories from model output: sensitive (M2).
-        auth.check("POST", "consolidate", actor, _stepup(request))
+        auth.check("POST", "consolidate", actor, _stepup(request),
+                   params=_params(body))
         _require_not_emergency(core, "consolidation (model spend/memory writes)")
         stored = await core.consolidator.consolidate(body.conversation_id)
         return {"stored": stored}

@@ -2,8 +2,11 @@
 
 ``AgentClient`` dispatches in-process (fake/local backend, tests).
 ``SubprocessAgentClient`` spawns ``python -m nova.compute.agent`` and speaks
-JSON-lines over its stdio, passing the session token via the environment
-only, never argv.  Both run the hello handshake (version negotiation, nonce
+JSON-lines over its stdio.  Secrets (session token, approval secret)
+are passed ONLY in a bootstrap line on the stdin pipe -- never via
+environment (visible in /proc/<pid>/environ) and never argv.  The
+agent subprocess environment is an allowlist (F-C3): sentinel model
+keys in Core's environment do not reach the agent.  Both run the hello handshake (version negotiation, nonce
 echo, capabilities) and manage session-monotonic seq numbers.  Agent output
 is untrusted data: responses are envelope-validated before use (C.13.6).
 
@@ -22,6 +25,8 @@ import sys
 import threading
 import uuid
 from typing import Optional
+
+from nova.coding.workspace import allowlisted_env, is_secret_env
 
 from .agent import Agent
 from .protocol import (METHOD_CATALOG, SessionGrant, build_hello,
@@ -120,13 +125,19 @@ class _BaseClient:
         raise NotImplementedError
 
     # -- convenience -------------------------------------------------------
-    def mint_approval(self, method: str, ttl_seconds: float = 300,
-                      job_id: Optional[str] = None) -> str:
-        """Mint a single-use approval token (Core-side, post-Kai-approval).
+    def mint_approval(self, method: str, params: dict,
+                      ttl_seconds: float = 300,
+                      job_id: Optional[str] = None,
+                      workspace_id: Optional[str] = None,
+                      ceiling: Optional[float] = None,
+                      approver: str = "kai") -> str:
+        """Mint a single-use exact-bound approval token (A7).
 
-        Requires a configured approval secret distinct from the
-        session token; without one this refuses (fail closed) rather
-        than self-minting with the session token.
+        ``params`` must be exactly the params dict of the call the
+        token will authorise; cross-parameter use is rejected by the
+        agent.  Requires a configured approval secret distinct from
+        the session token; without one this refuses (fail closed)
+        rather than self-minting with the session token.
         """
         if not self._approval_secret:
             raise ComputeError(
@@ -137,10 +148,12 @@ class _BaseClient:
             raise ComputeError(
                 "APPROVAL_REQUIRED",
                 "approval secret must be distinct from the session token")
-        return mint_approval_token(self._approval_secret, method,
-                                   ttl_seconds=ttl_seconds,
-                                   job_id=job_id if job_id is not None
-                                   else self.job_id)
+        return mint_approval_token(
+            self._approval_secret, method, params,
+            workspace_id=workspace_id or self.workspace_id,
+            ceiling=ceiling, approver=approver,
+            ttl_seconds=ttl_seconds,
+            job_id=job_id if job_id is not None else self.job_id)
 
     def cancel(self, op_id: str) -> dict:
         return self.call("op.cancel", {"op_id": op_id})
@@ -195,14 +208,13 @@ class SubprocessAgentClient(_BaseClient):
     """Spawns the agent as a subprocess; JSON-lines over stdio.
 
     ``token`` is what the client presents; the agent process receives
-    ``agent_token`` (default: same) via ``token_env`` in its environment.
+    ``agent_token`` (default: same) via the stdin bootstrap line.
     One request is in flight at a time (lock); use async proc.exec for ops
     you may need to cancel.  ``emergency_stop`` cancels known ops, falling
     back to terminating the agent process if a call is wedged.
     """
 
     def __init__(self, workspace, token: str,
-                 token_env: str = "NOVA_AGENT_TOKEN",
                  agent_token: Optional[str] = None,
                  shell_enabled: bool = False,
                  tier: IsolationTier = IsolationTier.NONE,
@@ -211,22 +223,30 @@ class SubprocessAgentClient(_BaseClient):
                  env_extra: Optional[dict] = None, **kw) -> None:
         super().__init__(token, **kw)
         self._io_lock = threading.Lock()
-        env = dict(os.environ)
-        env[token_env] = agent_token if agent_token is not None else token
-        approval_env = "NOVA_AGENT_APPROVAL_SECRET"
-        if self._approval_secret:
-            env[approval_env] = self._approval_secret
+        # Allowlisted env only (F-C3).  PYTHONPATH is Core-controlled
+        # (needed when nova is not installed) and is the one explicit
+        # exception; env_extra is validated fail-closed.
+        env = allowlisted_env()
+        if os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] = os.environ["PYTHONPATH"]
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
         if env_extra:
-            env.update(env_extra)
+            for key, value in env_extra.items():
+                if is_secret_env(key, str(value)) or key in (
+                        "LD_PRELOAD", "PYTHONSTARTUP", "NODE_OPTIONS") \
+                        or key.startswith(("GIT_CONFIG", "DYLD_")):
+                    raise ComputeError(
+                        "POLICY_DENIED",
+                        f"env_extra {key!r} is secret/injection-shaped; "
+                        "secrets are not passed via environment")
+            env.update({str(k): str(v) for k, v in env_extra.items()})
         argv = [python_executable or sys.executable, "-m",
                 "nova.compute.agent", "--workspace", str(workspace),
-                "--token-env", token_env,
+                "--bootstrap-stdin",
                 "--tier", IsolationTier(tier).value,
                 "--workspace-id", self.workspace_id]
         if shell_enabled:
             argv.append("--shell-enabled")
-        if self._approval_secret:
-            argv += ["--approval-secret-env", approval_env]
         for host in egress_allowlist:
             argv += ["--egress", host]
         if audit_path:
@@ -237,6 +257,13 @@ class SubprocessAgentClient(_BaseClient):
         self._stderr_tail: list = []
         threading.Thread(target=self._drain_stderr, daemon=True).start()
         try:
+            # Bootstrap secrets over the stdin pipe only.
+            bootstrap = {"kind": "bootstrap",
+                         "token": agent_token if agent_token is not None
+                         else token,
+                         "approval_secret": self._approval_secret}
+            self._proc.stdin.write(json.dumps(bootstrap) + "\n")
+            self._proc.stdin.flush()
             msg, nonce = self._hello_message()
             ack = self._roundtrip(msg)
             self._finish_hello(ack, nonce)

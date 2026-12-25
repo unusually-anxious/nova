@@ -9,10 +9,11 @@ import pytest
 from nova.compute.adapters import (
     CloudAdapter, FakeCloudProvider, FakeRunner, LocalAgentAdapter,
     QemuKvmAdapter, SubprocessRunner, TermuxAdapter, VirtualBoxAdapter,
-    conformance_check, normalize_windows_path, parse_kvm_probe_output,
+    conformance_check, validate_spec, normalize_windows_path, parse_kvm_probe_output,
     probe_qemu_capabilities, windows_path_key)
 from nova.compute.budgets import (HONEST_LIMIT_NOTE, BudgetEnvelopes,
-                                  evaluate_runtime_policy, validate_approval)
+                                  evaluate_runtime_policy,
+                                  mint_approval_record, validate_approval)
 from nova.compute.compute_config import (ComputeConfig, ConfigError,
                                          example_config_dict)
 from nova.compute.policy import (Candidate, JobRequirements, MigrationPlan,
@@ -26,12 +27,14 @@ SPEC = {"vcpu": 2, "ram_mb": 4096, "disk_gb": 40, "image": "nova-debian-13"}
 NOW = datetime(2026, 12, 25, 12, 0, tzinfo=timezone.utc)
 
 
-def approval(action, spec=None, hours=2, max_cost_high=100.0, **kw):
-    return ApprovalRecord(
-        approval_id=f"appr-{action}", action=action, approver="kai",
-        expires_at=(NOW + timedelta(hours=hours)).isoformat(),
-        max_cost_high=max_cost_high,
-        spec_hash=spec_hash(spec) if spec is not None else "", **kw)
+APPROVAL_KEY = b"test-approver-signing-key-0123456789"  # WS2 A7
+def approval(action, spec=None, hours=2, max_cost_high=100.0,
+             workspace_id="cloud-burst", **kw):
+    # WS2 A7: signed, exact-parameter-bound records only.
+    return mint_approval_record(
+        APPROVAL_KEY, action, validate_spec(spec or SPEC), workspace_id,
+        max_cost_high=max_cost_high, ttl_seconds=int(hours * 3600),
+        now=NOW, **kw)
 
 
 def approval_factory(action, spec):
@@ -41,7 +44,8 @@ def approval_factory(action, spec):
 def cloud(budgets=None):
     return CloudAdapter(provider=FakeCloudProvider(),
                         budgets=budgets or BudgetEnvelopes(50, 100, 500),
-                        clock=lambda: NOW)
+                        clock=lambda: NOW,
+                        approval_signing_key=APPROVAL_KEY)
 
 
 def all_adapters(tmp_path):
@@ -52,7 +56,8 @@ def all_adapters(tmp_path):
         TermuxAdapter(mode="M1"),
         TermuxAdapter(mode="M2"),
         TermuxAdapter(mode="M3",
-                      budgets=BudgetEnvelopes(50, 100, 500)),
+                      budgets=BudgetEnvelopes(50, 100, 500),
+                      approval_signing_key=APPROVAL_KEY),
         LocalAgentAdapter(workspace_dir=tmp_path / "ws"),
     ]
 
@@ -65,7 +70,8 @@ def test_conformance_all_adapters(tmp_path):
         # approval must expire in the real future, not at NOW.
         def factory(action, spec, _a=adapter):
             hours = 2 if isinstance(_a, CloudAdapter) else 24 * 365
-            return approval(action, spec, hours=hours)
+            return approval(action, spec, hours=hours,
+                            workspace_id=_a.name)
         results = conformance_check(adapter, approval_factory=factory,
                                     spec=dict(SPEC))
         failures = [(n, d) for n, ok, d in results if not ok]
@@ -336,11 +342,17 @@ def test_cloud_estimate_is_honest_range():
 def test_validate_approval_direct():
     record = approval("provision", SPEC)
     assert validate_approval(record, "provision", SPEC,
-                             CostEstimate(0.1, 0.5), now=NOW) is record
+                             CostEstimate(0.1, 0.5), now=NOW,
+                             signing_key=APPROVAL_KEY,
+                             workspace_id="cloud-burst") is record
     with pytest.raises(ComputeError):
-        validate_approval(None, "provision", SPEC, now=NOW)
+        validate_approval(None, "provision", SPEC, now=NOW,
+                          signing_key=APPROVAL_KEY,
+                          workspace_id="cloud-burst")
     with pytest.raises(ComputeError):           # spec-bound, no spec
-        validate_approval(record, "provision", None, now=NOW)
+        validate_approval(record, "provision", None, now=NOW,
+                          signing_key=APPROVAL_KEY,
+                          workspace_id="cloud-burst")
 
 
 # --- budgets -----------------------------------------------------------------
@@ -611,7 +623,8 @@ def test_termux_m2_restrictions_disclosed():
 
 def test_termux_m3_delegates_to_cloud_and_gates():
     adapter = TermuxAdapter(mode="M3",
-                            budgets=BudgetEnvelopes(50, 100, 500))
+                            budgets=BudgetEnvelopes(50, 100, 500),
+                            approval_signing_key=APPROVAL_KEY)
     caps = adapter.describe_capabilities()
     assert caps.backend_kind is BackendKind.CLOUD
     assert caps.isolation_tier is IsolationTier.CLOUD_VM
@@ -619,10 +632,9 @@ def test_termux_m3_delegates_to_cloud_and_gates():
     with pytest.raises(ComputeError) as exc:
         adapter.provision(SPEC, "p")
     assert exc.value.code == "APPROVAL_REQUIRED"
-    future = ApprovalRecord(
-        "a1", "provision", "kai",
-        (datetime.now(timezone.utc) + timedelta(days=1)).isoformat(),
-        max_cost_high=100.0, spec_hash=spec_hash(SPEC))
+    future = mint_approval_record(
+        APPROVAL_KEY, "provision", validate_spec(SPEC), "phone",
+        max_cost_high=100.0, ttl_seconds=86400)
     adapter.provision(SPEC, "p2", future)
     assert adapter.state is LifecycleState.STOPPED
 

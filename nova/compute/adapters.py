@@ -40,19 +40,105 @@ DEFAULT_SPEC = {"vcpu": 2, "ram_mb": 4096, "disk_gb": 40,
                 "image": "nova-debian-13"}
 
 
-def _merged_spec(spec: dict | None) -> dict:
+SPEC_LIMITS = {"vcpu": (1, 64), "ram_mb": (256, 262144),
+               "disk_gb": (1, 4096)}
+SPEC_KEYS = frozenset({"vcpu", "ram_mb", "disk_gb", "image"})
+ADAPTER_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_IMAGE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$")
+
+
+def validate_adapter_name(name: Any) -> str:
+    """Adapter names flow into disk paths and hypervisor argv (F-C10).
+
+    Path separators, leading dash/dot, ``..``, whitespace/control and
+    overlong names are refused fail-closed -- a name like
+    ``../../etc/x`` or ``-evil`` must never reach a path or argv.
+    """
+    if not isinstance(name, str) or not ADAPTER_NAME_RE.match(name) \
+            or ".." in name or name.endswith((".", "-")):
+        raise ComputeError(
+            "INVALID_NAME",
+            f"adapter name {name!r} must match "
+            "[A-Za-z0-9][A-Za-z0-9._-]{0,63} with no '..'")
+    return name
+
+
+def _validate_spec_value(key: str, value: Any) -> int:
+    lo, hi = SPEC_LIMITS[key]
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ComputeError("INVALID_SPEC", f"spec.{key} must be a number")
+    if value != value or value in (float("inf"), float("-inf")):
+        raise ComputeError("INVALID_SPEC", f"spec.{key} must be finite")
+    if int(value) != value:
+        raise ComputeError(
+            "INVALID_SPEC",
+            f"spec.{key} must be a whole number, got {value!r} "
+            "(fractional values would be silently truncated in argv)")
+    value = int(value)
+    if not lo <= value <= hi:
+        raise ComputeError(
+            "INVALID_SPEC", f"spec.{key}={value} outside [{lo}, {hi}]")
+    return value
+
+
+def validate_spec(spec: dict | None) -> dict:
+    """Merged, validated spec -- the exact params an approval binds.
+
+    Unknown keys, non-finite/fractional/out-of-range numbers and
+    path-shaped image names are refused (F-C10 fail-closed).
+    """
     merged = dict(DEFAULT_SPEC)
     if spec:
         if not isinstance(spec, dict):
             raise ComputeError("INVALID_SPEC", "spec must be a mapping")
+        unknown = sorted(set(spec) - SPEC_KEYS)
+        if unknown:
+            raise ComputeError(
+                "INVALID_SPEC",
+                f"unknown spec key(s) {unknown}; allowed "
+                f"{sorted(SPEC_KEYS)}")
         merged.update(spec)
-    for key in ("vcpu", "ram_mb", "disk_gb"):
-        value = merged[key]
-        if isinstance(value, bool) or not isinstance(value, (int, float)) \
-                or value <= 0:
-            raise ComputeError("INVALID_SPEC",
-                               f"spec.{key} must be positive")
+    for key in SPEC_LIMITS:
+        merged[key] = _validate_spec_value(key, merged[key])
+    image = merged.get("image")
+    if not isinstance(image, str) or not _IMAGE_RE.match(image) \
+            or ".." in image.split("/") or image.startswith(("-", "/")):
+        raise ComputeError(
+            "INVALID_SPEC",
+            f"spec.image {image!r} must be a plain image name")
     return merged
+
+
+def _merged_spec(spec: dict | None) -> dict:
+    return validate_spec(spec)
+
+
+def _validate_port(value: Any, what: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) \
+            or not 1 <= value <= 65535:
+        raise ComputeError("INVALID_SPEC",
+                           f"{what} must be a port in [1, 65535]")
+    return value
+
+
+def _validate_binary(value: Any, what: str) -> str:
+    if not isinstance(value, str) or not value.strip() \
+            or any(c in value for c in "\x00\n\r;|&$`<>") \
+            or value.startswith("-"):
+        raise ComputeError("INVALID_SPEC",
+                           f"{what} must be a plain binary name/path")
+    return value
+
+
+def _validate_label(label: Any, what: str = "snapshot label") -> str:
+    if not isinstance(label, str) \
+            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", label) \
+            or ".." in label:
+        raise ComputeError(
+            "INVALID_LABEL",
+            f"{what} must match [A-Za-z0-9][A-Za-z0-9._-]{{0,63}} "
+            "with no '..'")
+    return label
 
 
 # --------------------------------------------------------------------------
@@ -182,9 +268,7 @@ class BackendAdapter(abc.ABC):
 
     def __init__(self, name: str,
                  audit_callbacks: list[Callable] | None = None) -> None:
-        if not name:
-            raise ValueError("adapter name required")
-        self.name = name
+        self.name = validate_adapter_name(name)
         self.state = LifecycleState.ABSENT
         self.instance_id: str | None = None
         self.spec: dict | None = None
@@ -218,9 +302,11 @@ class BackendAdapter(abc.ABC):
 
     # -- idempotency -------------------------------------------------------
     def _idem_lookup(self, op: str, key: str) -> OperationResult | None:
-        if not key or not isinstance(key, str):
+        if not key or not isinstance(key, str) or len(key) > 256 \
+                or any(ord(c) < 32 for c in key):
             raise ComputeError("IDEMPOTENCY_KEY_REQUIRED",
-                               f"{op} requires a non-empty idempotency key")
+                               f"{op} requires a non-empty idempotency "
+                               "key (<=256 chars, no controls)")
         prior = self._idem.get(key)
         if prior is None:
             return None
@@ -431,9 +517,7 @@ class BackendAdapter(abc.ABC):
         replay = self._idem_lookup("snapshot", key)
         if replay is not None:
             return replay
-        if not label or not re.fullmatch(r"[A-Za-z0-9._-]+", label):
-            raise ComputeError("INVALID_LABEL",
-                               "snapshot label must be [A-Za-z0-9._-]+")
+        label = _validate_label(label)
         if self.state is not LifecycleState.RUNNING:
             raise ComputeError(
                 "ILLEGAL_TRANSITION",
@@ -472,6 +556,9 @@ class BackendAdapter(abc.ABC):
         if snapshot_id not in self.snapshots:
             raise ComputeError("SNAPSHOT_NOT_FOUND",
                                f"unknown snapshot {snapshot_id!r}")
+        if target_disk_gb is not None:
+            target_disk_gb = _validate_spec_value("disk_gb",
+                                                  target_disk_gb)
         self._precondition("restore", self.spec, approval,
                            target_disk_gb=target_disk_gb)
         data = self._do_restore(snapshot_id) or {}
@@ -493,6 +580,8 @@ class BackendAdapter(abc.ABC):
             raise ComputeError("ILLEGAL_TRANSITION",
                                f"resize from {self.state.value}",
                                op_state=self.state.value)
+        if spec is not None and not isinstance(spec, dict):
+            raise ComputeError("INVALID_SPEC", "spec must be a mapping")
         new_spec = _merged_spec({**(self.spec or {}), **(spec or {})})
         self._precondition("resize", new_spec, approval)
         data = self._do_resize(new_spec) or {}
@@ -606,14 +695,23 @@ class QemuKvmAdapter(BackendAdapter):
                  audit_callbacks: list[Callable] | None = None) -> None:
         super().__init__(name, audit_callbacks)
         self.runner = runner or SubprocessRunner()
+        if not isinstance(workspace_root, str) or not workspace_root.strip() \
+                or "\x00" in workspace_root:
+            raise ComputeError("INVALID_SPEC", "workspace_root required")
         self.workspace_root = workspace_root.rstrip("/")
-        self.agent_port = agent_port
-        self.host_agent_port = host_agent_port
-        self.kvm_available = kvm_available
+        self.agent_port = _validate_port(agent_port, "agent_port")
+        self.host_agent_port = _validate_port(host_agent_port,
+                                              "host_agent_port")
+        self.kvm_available = bool(kvm_available)
         self.host_os = host_os
+        if base_image is not None and (
+                not isinstance(base_image, str) or not base_image.strip()
+                or base_image.startswith("-") or "\x00" in base_image):
+            raise ComputeError("INVALID_SPEC", "base_image invalid")
         self.base_image = base_image
-        self.qemu_binary = qemu_binary
-        self.qemu_img_binary = qemu_img_binary
+        self.qemu_binary = _validate_binary(qemu_binary, "qemu_binary")
+        self.qemu_img_binary = _validate_binary(qemu_img_binary,
+                                                "qemu_img_binary")
 
     @property
     def disk_path(self) -> str:
@@ -777,10 +875,12 @@ class VirtualBoxAdapter(BackendAdapter):
         super().__init__(name, audit_callbacks)
         self.runner = runner or SubprocessRunner()
         self.workspace_root = normalize_windows_path(workspace_root)
-        self.agent_port = agent_port
-        self.host_agent_port = host_agent_port
+        self.agent_port = _validate_port(agent_port, "agent_port")
+        self.host_agent_port = _validate_port(host_agent_port,
+                                              "host_agent_port")
         self.host_os = host_os
-        self.vboxmanage = vboxmanage_binary
+        self.vboxmanage = _validate_binary(vboxmanage_binary,
+                                           "vboxmanage_binary")
 
     @property
     def disk_path(self) -> str:
@@ -893,6 +993,10 @@ class FakeCloudProvider:
     """
 
     def __init__(self, region: str = "fake-1") -> None:
+        if not isinstance(region, str) \
+                or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}",
+                                    region):
+            raise ComputeError("INVALID_SPEC", f"region {region!r} invalid")
         self.region = region
         self.instances: dict[str, dict] = {}
         self.volumes: dict[str, dict] = {}
@@ -1024,14 +1128,36 @@ class CloudAdapter(BackendAdapter):
                  idle_shutdown_seconds: int | None = 900,
                  max_runtime_seconds: int | None = 28800,
                  clock: Callable[[], datetime] | None = None,
-                 audit_callbacks: list[Callable] | None = None) -> None:
+                 audit_callbacks: list[Callable] | None = None,
+                 approval_signing_key: Any = None,
+                 workspace_id: str | None = None) -> None:
         super().__init__(name, audit_callbacks)
+        for what, value in (("region", region), ("size", size)):
+            if not isinstance(value, str) \
+                    or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}",
+                                        value):
+                raise ComputeError("INVALID_SPEC",
+                                   f"cloud {what} {value!r} is invalid")
+        for what, value in (("idle_shutdown_seconds",
+                             idle_shutdown_seconds),
+                            ("max_runtime_seconds", max_runtime_seconds)):
+            if value is not None and (isinstance(value, bool)
+                                      or not isinstance(value, int)
+                                      or not 0 < value <= 604800):
+                raise ComputeError("INVALID_SPEC",
+                                   f"{what} must be int in (0, 604800]")
         self.provider = provider or FakeCloudProvider(region=region)
         self.budgets = budgets
         self.region = region
         self.size = size
         self.idle_shutdown_seconds = idle_shutdown_seconds
         self.max_runtime_seconds = max_runtime_seconds
+        # A7: billable actions require a signed exact-bound approval;
+        # without a signing key to verify against, the gate fails
+        # closed.  workspace_id is the approval binding target
+        # (defaults to the adapter name).
+        self.approval_signing_key = approval_signing_key
+        self.workspace_id = workspace_id or self.name
         self._clock = clock or (lambda: datetime.now(timezone.utc))
         self._pending_restore_target: float | None = None
         self._pending_charge: tuple[str, float] | None = None
@@ -1114,7 +1240,9 @@ class CloudAdapter(BackendAdapter):
         else:
             estimate = self.estimate_cost(spec, duration_range)
         validate_approval(approval, action, spec=spec, estimate=estimate,
-                          now=self._clock())
+                          now=self._clock(),
+                          signing_key=self.approval_signing_key,
+                          workspace_id=self.workspace_id)
         if self.budgets is None:
             raise ComputeError(
                 "BUDGET_EXCEEDED",
@@ -1281,14 +1409,20 @@ class TermuxAdapter(BackendAdapter):
 
     def __init__(self, name: str = "phone", mode: str = "M1",
                  budgets: BudgetEnvelopes | None = None,
-                 audit_callbacks: list[Callable] | None = None) -> None:
+                 audit_callbacks: list[Callable] | None = None,
+                 approval_signing_key: Any = None) -> None:
         super().__init__(name, audit_callbacks)
         if mode not in ("M1", "M2", "M3"):
             raise ValueError(f"termux mode must be M1/M2/M3, got {mode!r}")
         self.mode = mode
         self.budgets = budgets
-        self._cloud = CloudAdapter(name=f"{name}-cloud",
-                                   budgets=budgets)
+        self.approval_signing_key = approval_signing_key
+        # Approval binds to the Termux adapter's workspace identity,
+        # not the delegate's internal name.
+        self._cloud = CloudAdapter(
+            name=f"{name}-cloud"[:64], budgets=budgets,
+            approval_signing_key=approval_signing_key,
+            workspace_id=self.name)
 
     def describe_capabilities(self) -> Capabilities:
         if self.mode == "M1":
@@ -1414,6 +1548,8 @@ class LocalAgentAdapter(BackendAdapter):
                  workspace_dir: str | Path = ".nova-local-workspace",
                  audit_callbacks: list[Callable] | None = None) -> None:
         super().__init__(name, audit_callbacks)
+        if not str(workspace_dir).strip() or "\x00" in str(workspace_dir):
+            raise ComputeError("INVALID_SPEC", "workspace_dir required")
         self.workspace_dir = Path(workspace_dir)
 
     def describe_capabilities(self) -> Capabilities:

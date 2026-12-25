@@ -54,6 +54,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
+from nova.coding.workspace import neutralise_git_argv
 from nova.compute.evidence import EvidenceLedger, redact_secrets
 
 __all__ = [
@@ -706,9 +707,15 @@ def _scrubbed_env(home: Path, tmpdir: Path, pythonpath: Path) -> Dict[str, str]:
         "PIP_DISABLE_PIP_VERSION_CHECK": "1",
         "GIT_CONFIG_NOSYSTEM": "1",
         "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_CONFIG_SYSTEM": os.devnull,
         "GIT_TERMINAL_PROMPT": "0",
         "GIT_PAGER": "cat",
         "PAGER": "cat",
+        "GIT_EDITOR": ":",
+        "GIT_SEQUENCE_EDITOR": ":",
+        "GIT_SSH_COMMAND": "ssh",
+        "GIT_ASKPASS": "true",
+        "GIT_ATTR_NOSYSTEM": "1",
         "CI": "1",
     })
     return env
@@ -920,7 +927,9 @@ class IndependentVerifier:
         git = shutil.which("git")
         if not git:
             return None
-        base = [git, "-c", "core.pager=cat", "-c", "diff.external="]
+        # Full hostile-repo neutralisation (A4), not just pager/diff.
+        base = neutralise_git_argv([git], self.workspace_root,
+                                   worktree=self.workspace_root)
         timeout = min(float(self.policy.timeout), 60.0)
 
         def git_out(args: List[str]) -> Optional[str]:

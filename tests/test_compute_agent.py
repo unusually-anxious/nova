@@ -143,12 +143,13 @@ def test_approval_token_single_use_and_scope(client, ws):
     with pytest.raises(ComputeError) as exc:  # no token
         client.call("fs.delete", {"path": "a.txt"})
     assert exc.value.code == "APPROVAL_REQUIRED"
-    wrong_scope = client.mint_approval("shell.exec")
+    wrong_scope = client.mint_approval("shell.exec",
+                                       {"command": "echo hi"})
     with pytest.raises(ComputeError) as exc:
         client.call("fs.delete", {"path": "a.txt"},
                     approval_token=wrong_scope)
     assert exc.value.code == "APPROVAL_REQUIRED"
-    token = client.mint_approval("fs.delete")
+    token = client.mint_approval("fs.delete", {"path": "a.txt"})
     assert client.call("fs.delete", {"path": "a.txt"},
                        approval_token=token)["deleted"] is True
     with pytest.raises(ComputeError) as exc:  # reuse
@@ -159,7 +160,8 @@ def test_approval_token_single_use_and_scope(client, ws):
 
 def test_approval_token_expired(client):
     client.call("fs.write", {"path": "a.txt", "content": "x"})
-    token = mint_approval_token(APPROVAL_SECRET, "fs.delete", ttl_seconds=-1)
+    token = mint_approval_token(APPROVAL_SECRET, "fs.delete",
+                                {"path": "a.txt"}, ttl_seconds=-1)
     with pytest.raises(ComputeError) as exc:
         client.call("fs.delete", {"path": "a.txt"}, approval_token=token)
     assert exc.value.code == "APPROVAL_EXPIRED"
@@ -235,7 +237,9 @@ def test_unclassified_program_denied_then_approved(client):
     assert exc.value.code == "APPROVAL_REQUIRED"
     result = client.call(
         "proc.exec", {"argv": ["definitely-not-a-real-program-xyz"]},
-        approval_token=client.mint_approval("proc.exec"))
+        approval_token=client.mint_approval(
+            "proc.exec",
+            {"argv": ["definitely-not-a-real-program-xyz"]}))
     assert result["state"] == "failed"  # spawn failure, not policy denial
     assert "not found" in result["detail"]
 
@@ -251,7 +255,8 @@ def test_classification():
 def test_shell_disabled_by_default(client):
     with pytest.raises(ComputeError) as exc:
         client.call("shell.exec", {"command": "echo hi"},
-                    approval_token=client.mint_approval("shell.exec"))
+                    approval_token=client.mint_approval(
+                  "shell.exec", {"command": "echo hi"}))
     assert exc.value.code == "POLICY_DENIED"
 
 
@@ -263,7 +268,8 @@ def test_shell_enabled_requires_approval(ws):
         client.call("shell.exec", {"command": "echo hi"})
     assert exc.value.code == "APPROVAL_REQUIRED"
     result = client.call("shell.exec", {"command": "echo hi"},
-                         approval_token=client.mint_approval("shell.exec"))
+                         approval_token=client.mint_approval(
+                  "shell.exec", {"command": "echo hi"}))
     assert result["state"] == "succeeded"
     assert result["stdout"].strip() == "hi"
 
@@ -395,15 +401,18 @@ def test_proot_tier_restrictions(ws):
     client.call("fs.write", {"path": "a.txt", "content": "x"})
     with pytest.raises(ComputeError) as exc:
         client.call("fs.delete", {"path": "a.txt"},
-                    approval_token=client.mint_approval("fs.delete"))
+                    approval_token=client.mint_approval(
+                  "fs.delete", {"path": "a.txt"}))
     assert exc.value.code == "POLICY_DENIED"
     with pytest.raises(ComputeError) as exc:
         client.call("shell.exec", {"command": "echo hi"},
-                    approval_token=client.mint_approval("shell.exec"))
+                    approval_token=client.mint_approval(
+                  "shell.exec", {"command": "echo hi"}))
     assert exc.value.code == "POLICY_DENIED"
     with pytest.raises(ComputeError) as exc:
         client.call("proc.exec", {"argv": ["rm", "a.txt"]},
-                    approval_token=client.mint_approval("proc.exec"))
+                    approval_token=client.mint_approval(
+                  "proc.exec", {"argv": ["rm", "a.txt"]}))
     assert exc.value.code == "POLICY_DENIED"
     # classified read/build exec still works on proot
     assert client.call("proc.exec", {"argv": ["echo", "ok"]})["state"] == \

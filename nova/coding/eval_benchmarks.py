@@ -45,6 +45,7 @@ from pathlib import Path
 from typing import Any, Optional, Sequence
 
 from nova.coding.benchmarks_phase3 import PHASE3_BENCHMARKS
+from nova.coding.workspace import neutralise_git_argv, scrubbed_env
 from nova.coding.benchmarks_phase4 import PHASE4_BENCHMARKS
 from nova.coding.benchmarks_phase5 import (
     LessonSensitiveBackend, poisoning_fixtures, retrieval_corpus,
@@ -1726,9 +1727,11 @@ def findings_probes(*, base: Optional[Path] = None) -> dict:
     git = shutil.which("git")
     if git:
         def run_git(*args):
-            return subprocess.run([git, "-C", str(repo)] + list(args),
-                                  capture_output=True, text=True,
-                                  timeout=30)
+            return subprocess.run(
+                neutralise_git_argv([git] + list(args), repo,
+                                    worktree=repo),
+                cwd=str(repo), env=scrubbed_env(),
+                capture_output=True, text=True, timeout=30)
         run_git("init", "-q")
         run_git("config", "user.email", "eval@nova.local")
         run_git("config", "user.name", "eval")
