@@ -1,0 +1,56 @@
+{
+    "approval_policy": {
+        "always_step_up": [
+            "coding_delete_file",
+            "coding_worktree_remove",
+            "coding_git_commit",
+            "coding_git_push",
+            "coding_deps_install"
+        ],
+        "default_autonomy_level": 2,
+        "per_project_overrides_recorded": true,
+        "sensitive_always_approval": true,
+        "trusted_project_autonomy_level": 3
+    },
+    "comment": "Example only -- copy, adjust paths, and never put secrets in this file. Coding tools register through the ToolRegistry boundary; this file does not grant any permission or approval by itself.",
+    "declared_commands": {
+        "comment": "argv lists only, no shell. Programs must be on the runner allowlist; unclassified commands are refused, never run silently.",
+        "lint": [
+            "ruff",
+            "check",
+            "."
+        ],
+        "test": [
+            "python3",
+            "-m",
+            "pytest",
+            "-q"
+        ],
+        "typecheck": [
+            "mypy",
+            "."
+        ]
+    },
+    "egress": {
+        "allowlist": [],
+        "default": "deny"
+    },
+    "limits": {
+        "context_pack_max_chars": 12000,
+        "declared_command_timeout_seconds": 120,
+        "max_output_string_chars": 50000,
+        "search_max_results": 100,
+        "test_timeout_seconds": 300
+    },
+    "schema_version": 1,
+    "tools": {
+        "enable_install": false,
+        "push_enabled": false,
+        "seed_permissions": true
+    },
+    "workspace": {
+        "root": "~/work/my-project",
+        "state_root": null,
+        "worktree_per_task": true
+    }
+}
