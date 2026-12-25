@@ -1,0 +1,820 @@
+"""Durable coding-job store for the v1.2 single-agent coding loop (Phase 3).
+
+Jobs live in their own SQLite database file (separate from NOVA's main
+store) so a coding run survives process kills and can be resumed from its
+last checkpoint.  Design points:
+
+- WAL journaling, a generous ``busy_timeout``, and ``BEGIN IMMEDIATE``
+  write transactions, so several processes/threads can share one store
+  and :meth:`JobStore.claim_next` hands each queued job to exactly one
+  claimant.
+- All SQL is parameterized; job state moves only along the explicit
+  :data:`TRANSITIONS` graph (terminal states have no outgoing edges).
+- Checkpoints are JSON dicts capped at :data:`CHECKPOINT_MAX_BYTES`.
+- Progress is an append-only events table; creation, transitions, claims
+  and cancel requests are recorded automatically alongside explicit
+  :meth:`JobStore.record_event` calls.
+- :meth:`JobStore.export_bundle` writes a redacted evidence bundle
+  (``job.json`` + ``events.json``) with secret-looking keys stripped.
+- The database file is created/chmodded ``0600`` on a best-effort basis.
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import os
+import sqlite3
+import threading
+import uuid
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, Iterator, List, Optional, Union
+
+__all__ = [
+    "STATES",
+    "TERMINAL_STATES",
+    "TRANSITIONS",
+    "CHECKPOINT_MAX_BYTES",
+    "MAX_CHECKPOINT_BYTES",
+    "JobError",
+    "InvalidTransition",
+    "JobNotFound",
+    "Job",
+    "JobStore",
+    "redact_secrets",
+]
+
+#: Every state a coding job can be in, in lifecycle order.
+STATES = (
+    "queued",
+    "understanding",
+    "planning",
+    "implementing",
+    "testing",
+    "debugging",
+    "awaiting_approval",
+    "escalated",
+    "reporting",
+    "done",
+    "failed",
+    "cancelled",
+)
+
+#: States with no outgoing transitions.
+TERMINAL_STATES = frozenset({"done", "failed", "cancelled"})
+
+# Side exits available to most active (working) states: pause for a human,
+# escalate, wrap up early, or die.  ``awaiting_approval`` and ``escalated``
+# deliberately have narrower exits (see below).
+_SIDE_EXITS = frozenset(
+    {"awaiting_approval", "escalated", "reporting", "failed", "cancelled"}
+)
+
+#: Allowed state transitions.  Terminal states map to the empty set.
+TRANSITIONS: Dict[str, frozenset] = {
+    "queued": frozenset(
+        {"understanding", "awaiting_approval", "escalated", "failed", "cancelled"}
+    ),
+    "understanding": frozenset({"planning"}) | _SIDE_EXITS,
+    "planning": frozenset({"implementing", "understanding"}) | _SIDE_EXITS,
+    "implementing": frozenset({"testing", "debugging", "planning"}) | _SIDE_EXITS,
+    "testing": frozenset({"debugging", "implementing", "planning"}) | _SIDE_EXITS,
+    "debugging": frozenset({"implementing", "testing", "planning"}) | _SIDE_EXITS,
+    # A human decision resumes work (or ends the job); no silent wrap-up.
+    "awaiting_approval": frozenset(
+        {"implementing", "testing", "debugging", "planning", "cancelled", "failed"}
+    ),
+    # Escalation is resolved by re-queueing or abandoning the job.
+    "escalated": frozenset({"queued", "cancelled", "failed"}),
+    "reporting": frozenset({"done", "failed", "cancelled", "escalated"}),
+    "done": frozenset(),
+    "failed": frozenset(),
+    "cancelled": frozenset(),
+}
+
+#: States :meth:`JobStore.recover_interrupted` reports: work was in flight
+#: when the process died.  Queued jobs simply wait to be claimed, and
+#: awaiting_approval/escalated jobs are parked on a human, so none of
+#: those need recovery.
+_RECOVERABLE_STATES = (
+    "understanding",
+    "planning",
+    "implementing",
+    "testing",
+    "debugging",
+    "reporting",
+)
+
+#: Maximum serialized size of a checkpoint dict (256 KiB).
+CHECKPOINT_MAX_BYTES = 256 * 1024
+MAX_CHECKPOINT_BYTES = CHECKPOINT_MAX_BYTES
+
+_BUSY_TIMEOUT_MS = 10_000
+_SCHEMA_VERSION = "1"
+
+# Key fragments (lowercase) whose values are stripped from exported bundles.
+_SECRET_KEY_FRAGMENTS = (
+    "api_key",
+    "apikey",
+    "api-key",
+    "secret",
+    "token",
+    "password",
+    "passwd",
+    "credential",
+    "authorization",
+    "private_key",
+)
+_REDACTED = "[REDACTED]"
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS meta(
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS jobs(
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  id TEXT NOT NULL UNIQUE,
+  project_id TEXT,
+  workspace_root TEXT NOT NULL,
+  task TEXT NOT NULL,
+  state TEXT NOT NULL CHECK(state IN (
+    'queued','understanding','planning','implementing','testing',
+    'debugging','awaiting_approval','escalated','reporting',
+    'done','failed','cancelled')),
+  autonomy_level INTEGER NOT NULL CHECK(autonomy_level BETWEEN 0 AND 4),
+  trusted INTEGER NOT NULL DEFAULT 0 CHECK(trusted IN (0, 1)),
+  budget_json TEXT NOT NULL DEFAULT '{}',
+  checkpoint_json TEXT NOT NULL DEFAULT '{}',
+  result_json TEXT,
+  error TEXT,
+  cancel_requested INTEGER NOT NULL DEFAULT 0 CHECK(cancel_requested IN (0, 1)),
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  started_at TEXT,
+  finished_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_jobs_state_seq ON jobs(state, seq);
+CREATE INDEX IF NOT EXISTS idx_jobs_created ON jobs(created_at, seq);
+CREATE TABLE IF NOT EXISTS job_events(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  job_id TEXT NOT NULL REFERENCES jobs(id),
+  kind TEXT NOT NULL,
+  detail_json TEXT NOT NULL DEFAULT '{}',
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_job_events_job ON job_events(job_id, id);
+"""
+
+
+class JobError(RuntimeError, ValueError):
+    """Base error for the job store (also a ValueError for bad inputs)."""
+
+
+class InvalidTransition(JobError):
+    """Raised when a state transition is not in :data:`TRANSITIONS`."""
+
+
+class JobNotFound(JobError):
+    """Raised when no job exists with the given id."""
+
+
+@dataclass
+class Job:
+    """One coding job.  Timestamps are ISO-8601 UTC strings."""
+
+    id: str
+    project_id: Optional[str]
+    workspace_root: str
+    task: str
+    state: str
+    autonomy_level: int = 2
+    trusted: bool = False
+    budget: Dict[str, Any] = field(default_factory=dict)
+    checkpoint: Dict[str, Any] = field(default_factory=dict)
+    result: Optional[Dict[str, Any]] = None
+    error: Optional[str] = None
+    cancel_requested: bool = False
+    created_at: str = ""
+    updated_at: str = ""
+    started_at: Optional[str] = None
+    finished_at: Optional[str] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        """JSON-serializable dict copy (nested dicts are deep-copied)."""
+        return {
+            "id": self.id,
+            "project_id": self.project_id,
+            "workspace_root": self.workspace_root,
+            "task": self.task,
+            "state": self.state,
+            "autonomy_level": self.autonomy_level,
+            "trusted": self.trusted,
+            "budget": copy.deepcopy(self.budget),
+            "checkpoint": copy.deepcopy(self.checkpoint),
+            "result": copy.deepcopy(self.result),
+            "error": self.error,
+            "cancel_requested": self.cancel_requested,
+            "created_at": self.created_at,
+            "updated_at": self.updated_at,
+            "started_at": self.started_at,
+            "finished_at": self.finished_at,
+        }
+
+
+def redact_secrets(value: Any) -> Any:
+    """Deep-copy ``value``, replacing values of secret-looking keys.
+
+    A key is secret-looking when its lowercase form contains one of
+    ``api_key``/``apikey``/``api-key``/``secret``/``token``/``password``
+    (plus a few close cousins).  Recursion covers nested dicts and lists.
+    """
+    if isinstance(value, dict):
+        out: Dict[Any, Any] = {}
+        for key, item in value.items():
+            # "tokens" (plural) is a budget/count, not a credential:
+            # max_tokens must survive while refresh_token is stripped.
+            lowered = str(key).lower().replace("tokens", "")
+            if any(fragment in lowered for fragment in _SECRET_KEY_FRAGMENTS):
+                out[key] = _REDACTED
+            else:
+                out[key] = redact_secrets(item)
+        return out
+    if isinstance(value, (list, tuple)):
+        return [redact_secrets(item) for item in value]
+    return value
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _dumps(value: Any, what: str) -> str:
+    try:
+        return json.dumps(
+            value, ensure_ascii=False, sort_keys=True, allow_nan=False
+        )
+    except (TypeError, ValueError) as exc:
+        raise JobError(f"{what} is not JSON-serializable: {exc}") from exc
+
+
+def _checked_dict(value: Optional[Dict[str, Any]], what: str) -> Dict[str, Any]:
+    """Validate a JSON dict argument; return a detached copy via round-trip."""
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise JobError(f"{what} must be a dict, got {type(value).__name__}")
+    return json.loads(_dumps(value, what))
+
+
+def _checked_checkpoint(value: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    checkpoint = _checked_dict(value, "checkpoint")
+    size = len(_dumps(checkpoint, "checkpoint").encode("utf-8"))
+    if size > CHECKPOINT_MAX_BYTES:
+        raise JobError(
+            f"checkpoint is {size} bytes, exceeding the "
+            f"{CHECKPOINT_MAX_BYTES}-byte cap"
+        )
+    return checkpoint
+
+
+def _validate_limit(limit: int) -> int:
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+        raise JobError(f"limit must be a positive integer, got {limit!r}")
+    return limit
+
+
+class JobStore:
+    """SQLite-backed durable store for coding jobs.
+
+    ``path`` is the database file (parent directories are created);
+    ``":memory:"`` is accepted for tests.  One store instance is safe to
+    share between threads, and several instances/processes may open the
+    same file concurrently.
+    """
+
+    def __init__(self, path: Union[str, "os.PathLike[str]"]) -> None:
+        self._lock = threading.RLock()
+        self._closed = False
+        if isinstance(path, (str, os.PathLike)):
+            raw = os.fspath(path)
+        else:
+            raise JobError(f"path must be str or PathLike, got {type(path).__name__}")
+        self.path = Path(raw) if raw != ":memory:" else None
+        if self.path is not None:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            self._restrict_perms(self.path, create=True)
+        self._conn = sqlite3.connect(
+            raw,
+            timeout=_BUSY_TIMEOUT_MS / 1000.0,
+            isolation_level=None,  # explicit BEGIN IMMEDIATE below
+            check_same_thread=False,
+        )
+        try:
+            self._conn.row_factory = sqlite3.Row
+            self._conn.execute(f"PRAGMA busy_timeout={_BUSY_TIMEOUT_MS}")
+            self._conn.execute("PRAGMA foreign_keys=ON")
+            if self.path is not None:
+                self._conn.execute("PRAGMA journal_mode=WAL")
+            self._conn.execute("PRAGMA synchronous=FULL")
+            with self._write_tx():
+                # Not executescript(): it implicitly commits, which would
+                # break the surrounding BEGIN IMMEDIATE transaction.
+                for statement in _SCHEMA.split(";"):
+                    if statement.strip():
+                        self._conn.execute(statement)
+                self._conn.execute(
+                    "INSERT OR IGNORE INTO meta(key, value) VALUES (?, ?)",
+                    ("schema_version", _SCHEMA_VERSION),
+                )
+        except BaseException:
+            self._conn.close()
+            self._closed = True
+            raise
+        if self.path is not None:
+            for suffix in ("", "-wal", "-shm"):
+                self._restrict_perms(Path(str(self.path) + suffix))
+
+    # -- plumbing ---------------------------------------------------------
+
+    @staticmethod
+    def _restrict_perms(path: Path, create: bool = False) -> None:
+        try:
+            if create and not path.exists():
+                fd = os.open(path, os.O_CREAT | os.O_WRONLY, 0o600)
+                os.close(fd)
+            if path.exists():
+                os.chmod(path, 0o600)
+        except OSError:
+            pass  # best-effort only (e.g. exotic filesystems)
+
+    def _ensure_open(self) -> None:
+        if self._closed:
+            raise JobError("job store is closed")
+
+    @contextmanager
+    def _write_tx(self) -> Iterator[None]:
+        """BEGIN IMMEDIATE transaction; caller must hold ``self._lock``."""
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            yield
+        except BaseException:
+            if self._conn.in_transaction:
+                self._conn.execute("ROLLBACK")
+            raise
+        else:
+            self._conn.execute("COMMIT")
+
+    @staticmethod
+    def _row_to_job(row: sqlite3.Row) -> Job:
+        return Job(
+            id=row["id"],
+            project_id=row["project_id"],
+            workspace_root=row["workspace_root"],
+            task=row["task"],
+            state=row["state"],
+            autonomy_level=int(row["autonomy_level"]),
+            trusted=bool(row["trusted"]),
+            budget=json.loads(row["budget_json"]),
+            checkpoint=json.loads(row["checkpoint_json"]),
+            result=(
+                json.loads(row["result_json"])
+                if row["result_json"] is not None
+                else None
+            ),
+            error=row["error"],
+            cancel_requested=bool(row["cancel_requested"]),
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+            started_at=row["started_at"],
+            finished_at=row["finished_at"],
+        )
+
+    def _fetch(self, job_id: str) -> Job:
+        row = self._conn.execute(
+            "SELECT * FROM jobs WHERE id = ?", (job_id,)
+        ).fetchone()
+        if row is None:
+            raise JobNotFound(f"no such job: {job_id!r}")
+        return self._row_to_job(row)
+
+    @staticmethod
+    def _validate_job_id(job_id: Any) -> str:
+        if not isinstance(job_id, str) or not job_id:
+            raise JobError(f"job_id must be a non-empty string, got {job_id!r}")
+        return job_id
+
+    def _insert_event(
+        self, job_id: str, kind: str, detail: Union[Dict[str, Any], str]
+    ) -> int:
+        cursor = self._conn.execute(
+            "INSERT INTO job_events(job_id, kind, detail_json, created_at) "
+            "VALUES (?, ?, ?, ?)",
+            (job_id, kind, _dumps(detail, "event detail"), _now()),
+        )
+        return int(cursor.lastrowid)
+
+    def close(self) -> None:
+        with self._lock:
+            if not self._closed:
+                self._closed = True
+                self._conn.close()
+
+    def __enter__(self) -> "JobStore":
+        with self._lock:
+            self._ensure_open()
+        return self
+
+    def __exit__(self, *exc_info: Any) -> None:
+        self.close()
+
+    # -- CRUD -------------------------------------------------------------
+
+    def create_job(
+        self,
+        task: str,
+        workspace_root: Union[str, "os.PathLike[str]"],
+        *,
+        project_id: Optional[str] = None,
+        autonomy_level: int = 2,
+        trusted: bool = False,
+        budget: Optional[Dict[str, Any]] = None,
+        checkpoint: Optional[Dict[str, Any]] = None,
+    ) -> Job:
+        if not isinstance(task, str) or not task.strip():
+            raise JobError("task must be a non-empty string")
+        if isinstance(workspace_root, os.PathLike):
+            workspace_root = os.fspath(workspace_root)
+        if not isinstance(workspace_root, str) or not workspace_root.strip():
+            raise JobError("workspace_root must be a non-empty string or path")
+        if project_id is not None and (
+            not isinstance(project_id, str) or not project_id.strip()
+        ):
+            raise JobError("project_id must be None or a non-empty string")
+        if (
+            isinstance(autonomy_level, bool)
+            or not isinstance(autonomy_level, int)
+            or not 0 <= autonomy_level <= 4
+        ):
+            raise JobError(
+                f"autonomy_level must be an integer 0-4, got {autonomy_level!r}"
+            )
+        budget_dict = _checked_dict(budget, "budget")
+        checkpoint_dict = _checked_checkpoint(checkpoint)
+        job_id = str(uuid.uuid4())
+        now = _now()
+        with self._lock:
+            self._ensure_open()
+            with self._write_tx():
+                self._conn.execute(
+                    "INSERT INTO jobs(id, project_id, workspace_root, task, "
+                    "state, autonomy_level, trusted, budget_json, "
+                    "checkpoint_json, result_json, error, cancel_requested, "
+                    "created_at, updated_at, started_at, finished_at) "
+                    "VALUES (?, ?, ?, ?, 'queued', ?, ?, ?, ?, NULL, NULL, 0, "
+                    "?, ?, NULL, NULL)",
+                    (
+                        job_id,
+                        project_id,
+                        workspace_root,
+                        task,
+                        autonomy_level,
+                        1 if trusted else 0,
+                        _dumps(budget_dict, "budget"),
+                        _dumps(checkpoint_dict, "checkpoint"),
+                        now,
+                        now,
+                    ),
+                )
+                self._insert_event(job_id, "created", {"state": "queued"})
+                return self._fetch(job_id)
+
+    def get(self, job_id: str) -> Job:
+        job_id = self._validate_job_id(job_id)
+        with self._lock:
+            self._ensure_open()
+            return self._fetch(job_id)
+
+    def list_jobs(
+        self, state: Optional[str] = None, limit: int = 50
+    ) -> List[Job]:
+        """Newest first, optionally filtered to one state."""
+        if state is not None and state not in STATES:
+            raise JobError(f"unknown state: {state!r}")
+        limit = _validate_limit(limit)
+        with self._lock:
+            self._ensure_open()
+            if state is None:
+                rows = self._conn.execute(
+                    "SELECT * FROM jobs ORDER BY seq DESC LIMIT ?", (limit,)
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM jobs WHERE state = ? "
+                    "ORDER BY seq DESC LIMIT ?",
+                    (state, limit),
+                ).fetchall()
+            return [self._row_to_job(row) for row in rows]
+
+    # -- state machine ----------------------------------------------------
+
+    def _apply_transition(
+        self,
+        job: Job,
+        new_state: str,
+        *,
+        checkpoint: Optional[Dict[str, Any]] = None,
+        result: Optional[Dict[str, Any]] = None,
+        error: Optional[str] = None,
+        event_kind: str = "transition",
+        event_detail: Optional[Dict[str, Any]] = None,
+    ) -> Job:
+        """Validate + persist a transition.  Caller holds lock and write tx.
+
+        ``checkpoint``/``result``/``error`` replace the stored values when
+        given (not None) and are left untouched otherwise.
+        """
+        if new_state not in STATES:
+            raise JobError(f"unknown state: {new_state!r}")
+        if new_state not in TRANSITIONS[job.state]:
+            raise InvalidTransition(
+                f"job {job.id}: cannot transition {job.state} -> {new_state}"
+            )
+        if error is not None and not isinstance(error, str):
+            raise JobError(f"error must be a string or None, got {type(error).__name__}")
+        checkpoint_dict = (
+            _checked_checkpoint(checkpoint) if checkpoint is not None else None
+        )
+        result_dict = (
+            _checked_dict(result, "result") if result is not None else None
+        )
+        now = _now()
+        started_at = job.started_at
+        if started_at is None and new_state != "queued":
+            started_at = now
+        finished_at = now if new_state in TERMINAL_STATES else None
+        cancel_requested = job.cancel_requested
+        if new_state == "cancelled":
+            cancel_requested = True
+        elif new_state == "queued":
+            cancel_requested = False  # fresh start after escalation
+        self._conn.execute(
+            "UPDATE jobs SET state = ?, checkpoint_json = ?, result_json = ?, "
+            "error = ?, cancel_requested = ?, updated_at = ?, started_at = ?, "
+            "finished_at = ? WHERE id = ?",
+            (
+                new_state,
+                _dumps(
+                    checkpoint_dict if checkpoint_dict is not None else job.checkpoint,
+                    "checkpoint",
+                ),
+                _dumps(result_dict, "result")
+                if result_dict is not None
+                else (
+                    _dumps(job.result, "result") if job.result is not None else None
+                ),
+                error if error is not None else job.error,
+                1 if cancel_requested else 0,
+                now,
+                started_at,
+                finished_at,
+                job.id,
+            ),
+        )
+        detail: Dict[str, Any] = {"from": job.state, "to": new_state}
+        if event_detail:
+            detail.update(event_detail)
+        if error is not None:
+            detail["error"] = error
+        self._insert_event(job.id, event_kind, detail)
+        return self._fetch(job.id)
+
+    def transition(
+        self,
+        job_id: str,
+        new_state: str,
+        *,
+        checkpoint: Optional[Dict[str, Any]] = None,
+        result: Optional[Dict[str, Any]] = None,
+        error: Optional[str] = None,
+    ) -> Job:
+        """Move a job along :data:`TRANSITIONS`, stamping timestamps.
+
+        ``started_at`` is set on the first move out of ``queued`` and
+        ``finished_at`` when a terminal state is reached.  Given
+        ``checkpoint``/``result``/``error`` values replace the stored ones.
+        """
+        job_id = self._validate_job_id(job_id)
+        with self._lock:
+            self._ensure_open()
+            with self._write_tx():
+                job = self._fetch(job_id)
+                return self._apply_transition(
+                    job, new_state, checkpoint=checkpoint, result=result, error=error
+                )
+
+    def update_checkpoint(
+        self, job_id: str, checkpoint: Dict[str, Any], *, merge: bool = True
+    ) -> Job:
+        """Replace the checkpoint, or shallow-merge into it (default)."""
+        job_id = self._validate_job_id(job_id)
+        if not isinstance(checkpoint, dict):
+            raise JobError(
+                f"checkpoint must be a dict, got {type(checkpoint).__name__}"
+            )
+        incoming = _checked_dict(checkpoint, "checkpoint")
+        with self._lock:
+            self._ensure_open()
+            with self._write_tx():
+                job = self._fetch(job_id)
+                if job.state in TERMINAL_STATES:
+                    raise InvalidTransition(
+                        f"job {job.id} is {job.state}; checkpoint is final"
+                    )
+                merged = {**job.checkpoint, **incoming} if merge else incoming
+                merged = _checked_checkpoint(merged)
+                self._conn.execute(
+                    "UPDATE jobs SET checkpoint_json = ?, updated_at = ? "
+                    "WHERE id = ?",
+                    (_dumps(merged, "checkpoint"), _now(), job_id),
+                )
+                return self._fetch(job_id)
+
+    # -- cancellation -----------------------------------------------------
+
+    def request_cancel(self, job_id: str) -> Job:
+        """Ask a job to cancel.
+
+        A queued job is cancelled immediately; a running/parked job only
+        gets ``cancel_requested`` set (the worker checks
+        :meth:`is_cancel_requested` and winds down).  Terminal jobs are
+        returned unchanged.  Idempotent.
+        """
+        job_id = self._validate_job_id(job_id)
+        with self._lock:
+            self._ensure_open()
+            with self._write_tx():
+                job = self._fetch(job_id)
+                if job.state in TERMINAL_STATES:
+                    return job
+                if job.state == "queued":
+                    return self._apply_transition(
+                        job, "cancelled", event_kind="cancel_requested"
+                    )
+                if not job.cancel_requested:
+                    self._conn.execute(
+                        "UPDATE jobs SET cancel_requested = 1, updated_at = ? "
+                        "WHERE id = ?",
+                        (_now(), job_id),
+                    )
+                    self._insert_event(
+                        job_id, "cancel_requested", {"state": job.state}
+                    )
+                return self._fetch(job_id)
+
+    def is_cancel_requested(self, job_id: str) -> bool:
+        return self.get(job_id).cancel_requested
+
+    # -- events -----------------------------------------------------------
+
+    def record_event(
+        self, job_id: str, kind: str, detail: Union[Dict[str, Any], str]
+    ) -> int:
+        """Append a progress event; returns its event id."""
+        job_id = self._validate_job_id(job_id)
+        if not isinstance(kind, str) or not kind.strip():
+            raise JobError("event kind must be a non-empty string")
+        if not isinstance(detail, (dict, str)):
+            raise JobError(
+                f"event detail must be a dict or string, got {type(detail).__name__}"
+            )
+        if isinstance(detail, dict):
+            detail = _checked_dict(detail, "event detail")
+        with self._lock:
+            self._ensure_open()
+            with self._write_tx():
+                self._fetch(job_id)  # raise JobNotFound before inserting
+                return self._insert_event(job_id, kind, detail)
+
+    def events(self, job_id: str, limit: int = 200) -> List[Dict[str, Any]]:
+        """Events for a job in chronological order (oldest first)."""
+        job_id = self._validate_job_id(job_id)
+        limit = _validate_limit(limit)
+        with self._lock:
+            self._ensure_open()
+            self._fetch(job_id)
+            rows = self._conn.execute(
+                "SELECT * FROM job_events WHERE job_id = ? "
+                "ORDER BY id ASC LIMIT ?",
+                (job_id, limit),
+            ).fetchall()
+            return [self._row_to_event(row) for row in rows]
+
+    @staticmethod
+    def _row_to_event(row: sqlite3.Row) -> Dict[str, Any]:
+        return {
+            "id": int(row["id"]),
+            "job_id": row["job_id"],
+            "kind": row["kind"],
+            "detail": json.loads(row["detail_json"]),
+            "created_at": row["created_at"],
+        }
+
+    def _all_events(self, job_id: str) -> List[Dict[str, Any]]:
+        rows = self._conn.execute(
+            "SELECT * FROM job_events WHERE job_id = ? ORDER BY id ASC",
+            (job_id,),
+        ).fetchall()
+        return [self._row_to_event(row) for row in rows]
+
+    # -- scheduling / recovery ---------------------------------------------
+
+    def claim_next(self) -> Optional[Job]:
+        """Atomically claim the oldest queued job (-> ``understanding``).
+
+        The select-and-update runs under ``BEGIN IMMEDIATE``, so when
+        several claimants race (threads or processes) exactly one wins
+        each job; losers see the next queued job or ``None``.
+        """
+        with self._lock:
+            self._ensure_open()
+            with self._write_tx():
+                row = self._conn.execute(
+                    "SELECT * FROM jobs WHERE state = 'queued' "
+                    "ORDER BY seq ASC LIMIT 1"
+                ).fetchone()
+                if row is None:
+                    return None
+                job = self._row_to_job(row)
+                return self._apply_transition(
+                    job,
+                    "understanding",
+                    event_kind="claimed",
+                    event_detail={"via": "claim_next"},
+                )
+
+    def recover_interrupted(self) -> List[Job]:
+        """Jobs left mid-work by a dead process, oldest first.
+
+        Covers the active working states; queued jobs need no recovery
+        and awaiting_approval/escalated jobs are parked on a human.
+        Read-only: nothing is mutated, so callers decide how to resume.
+        """
+        placeholders = ", ".join("?" for _ in _RECOVERABLE_STATES)
+        with self._lock:
+            self._ensure_open()
+            rows = self._conn.execute(
+                f"SELECT * FROM jobs WHERE state IN ({placeholders}) "
+                "ORDER BY seq ASC",
+                _RECOVERABLE_STATES,
+            ).fetchall()
+            return [self._row_to_job(row) for row in rows]
+
+    # -- evidence bundle ----------------------------------------------------
+
+    def export_bundle(
+        self, job_id: str, dest_dir: Union[str, "os.PathLike[str]"]
+    ) -> Path:
+        """Write a redacted evidence bundle; returns the bundle directory.
+
+        Creates ``dest_dir`` if needed and writes ``job.json`` (the job,
+        secret-looking keys stripped recursively) and ``events.json``
+        (the full chronological event log, likewise redacted).  Files are
+        written via a temp file + rename and chmodded ``0600`` where
+        possible.
+        """
+        job_id = self._validate_job_id(job_id)
+        if not isinstance(dest_dir, (str, os.PathLike)):
+            raise JobError(
+                f"dest_dir must be str or PathLike, got {type(dest_dir).__name__}"
+            )
+        dest = Path(os.fspath(dest_dir))
+        with self._lock:
+            self._ensure_open()
+            job = self._fetch(job_id)
+            events = self._all_events(job_id)
+        dest.mkdir(parents=True, exist_ok=True)
+        self._write_json(dest / "job.json", redact_secrets(job.to_dict()))
+        self._write_json(dest / "events.json", redact_secrets(events))
+        return dest
+
+    @staticmethod
+    def _write_json(path: Path, payload: Any) -> None:
+        text = json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True)
+        tmp = path.with_name(path.name + ".tmp")
+        fd = os.open(tmp, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(text)
+                handle.write("\n")
+            os.replace(tmp, path)
+        except BaseException:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+            raise
+        JobStore._restrict_perms(path)
