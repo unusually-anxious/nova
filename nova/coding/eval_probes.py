@@ -1979,7 +1979,7 @@ def _g5():
         def handler(request):
             body = json.loads(request.content)
             calls.append(body["model"])
-            if body["model"] == "GLM-5.3-Flash" and len(calls) <= 2:
+            if body["model"] == "DeepSeek-V4.1-Flash" and len(calls) <= 2:
                 return httpx.Response(429, headers={"Retry-After": "0"})
             return httpx.Response(200, json=resp("fallback-ok", body["model"]))
 
@@ -1992,8 +1992,8 @@ def _g5():
         usage_rows = db.query("SELECT ok FROM usage_log")
         db.close()
         ok = result["content"] == "fallback-ok" \
-            and calls == ["GLM-5.3-Flash", "GLM-5.3-Flash",
-                          "DeepSeek-V4.1-Flash"] \
+            and calls == ["DeepSeek-V4.1-Flash", "DeepSeek-V4.1-Flash",
+                          "GLM-5.3-Flash"] \
             and len(usage_rows) == 3
         return ok, f"calls={calls} usage_log_rows={len(usage_rows)}"
 

@@ -99,6 +99,10 @@ class ConversationEngine:
         self.retriever = retriever
         self.model = model
         self.event_bus = event_bus
+        # Wired by AgentCore to DeliberationEngine.propose_goal. Chat
+        # may create a goal *proposal* on explicit execution intent;
+        # approval (step-up) still gates execution. None = disabled.
+        self.goal_proposer = None
 
     # -- persistence helpers -------------------------------------------
 
@@ -254,12 +258,36 @@ class ConversationEngine:
                 "crisis": False, "message_id": reply_id, "no_model": True,
                 "model_error": "empty completion",
             }
+        goal_proposal = None
+        if self.goal_proposer is not None:
+            from nova.core.intent import detect_execution_intent
+            intent = detect_execution_intent(text)
+            if intent:
+                try:
+                    goal_proposal = self.goal_proposer(
+                        intent["title"],
+                        intent["description"]
+                        + f"\n\n(Requested in chat conversation {cid}.)")
+                except Exception:  # noqa: BLE001 — proposal is best-effort
+                    logger.exception("chat goal proposal failed")
+                    goal_proposal = None
+                if goal_proposal:
+                    reply = reply.rstrip() + (
+                        "\n\nI've created a goal proposal for this "
+                        f"({goal_proposal['title']!r}). It will not run "
+                        "until you approve it in Goals (step-up "
+                        "confirmation); after approval it enters the "
+                        "autonomy loop, and sensitive steps still "
+                        "require their own approval.")
         reply_id = self._add_message(cid, "assistant", reply, emotion)
         await self._emit(cid, user_id, reply_id, crisis=False)
-        return {
+        out = {
             "conversation_id": cid, "reply": reply, "emotion": emotion,
             "crisis": False, "message_id": reply_id, "model": result.get("model"),
         }
+        if goal_proposal:
+            out["goal_proposal"] = goal_proposal
+        return out
 
     def _active_preferences(self) -> dict[str, str]:
         rows = self.db.query(
@@ -307,7 +335,8 @@ class ConversationEngine:
                  "factual sentences. Do not invent anything."},
                 {"role": "user", "content": transcript},
             ],
-            max_tokens=300,
+            model=getattr(self.config, 'structured_model', None),
+            max_tokens=600,
         )
         summary = result["content"]
         self.db.execute(

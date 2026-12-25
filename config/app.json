@@ -8,10 +8,11 @@
   "daily_token_budget": 500000,
   "dashboard_port": 8717,
   "endpoint": "https://api.tokenlab.amd.com/v1",
-  "fallback_model": "DeepSeek-V4.1-Flash",
+  "fallback_model": "GLM-5.3-Flash",
   "max_tokens": 1500,
-  "primary_model": "GLM-5.3-Flash",
+  "primary_model": "DeepSeek-V4.1-Flash",
   "quiet_hours": null,
+  "reasoning_model": "GLM-5.3-Flash",
   "scoring_weights": {
     "wc": 0.1,
     "wp": 0.3,
@@ -19,5 +20,6 @@
     "wu": 0.2,
     "wv": 0.25
   },
+  "structured_model": "DeepSeek-V4.1-Flash",
   "timezone": "UTC"
 }

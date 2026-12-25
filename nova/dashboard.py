@@ -1,6 +1,15 @@
 """Localhost-only FastAPI dashboard.
 
-Security model (v1.1):
+Security model (v1.1, localhost auto-session added):
+- On loopback only (server bound to loopback AND client connecting
+  from loopback), requests without a session get an automatic local
+  session: no sign-in on your own device. Set NOVA_REQUIRE_LOGIN=1 to
+  re-enable token login everywhere; a non-loopback bind always
+  requires token login. Threat model, honestly: any other process or
+  user account on the same device can reach a loopback dashboard, so
+  auto-session trusts the device, not just you. Host/Origin/CSRF
+  checks are retained (DNS-rebinding defense), and sensitive actions
+  still require token-verified step-up confirmation.
 - Login exchanges the dashboard token for a server-side session (30 min
   sliding, 12 h absolute cap). The session token is delivered ONLY via an
   HttpOnly SameSite=strict cookie — never in the JSON body (M3), so page
@@ -28,7 +37,9 @@ import contextlib
 import datetime as _dt
 import hashlib
 import json
+import ipaddress
 import logging
+import os
 import re
 import secrets
 import sqlite3
@@ -523,9 +534,74 @@ def _session_valid(core: AgentCore, session_hash: str) -> bool:
     return True
 
 
+_AUTO_SESSION_TOKEN = secrets.token_urlsafe(32)
+
+
+def _is_loopback_host(host: str | None) -> bool:
+    if not host:
+        return False
+    host = host.strip().strip("[]").lower()
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _auto_session_allowed(request: Request) -> bool:
+    """Localhost auto-session: loopback bind + loopback client only.
+
+    NOVA_REQUIRE_LOGIN=1 re-enables token login; a non-loopback bind
+    (ASGI server address or NOVA_BIND_HOST) always requires it. Test
+    clients (non-IP client host) never auto-authenticate.
+    """
+    if os.environ.get("NOVA_REQUIRE_LOGIN", "").strip() in ("1", "true", "yes"):
+        return False
+    bind = os.environ.get("NOVA_BIND_HOST", "").strip()
+    if bind and not _is_loopback_host(bind):
+        return False
+    server = request.scope.get("server") or (None, None)
+    server_host = str(server[0]) if server and server[0] else None
+    if server_host and server_host not in ("testserver", "testclient") \
+            and not _is_loopback_host(server_host):
+        return False
+    client_host = request.client.host if request.client else None
+    return _is_loopback_host(client_host)
+
+
+def _auto_actor(core: AgentCore) -> dict:
+    """Per-process automatic local session (row kept for step-up binding)."""
+    session_hash = _hash(_AUTO_SESSION_TOKEN)
+    now = _utcnow_dt()
+    expires = now + _dt.timedelta(seconds=SESSION_TTL_S)
+    absolute = now + _dt.timedelta(seconds=SESSION_ABSOLUTE_TTL_S)
+    try:
+        core.db.execute(
+            "INSERT INTO sessions(token_hash, created_at, expires_at,"
+            " absolute_expires_at) VALUES(?,?,?,?)"
+            " ON CONFLICT(token_hash) DO UPDATE SET revoked = 0,"
+            " expires_at = excluded.expires_at",
+            (session_hash, now.isoformat(timespec="seconds"),
+             expires.isoformat(timespec="seconds"),
+             absolute.isoformat(timespec="seconds")))
+    except sqlite3.OperationalError:
+        core.db.execute(
+            "INSERT INTO sessions(token_hash, created_at, expires_at)"
+            " VALUES(?,?,?) ON CONFLICT(token_hash) DO UPDATE"
+            " SET revoked = 0, expires_at = excluded.expires_at",
+            (session_hash, now.isoformat(timespec="seconds"),
+             expires.isoformat(timespec="seconds")))
+    return {"session_hash": session_hash, "auto_session": True,
+            "created_at": now.isoformat(timespec="seconds"),
+            "absolute_expires_at": absolute.isoformat(timespec="seconds")}
+
+
 async def get_actor(request: Request, core: AgentCore = Depends(get_core)) -> dict:
     token = _session_token(request)
     if not token:
+        if _auto_session_allowed(request):
+            return _auto_actor(core)
         raise HTTPException(401, "sign in first")
     session_hash = _hash(token)
     row = core.db.query_one(
@@ -1717,6 +1793,7 @@ def main() -> None:
 
     from nova.core.agent_core import _default_base_dir
     config = AgentConfig.from_file(_default_base_dir() / "config" / "app.json")
+    os.environ.setdefault("NOVA_BIND_HOST", "127.0.0.1")
     uvicorn.run(create_app(), host="127.0.0.1", port=config.dashboard_port)
 
 

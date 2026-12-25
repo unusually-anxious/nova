@@ -195,7 +195,9 @@ async def test_malformed_payload_graceful_and_settled(tmp_ws, payload):
         await mgr.chat([{"role": "user", "content": "hi"}],
                        model="GLM-5.3-Flash", max_tokens=1000)
     rows = mgr.db.query("SELECT * FROM usage_log")
-    assert len(rows) == 1 and rows[0]["ok"] == 0
+    # Explicit model falls back (GLM -> primary DeepSeek); both
+    # malformed attempts settle exactly once, neither leaks.
+    assert len(rows) == 2 and all(r["ok"] == 0 for r in rows)
     summary = mgr.usage_summary()
     assert summary["successful_requests"] == 0
     assert summary["reserved_successful_requests"] == 0

@@ -101,6 +101,7 @@ class AgentCore:
         self.mcp = McpBridge(self.tools)
         self.autonomy = DeliberationEngine(self.db, self.config, self.tools,
                                            self.model)
+        self.conversation.goal_proposer = self.autonomy.propose_goal
         self.scheduler = Scheduler(self.db)
         self.curiosity = CuriosityEngine(self.db, self.config, self.memory,
                                          self.model)

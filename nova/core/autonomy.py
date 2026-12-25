@@ -85,6 +85,12 @@ class DeliberationEngine:
         title = title.strip()
         if not title:
             raise ValueError("goal title must not be empty")
+        existing = self.db.query_one(
+            "SELECT id, title FROM goals WHERE status = 'proposed'"
+            " AND title = ?", (title,))
+        if existing:
+            return {"goal_id": existing["id"], "title": title,
+                    "status": "proposed", "deduplicated": True}
         gid = uuid.uuid4().hex
         with self.db.tx():
             self.db.execute(
@@ -217,7 +223,8 @@ class DeliberationEngine:
                 # budget thinking and truncate the JSON, which used to
                 # degrade planning to one unstructured, unexecuted task)
                 # and allow enough tokens for the step array.
-                model=self.config.fallback_model,
+                model=getattr(self.config, 'structured_model',
+                              self.config.fallback_model),
                 max_tokens=2000,
                 temperature=0.2,
             )

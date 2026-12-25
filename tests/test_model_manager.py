@@ -47,9 +47,9 @@ async def test_basic_inference_and_usage_log(tmp_ws):
     mgr = _mgr(handler)
     result = await mgr.chat([{"role": "user", "content": "hi"}])
     assert result["content"] == "Hello!"
-    assert result["model"] == "GLM-5.3-Flash"
-    assert seen_bodies[0]["model"] == "GLM-5.3-Flash"
-    assert seen_bodies[0]["max_tokens"] == 1500  # reasoning-aware default
+    assert result["model"] == "GLM-5.3-Flash"  # provider-reported name
+    assert seen_bodies[0]["model"] == "DeepSeek-V4.1-Flash"  # primary
+    assert seen_bodies[0]["max_tokens"] == 1500  # config default
     row = mgr.db.query_one("SELECT * FROM usage_log")
     assert row["ok"] == 1 and row["prompt_tokens"] == 10 and row["completion_tokens"] == 5
     db.close()
@@ -85,23 +85,23 @@ async def test_429_retries_same_model(tmp_ws):
 @pytest.mark.asyncio
 async def test_429_twice_falls_back(tmp_ws):
     def handler(request: httpx.Request) -> httpx.Response:
-        if json.loads(request.content)["model"] == "GLM-5.3-Flash":
+        if json.loads(request.content)["model"] == "DeepSeek-V4.1-Flash":
             return httpx.Response(429, headers={"Retry-After": "0"})
-        return httpx.Response(200, json=_resp("from fallback", model="DeepSeek-V4.1-Flash"))
+        return httpx.Response(200, json=_resp("from fallback", model="GLM-5.3-Flash"))
 
     mgr = _mgr(handler)
     result = await mgr.chat([{"role": "user", "content": "hi"}])
     assert result["content"] == "from fallback"
-    assert result["model"] == "DeepSeek-V4.1-Flash"
+    assert result["model"] == "GLM-5.3-Flash"
 
 
 @pytest.mark.asyncio
 async def test_401_does_not_fall_back(tmp_ws):
     # v1.1 (M16): auth errors must not be masked by fallback.
     def handler(request: httpx.Request) -> httpx.Response:
-        if json.loads(request.content)["model"] == "GLM-5.3-Flash":
+        if json.loads(request.content)["model"] == "DeepSeek-V4.1-Flash":
             return httpx.Response(401, json={"error": "unauthorized"})
-        return httpx.Response(200, json=_resp("fb", model="DeepSeek-V4.1-Flash"))
+        return httpx.Response(200, json=_resp("fb", model="GLM-5.3-Flash"))
 
     mgr = _mgr(handler)
     with pytest.raises(ModelError):
@@ -111,7 +111,7 @@ async def test_401_does_not_fall_back(tmp_ws):
 @pytest.mark.asyncio
 async def test_network_error_falls_back(tmp_ws):
     def handler(request: httpx.Request) -> httpx.Response:
-        if json.loads(request.content)["model"] == "GLM-5.3-Flash":
+        if json.loads(request.content)["model"] == "DeepSeek-V4.1-Flash":
             raise httpx.ConnectError("down")
         return httpx.Response(200, json=_resp("fb"))
 

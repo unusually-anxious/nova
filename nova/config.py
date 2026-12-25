@@ -161,8 +161,17 @@ class ScoringWeights:
 @dataclass
 class AgentConfig:
     endpoint: str = "https://api.tokenlab.amd.com/v1"
-    primary_model: str = "GLM-5.3-Flash"
-    fallback_model: str = "DeepSeek-V4.1-Flash"
+    # DeepSeek is primary for chat/structured output: live verification
+    # showed GLM-5.3-Flash reasoning overhead truncates/empties small
+    # completions, while DeepSeek answered cleanly with 0 reasoning
+    # tokens and faster. GLM remains the reasoning model (generous
+    # max_tokens enforced in ModelManager) and the chat fallback.
+    # Existing user configs keep their explicit values; only defaults
+    # changed (see docs/MODEL_BEHAVIOR.md migration note).
+    primary_model: str = "DeepSeek-V4.1-Flash"
+    fallback_model: str = "GLM-5.3-Flash"
+    structured_model: str = "DeepSeek-V4.1-Flash"
+    reasoning_model: str = "GLM-5.3-Flash"
     autonomy_level: int = 1
     # Legacy budget: successful model calls per day. Kept for compatibility;
     # daily_successful_model_calls defaults to this when unset.
@@ -188,6 +197,10 @@ class AgentConfig:
         self.endpoint = _validate_endpoint(self.endpoint)
         self.primary_model = _require_nonempty_str("primary_model", self.primary_model)
         self.fallback_model = _require_nonempty_str("fallback_model", self.fallback_model)
+        self.structured_model = _require_nonempty_str(
+            "structured_model", self.structured_model)
+        self.reasoning_model = _require_nonempty_str(
+            "reasoning_model", self.reasoning_model)
         self.autonomy_level = _require_int("autonomy_level", self.autonomy_level, 0, 4)
         self.daily_model_calls = _require_int("daily_model_calls", self.daily_model_calls, 1)
         self.daily_model_requests = _require_int(
@@ -233,6 +246,8 @@ class AgentConfig:
             "endpoint": self.endpoint,
             "primary_model": self.primary_model,
             "fallback_model": self.fallback_model,
+            "structured_model": self.structured_model,
+            "reasoning_model": self.reasoning_model,
             "autonomy_level": self.autonomy_level,
             "daily_model_calls": self.daily_model_calls,
             "daily_model_requests": self.daily_model_requests,
@@ -259,7 +274,8 @@ class AgentConfig:
             raise ConfigError("config must be a JSON object")
         kwargs: dict[str, Any] = {}
         simple = {
-            "endpoint", "primary_model", "fallback_model", "autonomy_level",
+            "endpoint", "primary_model", "fallback_model",
+            "structured_model", "reasoning_model", "autonomy_level",
             "daily_model_calls", "daily_model_requests",
             "daily_successful_model_calls", "daily_token_budget",
             "daily_autonomous_actions", "max_tokens",

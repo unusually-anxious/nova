@@ -333,8 +333,11 @@
   </div>
   <div class="card">
     <h3>Sign in</h3>
-    <p class="muted">Use the dashboard token generated on first boot. It is shown
-      exactly once and cannot be recovered from the stored hash.</p>
+    <p class="muted">On this device (localhost) NOVA signs you in
+      automatically. This token sign-in appears only when login is
+      required (NOVA_REQUIRE_LOGIN=1 or a non-localhost connection).
+      Use the dashboard token generated on first boot; sensitive
+      actions still ask for confirmation.</p>
     <label class="sr-only" for="login-token">Dashboard token</label>
     <input id="login-token" type="password" placeholder="dashboard token"
            autocomplete="current-password">
@@ -928,6 +931,12 @@ async function sendChat() {
     renderMessage(out.crisis ? "crisis" : "assistant",
       (out.reply && out.reply.trim()) ? out.reply
         : "(empty reply — refresh to check saved history)");
+    if (out.goal_proposal) {
+      renderMessage("assistant",
+        "Goal proposal created: " + out.goal_proposal.title +
+        " — approve it in Goals to start execution.");
+      toast("Goal proposal created — approve in Goals");
+    }
     if (out.model) {
       const pill = $("status-model-name");
       pill.textContent = out.model;

@@ -211,7 +211,7 @@ async def test_planner_routes_structured_and_parses_fenced_json(tmp_ws):
     tasks = await engine.plan_goal(goal["goal_id"])
     assert tasks and tasks[0]["tool_name"] == "note_write"
     # Structured call routed to fallback model with a larger budget.
-    assert model.kwargs[0].get("model") == config.fallback_model
+    assert model.kwargs[0].get("model") == config.structured_model
     assert model.kwargs[0].get("max_tokens", 0) >= 2000
     db.close()
 
