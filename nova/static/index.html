@@ -48,7 +48,6 @@
          background: #223052; color: var(--accent); }
   .tag.warn { color: var(--warn); } .tag.bad { color: var(--bad); } .tag.ok { color: var(--ok); }
   .muted { color: var(--dim); font-size: 13px; }
-  /* chat */
   #chat-log { display: flex; flex-direction: column; gap: 10px; min-height: 300px;
               max-height: 55vh; overflow-y: auto; padding: 4px; }
   .bubble { max-width: 82%; padding: 10px 14px; border-radius: 14px; white-space: pre-wrap; }
@@ -60,23 +59,46 @@
   .kv { display: flex; justify-content: space-between; padding: 6px 0;
         border-bottom: 1px dashed var(--line); font-size: 14px; }
   pre { background: var(--panel2); padding: 10px; border-radius: 8px;
-        overflow-x: auto; font-size: 12px; }
+        overflow-x: auto; font-size: 12px; white-space: pre-wrap; }
   .toast { position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%);
            background: var(--panel2); border: 1px solid var(--accent);
            padding: 10px 18px; border-radius: 10px; z-index: 50; }
+  .overlay { position: fixed; inset: 0; background: rgba(0,0,0,.65); z-index: 60;
+             display: flex; align-items: center; justify-content: center; }
+  .dialog { background: var(--panel); border: 1px solid var(--line);
+            border-radius: var(--radius); padding: 20px; width: min(400px, 92vw); }
+  .dialog h3 { margin-top: 0; }
 </style>
 </head>
 <body>
 
-<!-- Login -->
+<!-- Login: session arrives only as an HttpOnly cookie; no token in JS (M3). -->
 <div id="login-view" class="login-wrap">
   <div class="card">
     <h3>Sign in to NOVA</h3>
-    <p class="muted">Use the dashboard token generated on first boot
-      (<code>python3 -c "from nova.credentials import SecretStore; ..."</code>).</p>
-    <input id="login-token" type="password" placeholder="dashboard token">
-    <p><button class="primary" style="width:100%" onclick="login()">Sign in</button></p>
+    <p class="muted">Use the dashboard token generated on first boot. It is shown
+      exactly once and cannot be recovered from the stored hash.</p>
+    <input id="login-token" type="password" placeholder="dashboard token"
+           autocomplete="current-password">
+    <p><button class="primary" id="login-btn" style="width:100%">Sign in</button></p>
     <div id="login-error" class="muted" style="color:var(--bad)"></div>
+  </div>
+</div>
+
+<!-- Step-up dialog: masked in-page password field, never a browser prompt dialog (M3). -->
+<div id="stepup-overlay" class="overlay hidden" role="dialog" aria-modal="true"
+     aria-labelledby="stepup-title">
+  <div class="dialog">
+    <h3 id="stepup-title">Confirm sensitive change</h3>
+    <p class="muted" id="stepup-action"></p>
+    <p class="muted">Re-enter your dashboard token to authorize exactly this action.</p>
+    <input id="stepup-token" type="password" placeholder="dashboard token"
+           autocomplete="current-password">
+    <div id="stepup-error" class="muted" style="color:var(--bad)"></div>
+    <p class="row">
+      <button id="stepup-cancel">Cancel</button>
+      <button class="primary" id="stepup-confirm">Authorize</button>
+    </p>
   </div>
 </div>
 
@@ -88,7 +110,7 @@
     <span id="status-model" class="status-pill"></span>
     <span id="status-stop" class="status-pill hidden" style="color:var(--bad)"></span>
     <span class="spacer"></span>
-    <button onclick="logout()">Sign out</button>
+    <button id="logout-btn">Sign out</button>
   </header>
   <nav id="tabs">
     <button data-tab="chat" class="active">Chat</button>
@@ -107,10 +129,9 @@
       <div class="card">
         <div id="chat-log"></div>
         <div class="row" style="margin-top:10px">
-          <input id="chat-input" placeholder="Say something to NOVA..."
-                 onkeydown="if(event.key==='Enter')sendChat()">
-          <button style="flex:0 0 auto" onclick="toggleMic()" id="mic-btn">&#127908;</button>
-          <button class="primary" style="flex:0 0 auto" onclick="sendChat()">Send</button>
+          <input id="chat-input" placeholder="Say something to NOVA...">
+          <button style="flex:0 0 auto" id="mic-btn" title="Voice input">&#127908;</button>
+          <button class="primary" style="flex:0 0 auto" id="send-btn">Send</button>
         </div>
         <label class="muted"><input type="checkbox" id="speak-replies" style="width:auto">
           Speak replies aloud</label>
@@ -121,19 +142,24 @@
       <div class="card">
         <h3>Daily briefing</h3>
         <div id="briefing"></div>
-        <p><button onclick="loadBriefing()">Refresh</button></p>
+        <p><button id="briefing-refresh">Refresh</button></p>
       </div>
       <div class="card">
         <h3>Run an autonomy cycle</h3>
         <p class="muted">Executes queued tasks from approved goals, within the
-          autonomy level and daily action budget.</p>
-        <button class="primary" onclick="runCycle()">Run cycle</button>
+          autonomy level and daily action budget. Sensitive: asks for step-up.</p>
+        <button class="primary" id="run-cycle-btn">Run cycle</button>
         <div id="cycle-result" style="margin-top:10px"></div>
       </div>
       <div class="card">
         <h3>Curiosity</h3>
         <div id="curiosity"></div>
-        <button onclick="generateCuriosity()">Suggest a research question</button>
+        <button id="curiosity-generate-btn">Suggest a research question</button>
+        <p class="row" style="margin-top:12px">
+          <input id="topic-input" placeholder="interest topic, e.g. astronomy">
+          <button id="topic-add-btn" style="flex:0 0 auto">Add topic</button>
+        </p>
+        <div id="topic-list"></div>
       </div>
     </section>
 
@@ -154,20 +180,26 @@
                  style="max-width:110px">
         </div>
         <p><textarea id="mem-content" rows="2" placeholder="e.g. Favorite tea is jasmine green tea"></textarea></p>
-        <button class="primary" onclick="addMemory()">Store</button>
+        <button class="primary" id="mem-add-btn">Store</button>
+        <span class="muted">confirmed_fact asks for step-up.</span>
       </div>
       <div class="card">
         <h3>Search</h3>
         <div class="row">
-          <input id="mem-query" placeholder="search memories..." oninput="loadMemories()">
+          <input id="mem-query" placeholder="search memories...">
         </div>
         <div id="mem-list" style="margin-top:10px"></div>
       </div>
       <div class="card">
+        <h3>Memory contradictions</h3>
+        <div id="contradiction-list"></div>
+        <button id="contradictions-refresh">Refresh</button>
+      </div>
+      <div class="card">
         <h3>Privacy</h3>
         <div class="row">
-          <button onclick="exportMemories()">Export all (JSON)</button>
-          <button class="danger" onclick="purgeMemories()">Soft-delete all</button>
+          <button id="mem-export-btn">Export active (JSON)</button>
+          <button class="danger" id="mem-purge-btn">Hard-delete all</button>
         </div>
       </div>
     </section>
@@ -177,15 +209,24 @@
         <h3>New goal proposal</h3>
         <div class="row"><input id="goal-title" placeholder="title"></div>
         <p><input id="goal-desc" placeholder="description"></p>
-        <button class="primary" onclick="proposeGoal()">Propose</button>
+        <button class="primary" id="goal-propose-btn">Propose</button>
       </div>
       <div class="card"><h3>Goals</h3><div id="goal-list"></div>
-        <button onclick="loadGoals()">Refresh</button></div>
+        <button id="goals-refresh">Refresh</button></div>
     </section>
 
     <section id="tab-proposals" class="hidden">
       <div class="card"><h3>Pending proposals</h3><div id="proposal-list"></div>
-        <button onclick="loadProposals()">Refresh</button></div>
+        <button id="proposals-refresh">Refresh</button></div>
+      <div class="card">
+        <h3>Preferences</h3>
+        <div id="preference-list"></div>
+        <p class="row">
+          <input id="pref-key" placeholder="key, e.g. tone">
+          <input id="pref-value" placeholder="value, e.g. concise">
+          <button id="pref-save-btn" style="flex:0 0 auto">Save feedback</button>
+        </p>
+      </div>
     </section>
 
     <section id="tab-reminders" class="hidden">
@@ -196,15 +237,15 @@
           <input id="rem-due" type="datetime-local">
           <input id="rem-repeat" type="number" placeholder="repeat (seconds)" style="max-width:160px">
         </p>
-        <button class="primary" onclick="addReminder()">Add</button>
-        <button onclick="fireDue()">Check due now</button>
+        <button class="primary" id="rem-add-btn">Add</button>
+        <button id="rem-fire-btn">Check due now</button>
       </div>
       <div class="card"><h3>Scheduled</h3><div id="reminder-list"></div></div>
     </section>
 
     <section id="tab-activity" class="hidden">
-      <div class="card"><h3>Decision & activity log</h3><div id="activity-list"></div>
-        <button onclick="loadActivity()">Refresh</button></div>
+      <div class="card"><h3>Decision &amp; activity log</h3><div id="activity-list"></div>
+        <button id="activity-refresh">Refresh</button></div>
     </section>
 
     <section id="tab-ops" class="hidden">
@@ -215,7 +256,7 @@
       <div class="card">
         <h3>Needs review (recovery)</h3>
         <div id="review-list"></div>
-        <button onclick="loadOps()">Refresh</button>
+        <button id="ops-refresh">Refresh</button>
       </div>
     </section>
 
@@ -237,7 +278,7 @@
             <option value="3">3 — Autonomous</option>
             <option value="4">4 — Experimental</option>
           </select>
-          <button class="primary" onclick="setAutonomy()">Apply</button>
+          <button class="primary" id="autonomy-apply-btn">Apply</button>
         </div>
       </div>
       <div class="card">
@@ -247,72 +288,133 @@
       <div class="card">
         <h3>Emergency stop</h3>
         <p class="muted">Halts all tool execution immediately and revokes sessions.</p>
-        <button class="danger" onclick="emergencyStop()">EMERGENCY STOP</button>
-        <button onclick="clearStop()">Clear stop</button>
+        <button class="danger" id="emergency-stop-btn">EMERGENCY STOP</button>
+        <button id="emergency-clear-btn">Clear stop</button>
       </div>
     </section>
   </main>
 </div>
 
 <script>
-let TOKEN = sessionStorage.getItem("nova_token") || "";
+"use strict";
+/* Cookie-only auth (M3): the session token lives in an HttpOnly cookie and is
+   never visible to this script. All server data is rendered with DOM APIs and
+   textContent — no HTML interpolation anywhere (M4). */
 const $ = (id) => document.getElementById(id);
+let convId = null;
+let eventsSource = null;
+let recognition = null;
+let listening = false;
 
-async function api(path, method = "GET", body) {
-  const opts = { method, headers: { "Authorization": "Bearer " + TOKEN } };
+function el(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined && text !== null) node.textContent = String(text);
+  return node;
+}
+function tag(text, cls) { return el("span", "tag" + (cls ? " " + cls : ""), text); }
+function button(label, handler, cls) {
+  const b = el("button", cls || "", label);
+  b.addEventListener("click", handler);
+  return b;
+}
+function clear(node) { while (node.firstChild) node.removeChild(node.firstChild); }
+function emptyNote(node, text) { clear(node); node.appendChild(el("p", "muted", text)); }
+function item() { return el("div", "list-item"); }
+
+async function api(path, method, body, stepupNonce) {
+  const opts = { method: method || "GET", credentials: "same-origin", headers: {} };
   if (body !== undefined) {
     opts.headers["Content-Type"] = "application/json";
     opts.body = JSON.stringify(body);
   }
+  if (stepupNonce) opts.headers["X-Nova-Stepup"] = stepupNonce;
   const resp = await fetch(path, opts);
   if (resp.status === 401) { showLogin(); throw new Error("unauthorized"); }
   if (!resp.ok) {
     const detail = await resp.json().catch(() => ({ detail: resp.statusText }));
-    throw new Error(detail.detail || JSON.stringify(detail));
+    throw new Error(typeof detail.detail === "string"
+      ? detail.detail : JSON.stringify(detail.detail || detail));
   }
   return resp.json();
 }
 
-function toast(msg, isErr = false) {
-  const el = document.createElement("div");
-  el.className = "toast";
-  if (isErr) el.style.borderColor = "var(--bad)";
-  el.textContent = msg;
-  document.body.appendChild(el);
-  setTimeout(() => el.remove(), 3500);
-}
+/* Step-up: masked dialog; the nonce is bound server-side to this exact
+   method + resource and to this session (M1). */
+let stepupResolve = null;
+let stepupReject = null;
+let stepupMethod = "";
+let stepupResource = "";
 
-async function requireStepup() {
-  const token = prompt("Re-enter your dashboard token to authorize this sensitive change:");
-  if (!token) throw new Error("cancelled");
-  const out = await api("/api/security/stepup", "POST", { token });
-  return out.nonce;
+function requireStepup(method, resource) {
+  stepupMethod = method;
+  stepupResource = resource;
+  $("stepup-action").textContent = method + " " + resource;
+  $("stepup-error").textContent = "";
+  $("stepup-token").value = "";
+  $("stepup-overlay").classList.remove("hidden");
+  $("stepup-token").focus();
+  return new Promise((resolve, reject) => {
+    stepupResolve = resolve;
+    stepupReject = reject;
+  });
+}
+function closeStepup() {
+  $("stepup-overlay").classList.add("hidden");
+  $("stepup-token").value = "";
+}
+async function confirmStepup() {
+  const token = $("stepup-token").value;
+  try {
+    const out = await api("/api/security/stepup", "POST",
+      { token: token, method: stepupMethod, resource: stepupResource });
+    closeStepup();
+    if (stepupResolve) stepupResolve(out.nonce);
+  } catch (e) {
+    $("stepup-token").value = "";
+    $("stepup-error").textContent = e.message;
+  }
+}
+function cancelStepup() {
+  closeStepup();
+  if (stepupReject) stepupReject(new Error("cancelled"));
+}
+async function sensitiveApi(path, method, body) {
+  const nonce = await requireStepup(method, path);
+  return api(path, method, body, nonce);
+}
+function reportError(e) { if (e.message !== "cancelled") toast(e.message, true); }
+
+function toast(msg, isErr) {
+  const node = el("div", "toast", msg);
+  if (isErr) node.style.borderColor = "var(--bad)";
+  document.body.appendChild(node);
+  setTimeout(() => node.remove(), 3500);
 }
 
 async function login() {
   try {
     const resp = await fetch("/api/login", { method: "POST",
+      credentials: "same-origin",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ token: $("login-token").value }) });
+    $("login-token").value = "";
     if (!resp.ok) {
       const d = await resp.json().catch(() => ({}));
       $("login-error").textContent = d.detail || "sign-in failed";
       return;
     }
-    const data = await resp.json();
-    TOKEN = data.session_token;
-    sessionStorage.setItem("nova_token", TOKEN);
     showApp();
   } catch (e) { $("login-error").textContent = String(e); }
 }
 
-function logout() {
-  api("/api/logout", "POST").catch(() => {});
-  sessionStorage.removeItem("nova_token");
+async function logout() {
+  try { await api("/api/logout", "POST"); } catch (e) { /* already out */ }
   showLogin();
 }
 
 function showLogin() {
+  if (eventsSource) { eventsSource.close(); eventsSource = null; }
   $("app-view").classList.add("hidden");
   $("login-view").classList.remove("hidden");
 }
@@ -320,23 +422,25 @@ function showLogin() {
 function showApp() {
   $("login-view").classList.add("hidden");
   $("app-view").classList.remove("hidden");
-  loadHealth(); loadBriefing(); loadMemories(); loadGoals(); loadProposals();
-  loadReminders(); loadActivity(); loadOps(); loadTools(); loadPersonality();
+  loadHealth(); loadBriefing(); loadMemories(); loadContradictions();
+  loadGoals(); loadProposals(); loadPreferences(); loadReminders();
+  loadActivity(); loadOps(); loadTools(); loadPersonality(); loadTopics();
   connectEvents();
 }
 
-document.querySelectorAll("#tabs button").forEach(btn => {
-  btn.onclick = () => {
-    document.querySelectorAll("#tabs button").forEach(b => b.classList.remove("active"));
+document.querySelectorAll("#tabs button").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    document.querySelectorAll("#tabs button").forEach((b) => b.classList.remove("active"));
     btn.classList.add("active");
-    document.querySelectorAll("main > section").forEach(s => s.classList.add("hidden"));
+    document.querySelectorAll("main > section").forEach((s) => s.classList.add("hidden"));
     $("tab-" + btn.dataset.tab).classList.remove("hidden");
-  };
+  });
 });
 
 /* ---- health & status ---- */
 async function loadHealth() {
   const h = await api("/api/health");
+  if (!h.initialized) return;
   $("status-autonomy").textContent = "Autonomy L" + h.autonomy_level;
   $("status-model").textContent = h.model_configured ? "Model ready" : "No API key";
   $("status-model").style.color = h.model_configured ? "var(--ok)" : "var(--warn)";
@@ -354,334 +458,565 @@ async function sendChat() {
   appendBubble("user", text);
   try {
     const out = await api("/api/chat", "POST",
-      { message: text, conversation_id: window.convId || null });
-    window.convId = out.conversation_id;
+      { message: text, conversation_id: convId });
+    convId = out.conversation_id;
     appendBubble(out.crisis ? "crisis" : "assistant", out.reply);
     if ($("speak-replies").checked && "speechSynthesis" in window) {
-      const u = new SpeechSynthesisUtterance(out.reply);
-      speechSynthesis.speak(u);
+      speechSynthesis.speak(new SpeechSynthesisUtterance(out.reply));
     }
   } catch (e) { appendBubble("assistant", "Error: " + e.message); }
 }
-
 function appendBubble(role, text) {
   const log = $("chat-log");
-  const el = document.createElement("div");
-  el.className = "bubble " + role;
-  el.textContent = text;
-  log.appendChild(el);
+  log.appendChild(el("div", "bubble " + role, text));
   log.scrollTop = log.scrollHeight;
 }
-
-let listening = false;
 function toggleMic() {
   const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
   if (!SR) { toast("Speech recognition not available in this browser", true); return; }
-  if (listening) { recognition.stop(); return; }
+  if (listening && recognition) { recognition.stop(); return; }
   recognition = new SR();
   recognition.lang = "en-US";
-  recognition.onresult = (e) => { $("chat-input").value = e.results[0][0].transcript; sendChat(); };
+  recognition.onresult = (e) => {
+    $("chat-input").value = e.results[0][0].transcript;
+    sendChat();
+  };
   recognition.onend = () => { listening = false; $("mic-btn").style.opacity = 1; };
   recognition.start();
   listening = true;
   $("mic-btn").style.opacity = 0.5;
 }
 
-/* ---- SSE ---- */
+/* ---- SSE (cookie-authenticated by the browser) ---- */
 function connectEvents() {
-  if (window.eventsSource) window.eventsSource.close();
-  window.eventsSource = new EventSource("/api/events");
+  if (eventsSource) eventsSource.close();
+  eventsSource = new EventSource("/api/events");
+  eventsSource.onmessage = (e) => {
+    try {
+      const payload = JSON.parse(e.data);
+      if (payload.kind === "reminder") toast("Reminder: " + (payload.message || ""));
+      if (payload.kind === "emergency_stop") showLogin();
+    } catch (err) { /* ignore malformed events */ }
+  };
 }
 
 /* ---- briefing / curiosity / cycle ---- */
+function briefingSection(parent, title, rows, render) {
+  if (!rows || !rows.length) return;
+  const h = el("h3", "", title);
+  h.style.margin = "10px 0 4px";
+  parent.appendChild(h);
+  rows.forEach((r) => parent.appendChild(render(r)));
+}
 async function loadBriefing() {
   const b = await api("/api/briefing");
-  const el = $("briefing");
-  const section = (title, rows) => rows.length
-    ? `<h3 style="margin:10px 0 4px">${title}</h3>` + rows.map(r => `<div class="list-item">${r}</div>`).join("")
-    : "";
-  el.innerHTML =
-    section("Active goals", b.goals.map(g => `${esc(g.title)} <span class="tag">${g.status}</span>`)) +
-    section("Pending approvals", b.pending_approvals.map(o => `${esc(o.tool_name)} <span class="tag warn">approval</span>`)) +
-    section("Needs review", b.needs_review.map(o => `${esc(o.tool_name)} <span class="tag bad">review</span>`)) +
-    section("Overdue reminders", b.overdue_reminders.map(r => esc(r.message))) +
-    (b.curiosity_question ? `<h3 style="margin:10px 0 4px">Curiosity</h3><div class="list-item">${esc(b.curiosity_question)}</div>` : "") ||
-    '<p class="muted">All quiet. No goals, approvals or overdue reminders.</p>';
+  const root = $("briefing");
+  clear(root);
+  briefingSection(root, "Active goals", b.goals, (g) => {
+    const d = item(); d.append(document.createTextNode(g.title), tag(g.status)); return d;
+  });
+  briefingSection(root, "Pending approvals", b.pending_approvals, (o) => {
+    const d = item(); d.append(document.createTextNode(o.tool_name), tag("approval", "warn")); return d;
+  });
+  briefingSection(root, "Needs review", b.needs_review, (o) => {
+    const d = item(); d.append(document.createTextNode(o.tool_name), tag("review", "bad")); return d;
+  });
+  briefingSection(root, "Overdue reminders", b.overdue_reminders,
+    (r) => itemWithText(r.message));
+  if (b.curiosity_question) {
+    briefingSection(root, "Curiosity", [b.curiosity_question], (q) => itemWithText(q));
+  }
+  if (!root.firstChild) {
+    root.appendChild(el("p", "muted",
+      "All quiet. No goals, approvals or overdue reminders."));
+  }
 }
+function itemWithText(text) { const d = item(); d.textContent = text; return d; }
 
 async function runCycle() {
   try {
-    const out = await api("/api/autonomy/run-cycle", "POST");
-    $("cycle-result").innerHTML = "<pre>" + esc(JSON.stringify(out, null, 2)) + "</pre>";
-  } catch (e) { toast(e.message, true); }
+    const out = await sensitiveApi("/api/autonomy/run-cycle", "POST");
+    const root = $("cycle-result");
+    clear(root);
+    root.appendChild(el("pre", "", JSON.stringify(out, null, 2)));
+    loadOps(); loadActivity();
+  } catch (e) { reportError(e); }
 }
 
 async function generateCuriosity() {
-  const out = await api("/api/curiosity/generate", "POST");
-  $("curiosity").innerHTML = out.question
-    ? `<div class="list-item">${esc(out.question)}<br><span class="muted">${esc(out.why || "")}</span></div>`
-    : '<p class="muted">' + esc(out.why || "No question this cycle.") + "</p>";
+  try {
+    const out = await api("/api/curiosity/generate", "POST");
+    const root = $("curiosity");
+    clear(root);
+    if (out.question) {
+      const d = item();
+      d.append(document.createTextNode(out.question), el("br"),
+               el("span", "muted", out.why || ""));
+      root.appendChild(d);
+    } else {
+      root.appendChild(el("p", "muted", out.why || "No question this cycle."));
+    }
+  } catch (e) { reportError(e); }
+}
+
+async function loadTopics() {
+  const rows = await api("/api/curiosity/topics").catch(() => []);
+  const root = $("topic-list");
+  if (!rows.length) { emptyNote(root, "No interest topics yet."); return; }
+  clear(root);
+  rows.forEach((t) => {
+    const d = item();
+    d.append(document.createTextNode(t.topic));
+    if (t.muted) d.appendChild(tag("muted", "warn"));
+    else {
+      const b = button("Mute", async () => {
+        try {
+          await api("/api/curiosity/topics/" + encodeURIComponent(t.topic) + "/mute", "POST");
+          loadTopics();
+        } catch (e) { reportError(e); }
+      });
+      b.style.float = "right";
+      d.appendChild(b);
+    }
+    root.appendChild(d);
+  });
+}
+async function addTopic() {
+  const topic = $("topic-input").value.trim();
+  if (!topic) return;
+  try {
+    await api("/api/curiosity/topics", "POST", { topic: topic });
+    $("topic-input").value = "";
+    loadTopics(); toast("Topic added");
+  } catch (e) { reportError(e); }
 }
 
 /* ---- memory ---- */
 async function loadMemories() {
   const q = $("mem-query").value.trim();
   const rows = await api("/api/memories" + (q ? "?query=" + encodeURIComponent(q) : ""));
-  $("mem-list").innerHTML = rows.map(m =>
-    `<div class="list-item">${esc(m.content)}
-      <span class="tag">${m.origin}</span>
-      <span class="tag">imp ${m.importance}</span>
-      <button style="float:right" onclick="deleteMemory(${m.id})">Delete</button>
-     </div>`).join("") || '<p class="muted">No memories yet.</p>';
-}
-
-async function addMemory() {
-  try {
-    await api("/api/memories", "POST", {
-      kind: $("mem-kind").value, origin: $("mem-origin").value,
-      content: $("mem-content").value, importance: parseFloat($("mem-importance").value),
+  const root = $("mem-list");
+  if (!rows.length) { emptyNote(root, "No memories yet."); return; }
+  clear(root);
+  rows.forEach((m) => {
+    const d = item();
+    d.append(document.createTextNode(m.content), tag(m.origin),
+             tag("imp " + m.importance));
+    const b = button("Delete", async () => {
+      try {
+        await sensitiveApi("/api/memories/" + m.id, "DELETE");
+        loadMemories();
+      } catch (e) { reportError(e); }
     });
+    b.style.float = "right";
+    d.appendChild(b);
+    root.appendChild(d);
+  });
+}
+async function addMemory() {
+  const body = {
+    kind: $("mem-kind").value, origin: $("mem-origin").value,
+    content: $("mem-content").value,
+    importance: parseFloat($("mem-importance").value),
+  };
+  try {
+    if (body.origin === "confirmed_fact") {
+      await sensitiveApi("/api/memories", "POST", body);
+    } else {
+      await api("/api/memories", "POST", body);
+    }
     $("mem-content").value = "";
     loadMemories(); toast("Stored");
-  } catch (e) { toast(e.message, true); }
+  } catch (e) { reportError(e); }
 }
-
-async function deleteMemory(id) {
-  await api("/api/memories/" + id, "DELETE"); loadMemories();
+async function loadContradictions() {
+  const rows = await api("/api/memories/contradictions").catch(() => []);
+  const root = $("contradiction-list");
+  if (!rows.length) { emptyNote(root, "No pending contradictions."); return; }
+  clear(root);
+  rows.forEach((c) => {
+    const d = item();
+    const existing = c.existing_content || c.old_content || c.memory_content || "";
+    const proposed = c.candidate_stored_content || c.new_content ||
+      c.proposed_content || c.content || "";
+    if (existing || proposed) {
+      d.append(el("div", "", "Existing: " + existing),
+               el("div", "", "Proposed: " + proposed));
+    } else {
+      d.appendChild(el("pre", "", JSON.stringify(c, null, 1)));
+    }
+    d.append(
+      button("Accept new", async () => {
+        try {
+          await sensitiveApi("/api/memories/contradictions/" + c.id + "/resolve",
+            "POST", { accept: true });
+          loadContradictions(); loadMemories();
+        } catch (e) { reportError(e); }
+      }),
+      button("Keep existing", async () => {
+        try {
+          await sensitiveApi("/api/memories/contradictions/" + c.id + "/resolve",
+            "POST", { accept: false });
+          loadContradictions();
+        } catch (e) { reportError(e); }
+      }));
+    root.appendChild(d);
+  });
 }
-
 async function exportMemories() {
   try {
-    const nonce = await requireStepup();
-    const resp = await fetch("/api/memories/export",
-      { method: "POST", headers: { "Authorization": "Bearer " + TOKEN, "X-Nova-Stepup": nonce } });
-    const data = await resp.json();
-    const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
+    const data = await sensitiveApi("/api/memories/export", "POST", {});
+    const blob = new Blob([JSON.stringify(data, null, 2)],
+      { type: "application/json" });
     const a = document.createElement("a");
-    a.href = URL.createObjectURL(blob); a.download = "nova-memories.json"; a.click();
-  } catch (e) { if (e.message !== "cancelled") toast(e.message, true); }
+    a.href = URL.createObjectURL(blob);
+    a.download = "nova-memories.json";
+    a.click();
+    URL.revokeObjectURL(a.href);
+  } catch (e) { reportError(e); }
 }
-
 async function purgeMemories() {
-  if (!confirm("Soft-delete ALL memories? (audit rows are kept)")) return;
+  if (!confirm("Hard-delete ALL memories, including superseded and deleted?")) return;
   try {
-    const nonce = await requireStepup();
-    await fetch("/api/memories", { method: "DELETE",
-      headers: { "Authorization": "Bearer " + TOKEN, "X-Nova-Stepup": nonce } });
-    loadMemories(); toast("All memories deleted");
-  } catch (e) { if (e.message !== "cancelled") toast(e.message, true); }
+    await sensitiveApi("/api/memories", "DELETE");
+    loadMemories(); loadContradictions(); toast("All memories hard-deleted");
+  } catch (e) { reportError(e); }
 }
 
 /* ---- goals ---- */
 async function loadGoals() {
   const rows = await api("/api/goals");
-  $("goal-list").innerHTML = rows.map(g =>
-    `<div class="list-item"><b>${esc(g.title)}</b>
-      <span class="tag ${g.status === "active" ? "ok" : ""}">${g.status}</span>
-      <div class="muted">${esc(g.description || "")}</div>
-      ${g.status === "proposed"
-        ? `<button onclick="decideGoal('${g.id}', true)">Approve</button>
-           <button onclick="decideGoal('${g.id}', false)">Reject</button>`
-        : ""}${g.status === "active"
-        ? `<button onclick="planGoal('${g.id}')">Plan with model</button>` : ""}
-     </div>`).join("") || '<p class="muted">No goals.</p>';
+  const root = $("goal-list");
+  if (!rows.length) { emptyNote(root, "No goals."); return; }
+  clear(root);
+  rows.forEach((g) => {
+    const d = item();
+    d.append(el("b", "", g.title),
+             tag(g.status, g.status === "active" ? "ok" : ""),
+             el("div", "muted", g.description || ""));
+    if (g.status === "proposed") {
+      d.append(
+        button("Approve", () => decideGoal(g.id, true)),
+        button("Reject", () => decideGoal(g.id, false)));
+    }
+    if (g.status === "active") {
+      d.appendChild(button("Plan with model", () => planGoal(g.id)));
+    }
+    root.appendChild(d);
+  });
 }
-
 async function proposeGoal() {
-  await api("/api/goals", "POST",
-    { title: $("goal-title").value, description: $("goal-desc").value });
-  $("goal-title").value = ""; $("goal-desc").value = ""; loadGoals();
+  try {
+    await api("/api/goals", "POST",
+      { title: $("goal-title").value, description: $("goal-desc").value });
+    $("goal-title").value = ""; $("goal-desc").value = "";
+    loadGoals();
+  } catch (e) { reportError(e); }
 }
-
 async function decideGoal(id, approved) {
-  await api(`/api/goals/${id}/approve`, "POST", { approved }); loadGoals();
+  try {
+    await sensitiveApi("/api/goals/" + encodeURIComponent(id) + "/approve",
+      "POST", { approved: approved });
+    loadGoals();
+  } catch (e) { reportError(e); }
 }
-
 async function planGoal(id) {
   try {
-    const out = await api(`/api/goals/${id}/plan`, "POST");
-    toast(out.tasks.length + " tasks planned"); loadGoals();
-  } catch (e) { toast(e.message, true); }
+    const out = await api("/api/goals/" + encodeURIComponent(id) + "/plan", "POST");
+    toast(out.tasks.length + " tasks planned");
+    loadGoals();
+  } catch (e) { reportError(e); }
 }
 
-/* ---- proposals ---- */
+/* ---- proposals & preferences ---- */
 async function loadProposals() {
   const rows = await api("/api/proposals");
-  $("proposal-list").innerHTML = rows.map(p => {
+  const root = $("proposal-list");
+  if (!rows.length) { emptyNote(root, "Nothing pending."); return; }
+  clear(root);
+  rows.forEach((p) => {
     let content = p.content;
-    try { content = JSON.stringify(JSON.parse(p.content), null, 1); } catch (e) {}
-    return `<div class="list-item"><span class="tag">${p.type}</span>
-      <pre>${esc(content)}</pre>
-      <button onclick="decideProposal('${p.id}', true)">Accept</button>
-      <button onclick="decideProposal('${p.id}', false)">Decline</button></div>`;
-  }).join("") || '<p class="muted">Nothing pending.</p>';
+    try { content = JSON.stringify(JSON.parse(p.content), null, 1); } catch (e) { /* raw */ }
+    const d = item();
+    d.append(tag(p.type), el("pre", "", content),
+      button("Accept", () => decideProposal(p.id, true)),
+      button("Decline", () => decideProposal(p.id, false)));
+    root.appendChild(d);
+  });
 }
-
 async function decideProposal(id, accept) {
-  await api(`/api/proposals/${id}/decide`, "POST", { accept });
-  loadProposals(); loadPersonality();
+  try {
+    await sensitiveApi("/api/proposals/" + encodeURIComponent(id) + "/decide",
+      "POST", { accept: accept });
+    loadProposals(); loadPersonality();
+  } catch (e) { reportError(e); }
+}
+async function loadPreferences() {
+  const data = await api("/api/preferences").catch(() => ({ rows: [] }));
+  const root = $("preference-list");
+  const rows = data.rows || [];
+  if (!rows.length) { emptyNote(root, "No learned preferences yet."); return; }
+  clear(root);
+  rows.forEach((r) => {
+    const d = el("div", "kv");
+    d.append(el("span", "", r.key), el("span", "",
+      r.value + " (" + Number(r.confidence).toFixed(2) + ")"));
+    root.appendChild(d);
+  });
+}
+async function savePreference() {
+  try {
+    await api("/api/preferences/feedback", "POST", {
+      key: $("pref-key").value, value: $("pref-value").value,
+      kind: "explicit", positive: true,
+    });
+    $("pref-key").value = ""; $("pref-value").value = "";
+    loadPreferences(); toast("Preference saved");
+  } catch (e) { reportError(e); }
 }
 
 /* ---- reminders ---- */
 async function loadReminders() {
   const rows = await api("/api/reminders");
-  $("reminder-list").innerHTML = rows.map(r =>
-    `<div class="list-item">${esc(r.message)} <span class="tag">${r.due_at}</span></div>`
-  ).join("") || '<p class="muted">Nothing scheduled.</p>';
+  const root = $("reminder-list");
+  if (!rows.length) { emptyNote(root, "Nothing scheduled."); return; }
+  clear(root);
+  rows.forEach((r) => {
+    const d = item();
+    d.append(document.createTextNode(r.message), tag(r.due_at));
+    const b = button("Cancel", async () => {
+      try {
+        await api("/api/reminders/" + encodeURIComponent(r.id), "DELETE");
+        loadReminders();
+      } catch (e) { reportError(e); }
+    });
+    b.style.float = "right";
+    d.appendChild(b);
+    root.appendChild(d);
+  });
 }
-
 async function addReminder() {
   const due = $("rem-due").value;
   if (!due) { toast("Pick a due time", true); return; }
-  await api("/api/reminders", "POST", {
-    message: $("rem-msg").value,
-    due_at: new Date(due).toISOString(),
-    repeat_seconds: parseFloat($("rem-repeat").value) || null,
-  });
-  loadReminders();
+  try {
+    await api("/api/reminders", "POST", {
+      message: $("rem-msg").value,
+      due_at: new Date(due).toISOString(),
+      repeat_seconds: parseFloat($("rem-repeat").value) || null,
+    });
+    loadReminders();
+  } catch (e) { reportError(e); }
 }
-
 async function fireDue() {
-  const fired = await api("/api/reminders/fire-due", "POST");
-  toast(fired.length + " reminder(s) fired"); loadReminders();
+  try {
+    const fired = await api("/api/reminders/fire-due", "POST");
+    toast(fired.length + " reminder(s) fired");
+    loadReminders();
+  } catch (e) { reportError(e); }
 }
 
 /* ---- activity ---- */
 async function loadActivity() {
   const rows = await api("/api/activity?limit=80");
-  $("activity-list").innerHTML = rows.map(r =>
-    `<div class="list-item"><span class="tag">${esc(r.actor)}</span>
-      <b>${esc(r.action)}</b> <span class="muted">${esc(r.detail || "")}</span>
-      <div class="muted">${esc(r.created_at)}</div></div>`).join("");
+  const root = $("activity-list");
+  clear(root);
+  rows.forEach((r) => {
+    const d = item();
+    d.append(tag(r.actor), el("b", "", r.action),
+             el("span", "muted", " " + (r.detail || "")),
+             el("div", "muted", r.created_at));
+    root.appendChild(d);
+  });
 }
 
-/* ---- operations ---- */
+/* ---- operations (actor/source/risk/age shown, L1) ---- */
+function formatAge(op) {
+  if (typeof op.age_seconds === "number") {
+    if (op.age_seconds < 60) return op.age_seconds + "s old";
+    if (op.age_seconds < 3600) return Math.floor(op.age_seconds / 60) + "m old";
+    return Math.floor(op.age_seconds / 3600) + "h old";
+  }
+  return op.created_at || "";
+}
 async function loadOps() {
   const data = await api("/api/operations");
-  $("approval-list").innerHTML = data.awaiting_approval.map(op =>
-    `<div class="list-item"><b>${esc(op.tool_name)}</b>
-      <pre>${esc(op.args_json)}</pre>
-      <button onclick="approveOp('${op.id}')">Approve</button>
-      <button onclick="declineOp('${op.id}')">Decline</button></div>`).join("")
-    || '<p class="muted">Nothing awaiting approval.</p>';
-  $("review-list").innerHTML = data.needs_review.map(op =>
-    `<div class="list-item"><b>${esc(op.tool_name)}</b>
-      <pre>${esc(op.outcome || "")}</pre>
-      <button onclick="resolveOp('${op.id}', 'mark_done')">It was done</button>
-      <button onclick="resolveOp('${op.id}', 'abandon')">Abandon</button></div>`).join("")
-    || '<p class="muted">Nothing needs review.</p>';
+  const approvals = $("approval-list");
+  if (!data.awaiting_approval.length) {
+    emptyNote(approvals, "Nothing awaiting approval.");
+  } else {
+    clear(approvals);
+    data.awaiting_approval.forEach((op) => {
+      const d = item();
+      d.append(el("b", "", op.tool_name));
+      if (op.risk_class) {
+        d.appendChild(tag(op.risk_class,
+          op.risk_class === "sensitive" ? "bad" : "warn"));
+      }
+      if (op.actor) d.appendChild(tag("actor: " + op.actor));
+      if (op.source) d.appendChild(tag("source: " + op.source));
+      const age = formatAge(op);
+      if (age) d.appendChild(tag(age));
+      d.append(el("pre", "", op.args_json || ""),
+        button("Approve", async () => {
+          try {
+            await sensitiveApi("/api/operations/" + encodeURIComponent(op.id) + "/approve", "POST");
+            loadOps();
+          } catch (e) { reportError(e); }
+        }),
+        button("Decline", async () => {
+          try {
+            await sensitiveApi("/api/operations/" + encodeURIComponent(op.id) + "/decline", "POST");
+            loadOps();
+          } catch (e) { reportError(e); }
+        }));
+      approvals.appendChild(d);
+    });
+  }
+  const reviews = $("review-list");
+  if (!data.needs_review.length) {
+    emptyNote(reviews, "Nothing needs review.");
+  } else {
+    clear(reviews);
+    data.needs_review.forEach((op) => {
+      const d = item();
+      d.append(el("b", "", op.tool_name), el("pre", "", op.outcome || ""),
+        button("It was done", () => resolveOp(op.id, "mark_done")),
+        button("Abandon", () => resolveOp(op.id, "abandon")));
+      reviews.appendChild(d);
+    });
+  }
 }
-
-async function approveOp(id) {
-  try {
-    const nonce = await requireStepup();
-    await fetch(`/api/operations/${id}/approve`, { method: "POST",
-      headers: { "Authorization": "Bearer " + TOKEN, "X-Nova-Stepup": nonce } });
-    loadOps();
-  } catch (e) { if (e.message !== "cancelled") toast(e.message, true); }
-}
-
-async function declineOp(id) {
-  try {
-    const nonce = await requireStepup();
-    await fetch(`/api/operations/${id}/decline`, { method: "POST",
-      headers: { "Authorization": "Bearer " + TOKEN, "X-Nova-Stepup": nonce } });
-    loadOps();
-  } catch (e) { if (e.message !== "cancelled") toast(e.message, true); }
-}
-
 async function resolveOp(id, resolution) {
   try {
-    const nonce = await requireStepup();
-    await fetch(`/api/operations/${id}/resolve`, { method: "POST",
-      headers: { "Authorization": "Bearer " + TOKEN, "X-Nova-Stepup": nonce,
-                 "Content-Type": "application/json" },
-      body: JSON.stringify({ resolution }) });
+    await sensitiveApi("/api/operations/" + encodeURIComponent(id) + "/resolve",
+      "POST", { resolution: resolution });
     loadOps();
-  } catch (e) { if (e.message !== "cancelled") toast(e.message, true); }
+  } catch (e) { reportError(e); }
 }
 
-/* ---- tools ---- */
+/* ---- tools (names rendered as text, never interpolated into handlers, M4) ---- */
 async function loadTools() {
   const rows = await api("/api/tools");
-  $("tools-list").innerHTML = rows.map(t =>
-    `<div class="list-item"><b>${esc(t.name)}</b>
-      <span class="tag ${t.risk_class === "sensitive" ? "bad" : "warn"}">${t.risk_class}</span>
-      <span class="tag">${t.source}</span>
-      <div class="muted">${esc(t.description)}</div>
-      <label><input type="checkbox" ${t.allowed ? "checked" : ""} style="width:auto"
-        onchange="setTool('${t.name}', this.checked)"> allowed</label></div>`).join("");
+  const root = $("tools-list");
+  clear(root);
+  rows.forEach((t) => {
+    const d = item();
+    d.append(el("b", "", t.name),
+             tag(t.risk_class, t.risk_class === "sensitive" ? "bad" : "warn"),
+             tag(t.source),
+             el("div", "muted", t.description || ""));
+    const label = el("label", "");
+    const checkbox = document.createElement("input");
+    checkbox.type = "checkbox";
+    checkbox.checked = !!t.allowed;
+    checkbox.style.width = "auto";
+    checkbox.dataset.toolName = t.name;
+    checkbox.addEventListener("change", () => setTool(t.name, checkbox.checked));
+    label.append(checkbox, document.createTextNode(" allowed"));
+    d.appendChild(label);
+    root.appendChild(d);
+  });
 }
-
 async function setTool(name, allowed) {
   try {
-    const nonce = await requireStepup();
-    await fetch(`/api/tools/${name}`, { method: "PATCH",
-      headers: { "Authorization": "Bearer " + TOKEN, "X-Nova-Stepup": nonce,
-                 "Content-Type": "application/json" },
-      body: JSON.stringify({ allowed }) });
-    loadTools();
-  } catch (e) { if (e.message !== "cancelled") { toast(e.message, true); loadTools(); } }
+    await sensitiveApi("/api/tools/" + encodeURIComponent(name), "PATCH",
+      { allowed: allowed });
+    toast("Tool permission updated");
+  } catch (e) { reportError(e); }
+  loadTools();
 }
 
 /* ---- settings ---- */
 async function setAutonomy() {
   try {
-    const nonce = await requireStepup();
-    const resp = await fetch("/api/settings", { method: "PATCH",
-      headers: { "Authorization": "Bearer " + TOKEN, "X-Nova-Stepup": nonce,
-                 "Content-Type": "application/json" },
-      body: JSON.stringify({ autonomy_level: parseInt($("autonomy-select").value) }) });
-    if (!resp.ok) throw new Error((await resp.json()).detail);
-    toast("Autonomy updated"); loadHealth();
-  } catch (e) { if (e.message !== "cancelled") toast(e.message, true); }
+    await sensitiveApi("/api/settings", "PATCH",
+      { autonomy_level: parseInt($("autonomy-select").value, 10) });
+    toast("Autonomy updated");
+    loadHealth();
+  } catch (e) { reportError(e); }
 }
-
 async function loadPersonality() {
   const p = await api("/api/personality");
-  $("traits").innerHTML = Object.entries(p.traits).map(([k, v]) =>
-    `<div class="kv"><span>${k}</span>
-      <span><input type="range" min="0" max="1" step="0.05" value="${v}"
-        style="width:200px" oninput="this.nextElementSibling.textContent=this.value"
-        onchange="setTrait('${k}', this.value)">
-      <b style="width:40px;display:inline-block">${v}</b></span></div>`).join("");
+  const root = $("traits");
+  clear(root);
+  Object.entries(p.traits).forEach(([trait, value]) => {
+    const row = el("div", "kv");
+    const controls = el("span", "");
+    const slider = document.createElement("input");
+    slider.type = "range";
+    slider.min = "0"; slider.max = "1"; slider.step = "0.05";
+    slider.value = value;
+    slider.style.width = "200px";
+    const readout = el("b", "", value);
+    readout.style.width = "40px";
+    readout.style.display = "inline-block";
+    slider.addEventListener("input", () => { readout.textContent = slider.value; });
+    slider.addEventListener("change", () => setTrait(trait, slider.value));
+    controls.append(slider, readout);
+    row.append(el("span", "", trait), controls);
+    root.appendChild(row);
+  });
 }
-
 async function setTrait(trait, value) {
   try {
-    const nonce = await requireStepup();
-    await fetch("/api/personality/traits", { method: "PATCH",
-      headers: { "Authorization": "Bearer " + TOKEN, "X-Nova-Stepup": nonce,
-                 "Content-Type": "application/json" },
-      body: JSON.stringify({ trait, value: parseFloat(value) }) });
+    await sensitiveApi("/api/personality/traits", "PATCH",
+      { trait: trait, value: parseFloat(value) });
     toast("Trait updated");
-  } catch (e) { if (e.message !== "cancelled") { toast(e.message, true); loadPersonality(); } }
+  } catch (e) { reportError(e); loadPersonality(); }
 }
-
 async function emergencyStop() {
   try {
-    const nonce = await requireStepup();
-    await fetch("/api/security/emergency-stop", { method: "POST",
-      headers: { "Authorization": "Bearer " + TOKEN, "X-Nova-Stepup": nonce } });
-    toast("Emergency stop engaged"); loadHealth();
-  } catch (e) { if (e.message !== "cancelled") toast(e.message, true); }
+    await sensitiveApi("/api/security/emergency-stop", "POST");
+    toast("Emergency stop engaged; sessions revoked");
+    showLogin();
+  } catch (e) { reportError(e); }
 }
-
 async function clearStop() {
   try {
-    const nonce = await requireStepup();
-    await fetch("/api/security/emergency-stop/clear", { method: "POST",
-      headers: { "Authorization": "Bearer " + TOKEN, "X-Nova-Stepup": nonce } });
-    toast("Stop cleared"); loadHealth();
-  } catch (e) { if (e.message !== "cancelled") toast(e.message, true); }
+    await sensitiveApi("/api/security/emergency-stop/clear", "POST");
+    toast("Stop cleared");
+    loadHealth();
+  } catch (e) { reportError(e); }
 }
 
-function esc(s) {
-  return String(s).replace(/[&<>"']/g,
-    c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
-}
+/* ---- wiring ---- */
+$("login-btn").addEventListener("click", login);
+$("login-token").addEventListener("keydown", (e) => { if (e.key === "Enter") login(); });
+$("logout-btn").addEventListener("click", logout);
+$("stepup-confirm").addEventListener("click", confirmStepup);
+$("stepup-cancel").addEventListener("click", cancelStepup);
+$("stepup-token").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") confirmStepup();
+  if (e.key === "Escape") cancelStepup();
+});
+$("send-btn").addEventListener("click", sendChat);
+$("chat-input").addEventListener("keydown", (e) => { if (e.key === "Enter") sendChat(); });
+$("mic-btn").addEventListener("click", toggleMic);
+$("briefing-refresh").addEventListener("click", loadBriefing);
+$("run-cycle-btn").addEventListener("click", runCycle);
+$("curiosity-generate-btn").addEventListener("click", generateCuriosity);
+$("topic-add-btn").addEventListener("click", addTopic);
+$("mem-add-btn").addEventListener("click", addMemory);
+$("mem-query").addEventListener("input", loadMemories);
+$("mem-export-btn").addEventListener("click", exportMemories);
+$("mem-purge-btn").addEventListener("click", purgeMemories);
+$("contradictions-refresh").addEventListener("click", loadContradictions);
+$("goal-propose-btn").addEventListener("click", proposeGoal);
+$("goals-refresh").addEventListener("click", loadGoals);
+$("proposals-refresh").addEventListener("click", loadProposals);
+$("pref-save-btn").addEventListener("click", savePreference);
+$("rem-add-btn").addEventListener("click", addReminder);
+$("rem-fire-btn").addEventListener("click", fireDue);
+$("activity-refresh").addEventListener("click", loadActivity);
+$("ops-refresh").addEventListener("click", loadOps);
+$("autonomy-apply-btn").addEventListener("click", setAutonomy);
+$("emergency-stop-btn").addEventListener("click", emergencyStop);
+$("emergency-clear-btn").addEventListener("click", clearStop);
 
-if (TOKEN) showApp();
+/* Resume an existing cookie session if one is still valid. */
+fetch("/api/settings", { credentials: "same-origin" })
+  .then((resp) => { if (resp.ok) showApp(); })
+  .catch(() => { /* stay on login */ });
 </script>
 </body>
 </html>
