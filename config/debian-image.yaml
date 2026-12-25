@@ -1,0 +1,40 @@
+# NOVA Debian guest definition — the portability unit (blueprint section 4).
+# One environment definition across QEMU/KVM, VirtualBox, and cloud.
+# Declarative only in Phase 1: building/booting requires a hypervisor host.
+image:
+  name: nova-debian
+  version: "1.0.0"
+  base: debian-12-genericcloud
+  architecture: [amd64, arm64]
+guest:
+  user: nova
+  workspace_root: /home/nova/work
+  artifacts_dir: /home/nova/artifacts
+  cache_dir: /home/nova/cache
+  # No host mounts, no shared folders, no clipboard/drag-drop (all backends).
+  shared_folders: false
+  inbound_ports: []          # agent channel is Core-initiated tunnel only
+  agent:
+    command: ["python3", "-m", "nova.compute.agent"]
+    bind: localhost          # reachable only via authenticated tunnel/overlay
+    token_env: NOVA_VM_AGENT_TOKEN   # injected per session, never baked in
+packages:
+  - python3
+  - python3-venv
+  - nodejs
+  - git
+  - ripgrep
+  - build-essential
+  - ca-certificates
+network:
+  egress: default-deny       # allowlist proxy in guest (deployment component)
+  dns: filtered
+  model_endpoints: core-side-only   # compute never calls models
+secrets:
+  stored_in_guest: false     # short-lived scoped creds per operation only
+snapshots:
+  triggers: [pre-job, pre-dependency-install]
+  retention: last-5-plus-named
+resources:
+  minimum: {vcpu: 2, ram_mb: 4096, disk_gb: 40}
+  recommended: {vcpu: 4, ram_mb: 8192, disk_gb: 80}

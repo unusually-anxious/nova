@@ -1,0 +1,96 @@
+{
+  "schema_version": 1,
+  "backends": [
+    {
+      "kind": "qemu-kvm",
+      "name": "home-qemu",
+      "host_os": "linux",
+      "workspace_root": "/var/lib/nova/qemu",
+      "resources": {
+        "vcpu": 4,
+        "ram_mb": 8192,
+        "disk_gb": 80
+      },
+      "egress_allowlist": [
+        "pypi.org",
+        "github.com"
+      ],
+      "shell_enabled": false
+    },
+    {
+      "kind": "virtualbox",
+      "name": "laptop-vbox",
+      "host_os": "windows",
+      "workspace_root": "C:\\Nova\\VMs",
+      "resources": {
+        "vcpu": 2,
+        "ram_mb": 4096,
+        "disk_gb": 40
+      },
+      "egress_allowlist": [],
+      "shell_enabled": false
+    },
+    {
+      "kind": "cloud-generic",
+      "name": "cloud-burst",
+      "host_os": "cloud",
+      "workspace_root": "",
+      "resources": {
+        "vcpu": 4,
+        "ram_mb": 8192,
+        "disk_gb": 80
+      },
+      "egress_allowlist": [
+        "pypi.org"
+      ],
+      "shell_enabled": false
+    },
+    {
+      "kind": "termux",
+      "name": "phone",
+      "host_os": "android",
+      "workspace_root": "",
+      "resources": {
+        "vcpu": 1,
+        "ram_mb": 1024,
+        "disk_gb": 8
+      },
+      "egress_allowlist": [],
+      "shell_enabled": false
+    }
+  ],
+  "policy": {
+    "policy": "LOCAL_PREFERRED",
+    "min_tier": "vm",
+    "privacy": "standard",
+    "first_cloud_use_manual": true,
+    "forbid_tier_downgrade": true
+  },
+  "budgets": {
+    "per_job_cap": 5.0,
+    "daily_cap": 20.0,
+    "monthly_cap": 200.0,
+    "currency": "USD",
+    "idle_shutdown_seconds": 900,
+    "max_runtime_seconds": 28800
+  },
+  "workspace": {
+    "root": "~/work",
+    "disk_quota_gb": 20,
+    "worktree_per_task": true,
+    "snapshots_keep": 5
+  },
+  "mobile": {
+    "tier": "M1",
+    "proot_sensitive_ops_enabled": false,
+    "tier_disclosure": true
+  },
+  "cloud": {
+    "provider": null,
+    "region": "",
+    "size": "",
+    "approval_required": true,
+    "max_hourly_usd": null,
+    "credential_ref": "cloud-api"
+  }
+}
