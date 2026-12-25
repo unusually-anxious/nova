@@ -39,20 +39,20 @@ def _canonical(value: Any, path: str = "params") -> Any:
     keys are rejected rather than stringified (``default=str`` would
     let distinct parameter sets collide on one hash).
     """
-    if value is None or isinstance(value, (bool, str)):
+    if value is None or type(value) is bool or type(value) is str:
         return value
-    if isinstance(value, int):
+    if type(value) is int:
         return value
-    if isinstance(value, float):
+    if type(value) is float:
         if not math.isfinite(value):
             raise ApprovalBindingError(f"{path}: non-finite number")
         return value
-    if isinstance(value, list):
+    if type(value) is list:
         return [_canonical(v, f"{path}[{i}]") for i, v in enumerate(value)]
-    if isinstance(value, dict):
+    if type(value) is dict:
         out = {}
         for key, item in value.items():
-            if not isinstance(key, str):
+            if type(key) is not str:
                 raise ApprovalBindingError(f"{path}: non-string key {key!r}")
             out[key] = _canonical(item, f"{path}.{key}")
         return out
@@ -73,10 +73,16 @@ def canonical_params_hash(params: Any) -> str:
 def validate_ceiling(ceiling: Any, what: str = "ceiling") -> Optional[float]:
     if ceiling is None:
         return None
-    if isinstance(ceiling, bool) or not isinstance(ceiling, (int, float)) \
-            or not math.isfinite(float(ceiling)) or float(ceiling) < 0:
+    if isinstance(ceiling, bool) or not isinstance(ceiling, (int, float)):
         raise ApprovalBindingError(f"{what} must be a finite number >= 0")
-    return float(ceiling)
+    try:
+        value = float(ceiling)
+    except (OverflowError, ValueError):
+        raise ApprovalBindingError(
+            f"{what} must be a finite number >= 0") from None
+    if not math.isfinite(value) or value < 0:
+        raise ApprovalBindingError(f"{what} must be a finite number >= 0")
+    return value
 
 
 def validate_workspace_id(workspace_id: Any) -> str:
@@ -112,7 +118,7 @@ def load_or_create_approval_key(path: Optional[PathLike] = None) -> bytes:
     """
     key_path = Path(path).expanduser() if path is not None \
         else default_approval_key_path()
-    if key_path.exists():
+    if key_path.is_symlink() or key_path.exists():
         if key_path.is_symlink() or not key_path.is_file():
             raise ApprovalBindingError(
                 f"approval key {key_path} is not a regular file")
@@ -149,9 +155,10 @@ def load_or_create_approval_key(path: Optional[PathLike] = None) -> bytes:
 
 def _key_bytes(key: Union[bytes, str]) -> bytes:
     if isinstance(key, str):
-        if not key:
-            raise ApprovalBindingError("empty approval signing key")
-        return key.encode("utf-8")
+        encoded = key.encode("utf-8")
+        if len(encoded) < 16:
+            raise ApprovalBindingError("approval signing key too short")
+        return encoded
     if not isinstance(key, (bytes, bytearray)) or len(key) < 16:
         raise ApprovalBindingError("approval signing key too short")
     return bytes(key)
@@ -171,7 +178,8 @@ def verify_payload(key: Union[bytes, str], payload: dict,
         expected = sign_payload(key, payload)
     except ApprovalBindingError:
         return False
-    return hmac.compare_digest(signature, expected)
+    return hmac.compare_digest(
+        signature.encode("utf-8", "surrogatepass"), expected.encode("ascii"))
 
 
 __all__ = [

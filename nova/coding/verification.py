@@ -64,6 +64,7 @@ __all__ = [
     "IndependentVerifier",
     "compute_diff_hash",
     "compute_verdict_hash",
+    "finalize_verdict",
     "validate_verdict",
     "validate_verdict_detailed",
     "verdict_valid_for",
@@ -273,6 +274,20 @@ def compute_verdict_hash(verdict: Mapping[str, Any]) -> str:
     """Hash binding over the canonical verdict minus ``verdict_hash``."""
     body = {k: v for k, v in verdict.items() if k != "verdict_hash"}
     return _sha256_text(_canonical(body))
+
+
+def finalize_verdict(verdict: Dict[str, Any]) -> Dict[str, Any]:
+    """Recompute ``verdict_hash`` in place after legitimate mutation.
+
+    The verifier hashes at the end of ``verify()``, but the coding
+    loop then extends findings/defects, may flip the verdict value,
+    and attaches the challenge report.  Without re-hashing, every
+    such stored verdict fails ``validate_verdict`` as "tampered".
+    Callers that mutate a verdict must finalize it before storing;
+    any mutation after finalizing still fails validation.
+    """
+    verdict["verdict_hash"] = compute_verdict_hash(verdict)
+    return verdict
 
 
 def validate_verdict_detailed(verdict: Any) -> List[str]:
@@ -864,11 +879,12 @@ class IndependentVerifier:
     @staticmethod
     def _kill(proc: "subprocess.Popen[Any]") -> None:
         try:
-            if hasattr(os, "killpg"):
+            if hasattr(os, "killpg") and hasattr(os, "getpgid"):
                 os.killpg(os.getpgid(proc.pid), 9)
             else:
                 proc.kill()
-        except (ProcessLookupError, PermissionError, OSError):
+        except (ProcessLookupError, PermissionError, OSError,
+                AttributeError):
             try:
                 proc.kill()
             except OSError:

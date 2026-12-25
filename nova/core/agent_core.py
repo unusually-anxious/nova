@@ -319,7 +319,9 @@ class AgentCore:
                     # maintenance_prune_enabled=1. Nothing is destroyed
                     # by default.
                     if self._setting_enabled("maintenance_decay_enabled"):
-                        self.learning.apply_decay()
+                        # Opt-in is on: pass enabled=True or apply_decay
+                        # is a documented no-op.
+                        self.learning.apply_decay(enabled=True)
                         logger.info("maintenance: preference decay applied")
                     if self._setting_enabled("maintenance_prune_enabled"):
                         keep = 500
@@ -328,7 +330,7 @@ class AgentCore:
                                 "maintenance_prune_keep_max") or 500))
                         except ValueError:
                             pass
-                        pruned = self.memory.prune(keep_max=keep)
+                        pruned = self.memory.prune(keep_max=keep, enabled=True)
                         logger.info("maintenance: pruned %s memories", pruned)
                     if self._setting_enabled("retention_enabled"):
                         days = 90
@@ -361,11 +363,17 @@ class AgentCore:
             await asyncio.gather(*self._background_tasks,
                                  return_exceptions=True)
         self._background_tasks = []
-        # Disconnect MCP servers (bridge API is sync-disconnect).
+        # Disconnect MCP servers, awaiting each close: the sync
+        # disconnect() only schedules client.close() as a task, which
+        # loop exit could abandon (subprocess/transport leak).
         clients = getattr(self.mcp, "_clients", {})
         for name in list(clients):
             try:
-                self.mcp.disconnect(name)
+                disconnect_async = getattr(self.mcp, "disconnect_async", None)
+                if disconnect_async is not None:
+                    await disconnect_async(name)
+                else:
+                    self.mcp.disconnect(name)
             except Exception:  # noqa: BLE001
                 logger.warning("MCP disconnect failed for %s", name)
         await self.model.aclose()

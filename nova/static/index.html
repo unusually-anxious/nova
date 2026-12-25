@@ -1049,7 +1049,16 @@ function connectEvents() {
   eventsSource.onmessage = (e) => {
     try {
       const payload = JSON.parse(e.data);
-      if (payload.kind === "reminder") toast("Reminder: " + (payload.message || ""));
+      if (payload.kind === "reminder") {
+        toast("Reminder: " + (payload.message || ""));
+        // Ack after display so the server stops replaying it on every
+        // SSE reconnect (pending list otherwise grows unboundedly).
+        if (payload.delivery_id) {
+          api("/api/notifications/" +
+              encodeURIComponent(payload.delivery_id) + "/ack", "POST")
+            .catch(() => { /* will re-toast on reconnect; harmless */ });
+        }
+      }
       if (payload.kind === "emergency_stop") showLogin();
     } catch (err) { /* ignore malformed events */ }
   };
@@ -1192,8 +1201,8 @@ async function loadContradictions() {
   rows.forEach((c) => {
     const d = item();
     const existing = c.existing_content || c.old_content || c.memory_content || "";
-    const proposed = c.candidate_stored_content || c.new_content ||
-      c.proposed_content || c.content || "";
+    const proposed = c.candidate_content || c.candidate_stored_content ||
+      c.new_content || c.proposed_content || c.content || "";
     if (existing || proposed) {
       d.append(el("div", "", "Existing: " + existing),
                el("div", "", "Proposed: " + proposed));

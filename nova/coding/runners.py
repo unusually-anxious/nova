@@ -130,8 +130,14 @@ class Runners:
         except subprocess.TimeoutExpired:
             timed_out = True
             try:
-                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-            except (ProcessLookupError, PermissionError, OSError):
+                # Windows has no killpg/getpgid/SIGKILL: fall back.
+                if hasattr(os, "killpg") and hasattr(os, "getpgid") \
+                        and hasattr(signal, "SIGKILL"):
+                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                else:
+                    proc.kill()
+            except (ProcessLookupError, PermissionError, OSError,
+                    AttributeError):
                 proc.kill()
             stdout, stderr = proc.communicate()
         return {"argv": argv,

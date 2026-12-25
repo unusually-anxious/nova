@@ -90,10 +90,22 @@ class EventBus:
             *(self._run(handler, payload) for handler in handlers),
             return_exceptions=True,
         )
+        current = asyncio.current_task()
+        cancelling = getattr(current, "cancelling", None)
+        publisher_cancelling = bool(cancelling and cancelling() > 0)
         for handler, result in zip(handlers, results):
             if isinstance(result, asyncio.CancelledError):
-                # The publish itself was cancelled; do not swallow that.
-                raise result
+                if publisher_cancelling:
+                    # The publish itself was cancelled; do not swallow that.
+                    raise result
+                # A subscriber raising CancelledError spontaneously must
+                # not cancel its publisher: log and isolate it like any
+                # other handler failure.
+                logger.warning(
+                    "event bus handler %s raised CancelledError on topic "
+                    "%s without publisher cancellation; ignoring",
+                    handler, topic)
+                continue
             if isinstance(result, (asyncio.TimeoutError, TimeoutError)):
                 logger.warning(
                     "event bus handler %s timed out after %.1fs on topic %s",

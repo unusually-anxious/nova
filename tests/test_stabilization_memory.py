@@ -82,7 +82,7 @@ PARIS = "Kai lives in Paris France with a cat"
 
 
 def flagged_pair(mem):
-    old = mem.add("fact", "user_fact", BERLIN, 0.9, evidence="dashboard:user")
+    old = mem.add("fact", "user_fact", BERLIN, 0.9, evidence="dashboard:user", actor="user")
     new = mem.add("fact", "agent_observation", PARIS, 0.8, evidence="msg:1")
     flagged = mem.detect_contradictions(new)
     assert flagged, "similar-but-different memory was not flagged"
@@ -171,7 +171,7 @@ class TestContradictionQuarantine:
     def test_user_fact_supersede_without_evidence_blocked(self):
         db, mem = mem_env()
         old = mem.add("fact", "user_fact", "lives in Berlin", 0.9,
-                      evidence="dashboard:user")
+                      evidence="dashboard:user", actor="user")
         with pytest.raises(MemoryError):
             mem.supersede(old, "fact", "user_fact", "lives in Paris", 0.9)
         assert mem.get(old)["status"] == "active"
@@ -181,7 +181,7 @@ class TestContradictionQuarantine:
     def test_agent_cannot_claim_user_confirmation(self):
         db, mem = mem_env()
         old = mem.add("fact", "user_fact", "lives in Berlin", 0.9,
-                      evidence="dashboard:user")
+                      evidence="dashboard:user", actor="user")
         with pytest.raises(MemoryError):
             mem.supersede(old, "fact", "agent_interpretation",
                           "lives in Paris", 0.9, evidence="msg:1",
@@ -217,7 +217,7 @@ class TestContradictionQuarantine:
 
     def test_cross_kind_contradiction_flagged(self):
         db, mem = mem_env()
-        mem.add("fact", "user_fact", BERLIN, 0.9, evidence="dashboard:user")
+        mem.add("fact", "user_fact", BERLIN, 0.9, evidence="dashboard:user", actor="user")
         new = mem.add("preference", "agent_observation", PARIS, 0.9,
                       evidence="msg:1")
         assert mem.detect_contradictions(new)
@@ -228,11 +228,11 @@ class TestContradictionQuarantine:
         db, mem = mem_env()
         old = mem.add("fact", "user_fact",
                       "Kai lives in Berlin Germany with a cat named Miso",
-                      0.01, evidence="dashboard:user")
+                      0.01, evidence="dashboard:user", actor="user")
         for i in range(450):
             mem.add("fact", "user_fact",
                     f"filler memory {i} about topic{i} xyz{i}", 0.99,
-                    evidence="dashboard:user")
+                    evidence="dashboard:user", actor="user")
         new = mem.add("fact", "agent_observation",
                       "Kai lives in Paris France with a cat named Miso",
                       0.9, evidence="msg:1")
@@ -245,11 +245,11 @@ class TestContradictionQuarantine:
     def test_export_excludes_quarantined_and_deleted_by_default(self):
         db, mem = mem_env()
         mem.add("fact", "user_fact", "keep this memory", 0.5,
-                evidence="dashboard:user")
+                evidence="dashboard:user", actor="user")
         mem.add("fact", "agent_interpretation", "quarantined secret", 0.5,
                 evidence="msg:1", actor="agent", pending_review=True)
         doomed = mem.add("fact", "user_fact", "deleted secret", 0.5,
-                         evidence="dashboard:user")
+                         evidence="dashboard:user", actor="user")
         mem.delete(doomed, actor="user")
         exported = mem.export_all()
         assert "keep this memory" in exported
@@ -264,7 +264,7 @@ class TestContradictionQuarantine:
     def test_deleted_content_readd_by_agent_quarantined(self):
         db, mem = mem_env()
         mid = mem.add("fact", "user_fact", "secret project azure", 0.9,
-                      evidence="dashboard:user")
+                      evidence="dashboard:user", actor="user")
         mem.delete(mid, actor="user")
         new = mem.add("fact", "agent_observation", "secret project azure",
                       0.9, evidence="msg:1", actor="agent")
@@ -297,9 +297,9 @@ class TestMaintenanceDefaults:
         db, mem = mem_env()
         for i in range(6):
             mem.add("fact", "user_fact", f"user fact {i}", 0.01,
-                    evidence="dashboard:user")
+                    evidence="dashboard:user", actor="user")
         mem.add("fact", "confirmed_fact", "confirmed fact", 0.01,
-                evidence="user:confirmation")
+                evidence="user:confirmation", actor="user")
         for i in range(6):
             mem.add("fact", "agent_observation", f"agent note {i}", 0.9,
                     evidence="msg:1")
@@ -382,7 +382,7 @@ class TestProvenanceBoundaries:
         with pytest.raises(EvidenceError):
             mem.add("fact", "confirmed_fact", "minted confirmed fact", 0.9)
         mid = mem.add("fact", "confirmed_fact", "user confirmed this", 0.9,
-                      evidence="user:confirmation")
+                      evidence="user:confirmation", actor="user")
         assert mem.get(mid)["status"] == "active"
         db.close()
 
@@ -474,7 +474,7 @@ class TestProvenanceBoundaries:
         db, mem, _model, cons = consol_env([json.dumps([
             {"kind": "fact", "origin": "agent_observation",
              "content": PARIS, "importance": 0.8, "evidence": "msg:0"}])])
-        mem.add("fact", "user_fact", BERLIN, 0.9, evidence="dashboard:user")
+        mem.add("fact", "user_fact", BERLIN, 0.9, evidence="dashboard:user", actor="user")
         stored = run(cons.consolidate("c1"))
         assert len(stored) == 1
         assert MemoryStore.is_quarantined(stored[0])
@@ -488,7 +488,7 @@ class TestProvenanceBoundaries:
                            "evidence": "msg:0"}])
         db, mem, _model, cons = consol_env([out])
         established = mem.add("fact", "user_fact", "User likes tea", 0.9,
-                              evidence="dashboard:user")
+                              evidence="dashboard:user", actor="user")
         run(cons.consolidate("c1"))
         assert mem.get(established)["status"] == "active"
         db.close()
@@ -618,7 +618,7 @@ class TestAdditionalEdges:
     def test_resolve_candidate_content_path(self):
         db, mem = mem_env()
         old = mem.add("fact", "user_fact", BERLIN, 0.9,
-                      evidence="dashboard:user")
+                      evidence="dashboard:user", actor="user")
         cid = mem.flag_contradiction(
             old, None, candidate_content=PARIS,
             candidate_origin="agent_observation", evidence="msg:1")
@@ -632,10 +632,10 @@ class TestAdditionalEdges:
     def test_reject_one_of_many_contradictions_keeps_quarantine(self):
         db, mem = mem_env()
         old_a = mem.add("fact", "user_fact", BERLIN, 0.9,
-                        evidence="dashboard:user")
+                        evidence="dashboard:user", actor="user")
         old_b = mem.add("fact", "user_fact",
                         "Kai lives in Berlin Germany with a dog", 0.9,
-                        evidence="dashboard:user")
+                        evidence="dashboard:user", actor="user")
         new = mem.add("fact", "agent_observation", PARIS, 0.8,
                       evidence="msg:1")
         cid_a = mem.flag_contradiction(old_a, new)

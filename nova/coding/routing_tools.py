@@ -1,9 +1,10 @@
 """Model-routing tools through the v1.1.1 tool boundary (Phase 6).
 
 Risk mapping: ``model_route_explain`` (blueprint ``model.route.explain``; registry names are dot-free) / ``model_route_stats`` are
-``low`` reads; recording a graded outcome is ``medium`` (the ledger
-itself refuses self-grading); setting a human pin is ``sensitive``
-(always step-up) and only ever *records* the pin request -- pins are
+``low`` reads; recording a graded outcome is ``sensitive`` (always
+step-up approval: the agent must never grade its own work, and a
+grader string alone proves nothing); setting a human pin is
+``sensitive`` (always step-up) and only ever *records* the pin request -- pins are
 config, applied by Kai, never silently by the agent.
 """
 from __future__ import annotations
@@ -48,7 +49,7 @@ class RoutingTools:
         decision = self.router.decide(
             task_type=args.get("task_type"),
             task_text=str(args.get("task_text") or ""),
-            job_id=str(args.get("job_id") or ""),
+            job_id=str(args.get("job_id") or decision.get("job_id") or ""),
             project_id=str(args.get("project_id") or "default"),
             risk=str(args.get("risk") or "normal"),
             privacy_class=str(args.get("privacy_class") or "standard"),
@@ -57,6 +58,56 @@ class RoutingTools:
                 "explanation": decision.explain()}
 
     def record_outcome(self, **args: Any) -> dict:
+        # Anti-self-grading (defense in depth behind the sensitive
+        # risk class): an outcome must reference a real routing
+        # decision in the ledger, match that decision's task type and
+        # chosen/would-choose model, carry evidence referencing the
+        # decision or its job, and not duplicate an outcome already
+        # recorded for that decision+model.  A fabricated
+        # grader="verifier" with invented evidence is refused.
+        decision_id = str(args.get("decision_id") or "")
+        if not decision_id:
+            raise RoutingError(
+                "outcome refused: decision_id is required (outcomes "
+                "must be graded against a recorded routing decision, "
+                "never self-graded)")
+        decision = self.ledger.decision(decision_id)
+        if decision is None:
+            raise RoutingError(
+                f"outcome refused: unknown decision_id {decision_id!r} "
+                "(no such recorded routing decision)")
+        if str(args.get("task_type") or "") != decision.get("task_type"):
+            raise RoutingError(
+                "outcome refused: task_type does not match the "
+                "recorded decision")
+        models = {(decision.get("chosen_provider"),
+                   decision.get("chosen_model")),
+                  (decision.get("would_provider"),
+                   decision.get("would_model"))}
+        if (str(args.get("provider") or ""),
+                str(args.get("model") or "")) not in models:
+            raise RoutingError(
+                "outcome refused: provider/model was neither chosen "
+                "nor would-choose for the recorded decision")
+        job_id = str(args.get("job_id") or "")
+        if job_id and decision.get("job_id") and \
+                job_id != decision.get("job_id"):
+            raise RoutingError(
+                "outcome refused: job_id does not match the recorded "
+                "decision")
+        evidence_ref = str(args.get("evidence_ref") or "")
+        anchors = [decision_id, str(decision.get("job_id") or "")]
+        if not any(a and a in evidence_ref for a in anchors):
+            raise RoutingError(
+                "outcome refused: evidence_ref must reference the "
+                "decision_id or its job_id")
+        for prior in self.ledger.outcomes(
+                provider=str(args.get("provider") or ""),
+                model=str(args.get("model") or "")):
+            if prior.get("decision_id") == decision_id:
+                raise RoutingError(
+                    "outcome refused: an outcome is already recorded "
+                    "for this decision and model (duplicate grading)")
         outcome = Outcome(
             provider=str(args["provider"]), model=str(args["model"]),
             version=str(args["version"]), task_type=str(args["task_type"]),
@@ -104,7 +155,7 @@ def register_routing_tools(registry: ToolRegistry,
                      "require_structured": {"type": "boolean"}})),
         ToolSpec("model_route_record_outcome",
                  "Record a graded outcome (self-grading refused)",
-                 tools.record_outcome, risk_class="medium",
+                 tools.record_outcome, risk_class="sensitive",
                  input_schema=_schema({
                      "provider": _STR, "model": _STR, "version": _STR,
                      "task_type": _STR, "success": {"type": "boolean"},
@@ -115,7 +166,8 @@ def register_routing_tools(registry: ToolRegistry,
                                     "maximum": 1},
                      "decision_id": _STR},
                      ["provider", "model", "version", "task_type",
-                      "success", "grader", "evidence_ref"])),
+                      "success", "grader", "evidence_ref",
+                      "decision_id"])),
         ToolSpec("model_pin",
                  "Request a human model pin (Kai applies in config)",
                  tools.request_pin, risk_class="sensitive",
@@ -124,7 +176,13 @@ def register_routing_tools(registry: ToolRegistry,
     ]
     for spec in specs:
         registry.register(spec)
-        registry.set_permission(spec.name, True)
+        # Seed permission ONLY when no row exists: an explicit user
+        # disable must survive restarts/re-registration.
+        row = registry.db.query_one(
+            "SELECT allowed FROM tool_permissions WHERE tool_name = ?",
+            (spec.name,))
+        if row is None:
+            registry.set_permission(spec.name, True)
     return tools
 
 

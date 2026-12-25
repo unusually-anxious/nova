@@ -126,7 +126,18 @@ LOGIN_MAX_FAILS = 5
 SSE_QUEUE_MAX = 100
 SSE_RECHECK_S = 5.0
 MAX_BODY_BYTES = 1_000_000
-ALLOWED_HOSTS = ["localhost", "127.0.0.1", "[::1]", "::1", "testserver", "testclient"]
+def _allowed_hosts() -> list:
+    """Trusted hosts. TestClient hosts are trusted only when
+    NOVA_ALLOW_TEST_HOSTS=1 (set by tests/conftest.py); a production
+    deployment must not accept Host: testserver/testclient."""
+    hosts = ["localhost", "127.0.0.1", "[::1]", "::1"]
+    if os.environ.get("NOVA_ALLOW_TEST_HOSTS", "").strip() in (
+            "1", "true", "yes"):
+        hosts += ["testserver", "testclient"]
+    return hosts
+
+
+ALLOWED_HOSTS = _allowed_hosts()
 
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
 
@@ -579,7 +590,9 @@ def _auto_session_allowed(request: Request) -> bool:
         return False
     server = request.scope.get("server") or (None, None)
     server_host = str(server[0]) if server and server[0] else None
-    if server_host and server_host not in ("testserver", "testclient") \
+    test_hosts = ("testserver", "testclient") if os.environ.get(
+        "NOVA_ALLOW_TEST_HOSTS", "").strip() in ("1", "true", "yes") else ()
+    if server_host and server_host not in test_hosts \
             and not _is_loopback_host(server_host):
         return False
     client_host = request.client.host if request.client else None
@@ -965,25 +978,56 @@ def _require_not_emergency(core, what: str) -> None:
                  "authentication (POST /api/security/emergency-stop/clear).")
 
 
+_SECRET_KEY_RE = re.compile(
+    r"key|token|secret|password|passwd|credential|authorization|"
+    r"api[_-]?key|private", re.I)
+
+
+def _redact_value(value, _depth: int = 0):
+    """Recursively redact secret-shaped keys in nested dicts/lists."""
+    if _depth > 12:
+        return "[redacted: too deep]"
+    if isinstance(value, dict):
+        return {
+            k: ("[redacted]" if _SECRET_KEY_RE.search(str(k))
+                else _redact_value(v, _depth + 1))
+            for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_redact_value(v, _depth + 1) for v in value]
+    return value
+
+
+def _redact_json_text(raw: str) -> str:
+    """Redact a JSON-text field; unparseable text is not echoed raw
+    if it looks secret-bearing (fail closed, keep a capped excerpt
+    only when no secret-shaped marker is present)."""
+    try:
+        parsed = json.loads(raw)
+    except (json.JSONDecodeError, ValueError):
+        if _SECRET_KEY_RE.search(raw):
+            return "[redacted]"
+        return raw[:1000]
+    return json.dumps(_redact_value(parsed), default=str)[:1000]
+
+
 def _redact_op(op: dict) -> dict:
-    """Cap/redact approval args shown to a session (secret-shaped keys)."""
+    """Cap/redact approval args + outcome shown to a session.
+
+    Redaction is recursive: nested dict/list secret-shaped keys in
+    both ``args_json`` and ``outcome`` are masked, not just the
+    top level.
+    """
     op = dict(op)
     raw = op.get("args_json")
     if isinstance(raw, str) and raw:
-        try:
-            args = json.loads(raw)
-            if isinstance(args, dict):
-                args = {
-                    k: ("[redacted]" if re.search(
-                        r"key|token|secret|password|credential", k, re.I)
-                        else v)
-                    for k, v in args.items()}
-                raw = json.dumps(args, default=str)
-        except json.JSONDecodeError:
-            pass
-        op["args_json"] = raw[:1000]
-    if isinstance(op.get("outcome"), str):
-        op["outcome"] = op["outcome"][:1000]
+        op["args_json"] = _redact_json_text(raw)
+    elif isinstance(raw, (dict, list)):
+        op["args_json"] = _redact_value(raw)
+    outcome = op.get("outcome")
+    if isinstance(outcome, str) and outcome:
+        op["outcome"] = _redact_json_text(outcome)
+    elif isinstance(outcome, (dict, list)):
+        op["outcome"] = _redact_value(outcome)
     return op
 
 
@@ -1010,7 +1054,7 @@ def create_app() -> FastAPI:
     app = FastAPI(title="NOVA", version=APP_VERSION, lifespan=lifespan,
                   docs_url=None, redoc_url=None, openapi_url=None)
     # Last added = outermost: security headers wrap every response.
-    app.add_middleware(TrustedHostMiddleware, allowed_hosts=ALLOWED_HOSTS)
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=_allowed_hosts())
     app.add_middleware(OriginCheckMiddleware)
     app.add_middleware(BodySizeLimitMiddleware)
     app.add_middleware(SecurityHeadersMiddleware)
@@ -1243,6 +1287,7 @@ def create_app() -> FastAPI:
         auth.check("POST",
                    f"memories/contradictions/{contradiction_id}/resolve",
                    actor, _stepup(request), params=_params(body))
+        _require_not_emergency(core, "memory writes")
         fn = getattr(core.memory, "resolve_contradiction", None)
         if not callable(fn):
             raise HTTPException(501, "contradiction review not available in this core")
@@ -1409,6 +1454,7 @@ def create_app() -> FastAPI:
         auth.check("PATCH", "settings", actor, _stepup(request),
                    params=_params(body),
                    ceiling_value=float(body.autonomy_level))
+        _require_not_emergency(core, "settings/autonomy changes")
         old = core.config.autonomy_level
         core.db.set_setting("autonomy_level", str(body.autonomy_level))
         core.config.autonomy_level = body.autonomy_level
@@ -1431,6 +1477,7 @@ def create_app() -> FastAPI:
                            core: AgentCore = Depends(get_core),
                            auth: AuthorizationService = Depends(get_auth)):
         auth.check("POST", "goals", actor)
+        _require_not_emergency(core, "goal creation")
         return core.autonomy.propose_goal(body.title, body.description)
 
     @app.post("/api/goals/{goal_id}/approve")
@@ -1527,6 +1574,7 @@ def create_app() -> FastAPI:
                                   core: AgentCore = Depends(get_core),
                                   auth: AuthorizationService = Depends(get_auth)):
         auth.check("POST", "curiosity/topics", actor)
+        _require_not_emergency(core, "curiosity changes")
         add_topic = getattr(core.curiosity, "add_topic", None)
         if callable(add_topic):
             result = add_topic(body.topic)
@@ -1546,6 +1594,7 @@ def create_app() -> FastAPI:
                                   core: AgentCore = Depends(get_core),
                                   auth: AuthorizationService = Depends(get_auth)):
         auth.check("POST", f"curiosity/topics/{topic}/mute", actor)
+        _require_not_emergency(core, "curiosity changes")
         core.curiosity.mute(topic)
         return {"ok": True, "topic": topic.strip().lower(), "muted": True}
 
@@ -1565,6 +1614,7 @@ def create_app() -> FastAPI:
                               core: AgentCore = Depends(get_core),
                               auth: AuthorizationService = Depends(get_auth)):
         auth.check("POST", f"curiosity/{proposal_id}/react", actor)
+        _require_not_emergency(core, "curiosity changes")
         return core.curiosity.react(proposal_id, body.interested)
 
     # -- scheduler ----------------------------------------------------------------------
@@ -1579,6 +1629,7 @@ def create_app() -> FastAPI:
                            core: AgentCore = Depends(get_core),
                            auth: AuthorizationService = Depends(get_auth)):
         auth.check("POST", "reminders", actor)
+        _require_not_emergency(core, "reminder changes")
         return core.scheduler.add_reminder(body.message, body.due_at, body.repeat_seconds)
 
     @app.delete("/api/reminders/{reminder_id}")
@@ -1586,6 +1637,7 @@ def create_app() -> FastAPI:
                               core: AgentCore = Depends(get_core),
                               auth: AuthorizationService = Depends(get_auth)):
         auth.check("DELETE", f"reminders/{reminder_id}", actor)
+        _require_not_emergency(core, "reminder changes")
         core.scheduler.cancel(reminder_id)
         return {"ok": True}
 
@@ -1595,6 +1647,7 @@ def create_app() -> FastAPI:
                        auth: AuthorizationService = Depends(get_auth)):
         # Authenticated (get_actor) and audited (auth.check) (M2).
         auth.check("POST", "reminders/fire-due", actor)
+        _require_not_emergency(core, "reminder delivery")
         deliver = getattr(core, "deliver_due_reminders", None)
         if callable(deliver):
             fired = await deliver()
@@ -1688,6 +1741,7 @@ def create_app() -> FastAPI:
                                 auth: AuthorizationService = Depends(get_auth)):
         auth.check("POST", f"operations/{op_id}/decline", actor, _stepup(request),
                    params={})
+        _require_not_emergency(core, "operation decline")
         core.tools.decline_operation(op_id)
         return {"ok": True}
 
@@ -1698,6 +1752,7 @@ def create_app() -> FastAPI:
                                 auth: AuthorizationService = Depends(get_auth)):
         auth.check("POST", f"operations/{op_id}/resolve", actor, _stepup(request),
                    params=_params(body))
+        _require_not_emergency(core, "operation resolution")
         core.tools.resolve_review(op_id, body.resolution, body.result)
         return {"ok": True}
 

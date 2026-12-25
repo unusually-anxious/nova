@@ -584,11 +584,42 @@ class ToolRegistry:
         existing = None
         budget_denied = False
         decision = None
+        retry_of = None
         with self.db.tx() as conn:
             row = conn.execute(
                 "SELECT * FROM operations WHERE idempotency_key = ?",
                 (key,)).fetchone()
-            if row is not None:
+            if row is not None and row["state"] in ("failed", "cancelled"):
+                # Intent retry: a failed/cancelled attempt under this
+                # intent may re-execute (stable intents like autonomy's
+                # task:{id} must not brick forever). Exactly-once is
+                # preserved for done/running/awaiting_approval (handled
+                # as duplicates below) and needs_review/interrupted stay
+                # blocked for review. The old row is kept for history and
+                # budget counting; its idempotency key is archived so the
+                # fresh attempt can take the canonical key. Admission
+                # (gate + daily budget, counting the old attempt) is
+                # re-checked first, atomically in this transaction.
+                decision = self._gate(actor, spec.risk_class)
+                if actor == "agent" and self._autonomous_actions_today(conn) \
+                        >= self.config.daily_autonomous_actions:
+                    budget_denied = True
+                else:
+                    retry_of = row["id"]
+                    conn.execute(
+                        "UPDATE operations SET idempotency_key = ?"
+                        " WHERE id = ? AND state IN ('failed','cancelled')",
+                        (f"{key}:archived:{row['id']}", row["id"]))
+                    state = "awaiting_approval" if decision == "approval" \
+                        else "running"
+                    conn.execute(
+                        "INSERT INTO operations(id, intent_id, tool_name,"
+                        " args_json, idempotency_key, state, risk_class, actor,"
+                        " source, created_at, updated_at)"
+                        " VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                        (op_id, intent_id, tool_name, canonical_args(args), key,
+                         state, spec.risk_class, actor, source, _now(), _now()))
+            elif row is not None:
                 existing = dict(row)
             else:
                 decision = self._gate(actor, spec.risk_class)
@@ -615,7 +646,8 @@ class ToolRegistry:
             self._audit(actor, "tool_approval_required", f"{tool_name} op={op_id}")
             raise ApprovalRequired(op_id)
         self._audit(actor, "tool_execution_start",
-                    f"{tool_name} op={op_id} intent={intent_id} source={source}")
+                    f"{tool_name} op={op_id} intent={intent_id} source={source}"
+                    + (f" retry_of={retry_of}" if retry_of else ""))
         return await self._execute_operation(spec, op_id, args, actor)
 
     async def _handle_existing(self, spec: ToolSpec, existing: dict) -> dict:
@@ -625,9 +657,15 @@ class ToolRegistry:
             lease = self._parse_lease(outcome)
             if lease is not None:
                 outcome = json.dumps(lease.get("previous_outcome"))
-            return {"op_id": existing["id"], "state": "done",
-                    "result": json.loads(outcome or "null"),
-                    "duplicate": True}
+            parsed = json.loads(outcome or "null")
+            duplicate = {"op_id": existing["id"], "state": "done",
+                         "result": parsed, "duplicate": True}
+            if isinstance(parsed, dict) and \
+                    parsed.get("completed_after_cancel_request"):
+                # Flagged outcome wrapper: unwrap the real result.
+                duplicate["result"] = parsed.get("result")
+                duplicate["completed_after_cancel_request"] = True
+            return duplicate
         if state == "awaiting_approval":
             raise ApprovalRequired(existing["id"])
         if state in ("running", "interrupted"):
@@ -635,8 +673,9 @@ class ToolRegistry:
                 return {"op_id": existing["id"], "state": state,
                         "duplicate": True}
             return await self._recover_running(spec, existing)
-        # failed / needs_review / cancelled: never silently re-execute under
-        # the same intent; caller must use a new intent after review.
+        # needs_review / interrupted (and failed/cancelled reaching here
+        # via a race): never silently re-execute; review first. Ordinary
+        # failed/cancelled retries are re-admitted in execute().
         raise ToolError(
             f"operation {existing['id']} already exists in state {state!r}; "
             "resolve it or use a new intent")
@@ -686,14 +725,21 @@ class ToolRegistry:
             return await self._finish_cancelled(
                 spec, op_id, actor, exc, lease_owner)
         except asyncio.CancelledError:
+            # Signal the cooperative token FIRST so a sync handler still
+            # running in its thread (or an async handler at its next
+            # checkpoint) learns about the cancellation; previously the
+            # op was recorded cancelled while the handler ran on unaware.
+            token_was_cancelled = token.is_cancelled()
+            if not token_was_cancelled:
+                token.cancel("caller cancelled")
             exc = OperationCancelled(
                 "task cancelled",
                 effect_may_have_occurred=token.effect_may_have_occurred)
             abandoned = token.handler_started and not token.handler_finished \
                 and exc.effect_may_have_occurred
-            finished = await self._finish_cancelled(
-                spec, op_id, actor, exc, lease_owner, abandoned=abandoned)
-            if token.is_cancelled():
+            finished = await asyncio.shield(self._finish_cancelled(
+                spec, op_id, actor, exc, lease_owner, abandoned=abandoned))
+            if token_was_cancelled:
                 # Emergency stop / timeout initiated this cancellation of
                 # the execution task; report the durable resolution instead
                 # of propagating a bare CancelledError to the caller.
@@ -752,17 +798,25 @@ class ToolRegistry:
                         f"{spec.name} op={op_id} lease lost during execution")
             return {"op_id": op_id, "state": row["state"] if row else "running",
                     "duplicate": True, "lease_lost": True}
-        outcome = {"result": result}
-        if token.is_cancelled():
+        completed_after_cancel = token.is_cancelled()
+        if completed_after_cancel:
             # Handler ignored/completed after cancel request: the effect
-            # DID occur, so 'done' is the truthful state.
-            outcome["completed_after_cancel_request"] = True
-        self._update_op(op_id, "done", result, "confirmed",
+            # DID occur, so 'done' is the truthful state. Persist the
+            # flag in the outcome (wrapper around the result) and return
+            # it; previously it was built and then discarded.
+            outcome = {"result": result,
+                       "completed_after_cancel_request": True}
+        else:
+            outcome = result
+        self._update_op(op_id, "done", outcome, "confirmed",
                         lease_owner=lease_owner)
         self._audit(actor, "tool_execution_result",
                     f"{spec.name} op={op_id} state=done")
-        return {"op_id": op_id, "state": "done", "result": result,
+        done = {"op_id": op_id, "state": "done", "result": result,
                 "duplicate": False}
+        if completed_after_cancel:
+            done["completed_after_cancel_request"] = True
+        return done
 
     async def _lease_heartbeat(self, op_id: str, owner: str,
                                token: CancellationToken) -> None:

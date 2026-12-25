@@ -550,8 +550,28 @@ class ConversationEngine:
         )
 
     def get_messages(self, conversation_id: str, limit: int = 500,
-                     offset: int = 0) -> list[dict]:
+                     offset: int = 0, *, latest: bool = True) -> list[dict]:
+        """Messages in chronological (id ascending) order.
+
+        By default (``latest=True``) the window is the *most recent*
+        ``limit`` messages, returned oldest-to-newest within the window,
+        so consolidation/summarisation/dashboard history always see new
+        turns instead of being pinned to the oldest 500. ``offset`` then
+        pages backwards: offset=N skips the N newest messages (the
+        dashboard history endpoint therefore shows the latest window in
+        chronological order and pages to older windows with offset).
+        ``latest=False`` preserves the legacy oldest-first window with
+        offset from the start of the conversation.
+        """
         limit = max(1, min(int(limit), 1000)); offset = max(0, int(offset))
+        if latest:
+            return self.db.query(
+                "SELECT id, role, content, emotion, created_at FROM ("
+                "SELECT id, role, content, emotion, created_at FROM messages "
+                "WHERE conversation_id = ? ORDER BY id DESC LIMIT ? OFFSET ?"
+                ") ORDER BY id",
+                (conversation_id, limit, offset),
+            )
         return self.db.query(
             "SELECT id, role, content, emotion, created_at FROM messages "
             "WHERE conversation_id = ? ORDER BY id LIMIT ? OFFSET ?",

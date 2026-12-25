@@ -308,7 +308,8 @@ class TestCuriosityV11:
 
     def test_decay_applied_once_per_day(self, curiosity):
         eng, db = curiosity
-        now = _dt.datetime.now(UTC)
+        # Fixed midday: now+2h must stay same-day at any wall-clock time.
+        now = _dt.datetime(2026, 1, 15, 12, 0, tzinfo=UTC)
         db.execute(
             "INSERT INTO interests(topic, score, muted, last_reinforced)"
             " VALUES('tea', 0.5, 0, ?)",

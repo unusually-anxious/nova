@@ -410,17 +410,17 @@ def test_provider_error_fallback_recorded_and_outcome_on_executed(tmp_path):
     ledger.close()
 
 
-def test_privacy_hard_constraint_shadow_proceeds_active_fails_closed(
+def test_privacy_hard_constraint_shadow_and_active_fail_closed(
         tmp_path):
     # Shadow: no candidate may see local_only payloads; the routing
-    # refusal is logged and the configured model still executes.
+    # refusal fails closed even in shadow (privacy hard constraint) --
+    # the configured cloud model must NOT receive the payload.
     ledger = PerformanceLedger(tmp_path / "ledger.db")
     loop, store, backend, repo = make_job_env(
         tmp_path, ledger=ledger, config=mature_config(mode="shadow"))
     done = run_job(loop, repo, privacy_class="local_only")
-    assert done.state == "done", done.error
-    assert backend.calls[0]["model"] == "model-a"
-    assert "routing_error" in [e["kind"] for e in store.events(done.id)]
+    assert done.state in ("failed", "escalated"), done.error
+    assert backend.calls == []
     store.close()
     ledger.close()
 

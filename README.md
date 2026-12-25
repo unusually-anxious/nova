@@ -28,8 +28,8 @@ nova/
   core/
     agent_core.py      Lifecycle: startup recovery + background loops + shutdown
     event_bus.py       Async pub/sub with handler isolation
-    model_manager.py   Remote model client (GLM-5.3-Flash primary,
-                       DeepSeek-V4.1-Flash fallback), 429 handling, separate
+    model_manager.py   Remote model client (DeepSeek-V4.1-Flash primary/structured,
+                       GLM-5.3-Flash reasoning/fallback), 429 handling, separate
                        daily budgets for total requests / successful calls /
                        tokens
     personality.py     3-layer personality, bounded evolution, deterministic

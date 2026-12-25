@@ -322,8 +322,13 @@ def _run_pytest(cwd: Path, rel_test_path: str, timeout_s: float) -> dict:
     except subprocess.TimeoutExpired:
         timed_out = True
         try:
-            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-        except (OSError, ProcessLookupError):
+            # Windows has no killpg/getpgid/SIGKILL: fall back.
+            if hasattr(os, "killpg") and hasattr(os, "getpgid") \
+                    and hasattr(signal, "SIGKILL"):
+                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            else:
+                proc.kill()
+        except (OSError, ProcessLookupError, AttributeError):
             proc.kill()
         output, _ = proc.communicate()
     return {"command": argv, "exit_code": proc.returncode,

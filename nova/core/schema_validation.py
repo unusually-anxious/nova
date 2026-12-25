@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import math
 import re
+from decimal import Decimal, InvalidOperation
 from typing import Any
 
 
@@ -17,9 +18,17 @@ class SchemaError(ValueError):
     """Raised when arguments (or a schema itself) fail validation."""
 
 
+class _NodeBudgetExceeded(SchemaError):
+    """Validation node budget exhausted; never swallowed by combiners."""
+
+
 _TYPES = {"object", "array", "string", "integer", "number", "boolean", "null"}
 MAX_SCHEMA_DEPTH = 32
 MAX_VALUE_DEPTH = 64
+# Total _validate node visits per validate_args call. Combiner breadth
+# (nested allOf/anyOf/oneOf) otherwise gives exponential work within the
+# depth cap (doubling per level); this budget bounds it.
+MAX_VALIDATION_NODES = 50_000
 MAX_PATTERN_CHARS = 256
 MAX_PATTERN_INPUT_CHARS = 10_000
 _ALLOWED_KEYWORDS = {
@@ -64,7 +73,13 @@ def _strict_equal(a, b, depth=0):
     if isinstance(a, bool) or isinstance(b, bool):
         return isinstance(a, bool) and isinstance(b, bool) and a == b
     if isinstance(a, (int, float)) and isinstance(b, (int, float)):
-        return math.isfinite(float(a)) and math.isfinite(float(b)) and a == b
+        # float(huge_int) raises OverflowError; compare without converting
+        # when either side is an int (int/float == is exact in Python).
+        if isinstance(a, float) and not math.isfinite(a):
+            return False
+        if isinstance(b, float) and not math.isfinite(b):
+            return False
+        return a == b
     if type(a) is not type(b):
         return False
     if isinstance(a, dict):
@@ -88,14 +103,29 @@ def _type_ok(value: Any, expected: str) -> bool:
     if expected == "integer":
         return isinstance(value, int) and not isinstance(value, bool)
     if expected == "number":
-        return (
-            isinstance(value, (int, float))
-            and not isinstance(value, bool)
-            and math.isfinite(float(value))
-        )
+        if not isinstance(value, (int, float)) or isinstance(value, bool):
+            return False
+        try:
+            return math.isfinite(float(value))
+        except OverflowError:
+            return False  # huge int: out of supported numeric range
     if expected == "null":
         return value is None
     return False
+
+
+def _is_multiple(value: float, divisor: float) -> bool:
+    """multipleOf via Decimal on the decimal spellings: no quotient
+    overflow for tiny divisors and no absolute-tolerance misjudgement at
+    large magnitudes."""
+    try:
+        dv, dd = Decimal(str(value)), Decimal(str(divisor))
+        remainder = dv % dd
+    except InvalidOperation as exc:
+        raise SchemaError(
+            "multipleOf check is out of the supported numeric range") from exc
+    tolerance = dd * Decimal("1e-9")
+    return remainder <= tolerance or (dd - remainder) <= tolerance
 
 
 def validate_schema(schema: Any, path: str = "$schema", _depth: int = 0) -> None:
@@ -183,7 +213,7 @@ def validate_args(args: Any, schema: dict | None, path: str = "$") -> None:
             raise SchemaError(f"{path}: arguments must be an object")
         _validate_json_safe(args, path)
         return
-    _validate(args, schema, path)
+    _validate(args, schema, path, _budget=[MAX_VALIDATION_NODES])
 
 
 def _validate_json_safe(value: Any, path: str, _depth: int = 0) -> None:
@@ -210,7 +240,15 @@ def _validate_json_safe(value: Any, path: str, _depth: int = 0) -> None:
     raise SchemaError(f"{path}: value of type {type(value).__name__} is not JSON-safe")
 
 
-def _validate(value: Any, schema: dict, path: str, _depth: int = 0) -> None:
+def _validate(value: Any, schema: dict, path: str, _depth: int = 0,
+              _budget: list | None = None) -> None:
+    if _budget is None:
+        _budget = [MAX_VALIDATION_NODES]
+    _budget[0] -= 1
+    if _budget[0] < 0:
+        raise _NodeBudgetExceeded(
+            f"{path}: validation node budget ({MAX_VALIDATION_NODES}) "
+            "exceeded; schema combiners are too broad")
     if _depth > MAX_VALUE_DEPTH:
         raise SchemaError(f"{path}: value/schema nesting exceeds {MAX_VALUE_DEPTH}")
     if not isinstance(schema, dict):
@@ -225,13 +263,15 @@ def _validate(value: Any, schema: dict, path: str, _depth: int = 0) -> None:
         raise SchemaError(f"{path}: {value!r} is not one of {schema['enum']!r}")
     for combiner in ("allOf",):
         for sub in schema.get(combiner, []):
-            _validate(value, sub, path, _depth + 1)
+            _validate(value, sub, path, _depth + 1, _budget)
     if "anyOf" in schema:
         errors = []
         for sub in schema["anyOf"]:
             try:
-                _validate(value, sub, path, _depth + 1)
+                _validate(value, sub, path, _depth + 1, _budget)
                 break
+            except _NodeBudgetExceeded:
+                raise
             except SchemaError as exc:
                 errors.append(str(exc))
         else:
@@ -240,8 +280,10 @@ def _validate(value: Any, schema: dict, path: str, _depth: int = 0) -> None:
         matches = 0
         for sub in schema["oneOf"]:
             try:
-                _validate(value, sub, path, _depth + 1)
+                _validate(value, sub, path, _depth + 1, _budget)
                 matches += 1
+            except _NodeBudgetExceeded:
+                raise
             except SchemaError:
                 pass
         if matches != 1:
@@ -269,11 +311,11 @@ def _validate(value: Any, schema: dict, path: str, _depth: int = 0) -> None:
             if not isinstance(key, str):
                 raise SchemaError(f"{path}: object keys must be strings")
             if key in props:
-                _validate(item, props[key], f"{path}.{key}", _depth + 1)
+                _validate(item, props[key], f"{path}.{key}", _depth + 1, _budget)
             elif additional is False:
                 raise SchemaError(f"{path}: unexpected property {key!r}")
             elif isinstance(additional, dict):
-                _validate(item, additional, f"{path}.{key}", _depth + 1)
+                _validate(item, additional, f"{path}.{key}", _depth + 1, _budget)
             else:
                 _validate_json_safe(item, f"{path}.{key}")
     elif isinstance(value, list):
@@ -290,7 +332,7 @@ def _validate(value: Any, schema: dict, path: str, _depth: int = 0) -> None:
         item_schema = schema.get("items")
         if isinstance(item_schema, dict):
             for i, item in enumerate(value):
-                _validate(item, item_schema, f"{path}[{i}]", _depth + 1)
+                _validate(item, item_schema, f"{path}[{i}]", _depth + 1, _budget)
         else:
             _validate_json_safe(value, path)
     elif isinstance(value, str):
@@ -306,8 +348,13 @@ def _validate(value: Any, schema: dict, path: str, _depth: int = 0) -> None:
                 raise SchemaError(
                     f"{path}: does not match pattern {schema['pattern']!r}")
     elif isinstance(value, (int, float)) and not isinstance(value, bool):
-        if not math.isfinite(float(value)):
-            raise SchemaError(f"{path}: non-finite numbers are not allowed")
+        try:
+            finite = math.isfinite(float(value))
+        except OverflowError:
+            finite = False
+        if not finite:
+            raise SchemaError(
+                f"{path}: non-finite or out-of-range numbers are not allowed")
         if "minimum" in schema and value < schema["minimum"]:
             raise SchemaError(f"{path}: {value} is below minimum {schema['minimum']}")
         if "maximum" in schema and value > schema["maximum"]:
@@ -318,5 +365,11 @@ def _validate(value: Any, schema: dict, path: str, _depth: int = 0) -> None:
             raise SchemaError(f"{path}: {value} must be < {schema['exclusiveMaximum']}")
         if "multipleOf" in schema:
             divisor = schema["multipleOf"]
-            if divisor and abs(value / divisor - round(value / divisor)) > 1e-9:
+            # Re-validate here too: _validate must be safe even if the
+            # schema bypassed validate_schema (0/negative/non-finite
+            # divisors were silently skipped or overflowed).
+            if not _type_ok(divisor, "number") or divisor <= 0:
+                raise SchemaError(
+                    f"{path}: multipleOf must be a positive finite number")
+            if not _is_multiple(value, divisor):
                 raise SchemaError(f"{path}: {value} is not a multiple of {divisor}")
