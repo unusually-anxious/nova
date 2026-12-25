@@ -3,6 +3,12 @@
 Run only with a key present. Uses minimal requests: no limit exhaustion, no
 context-window stress tests, no repeated inference beyond validation.
 Results are recorded into config/model_capabilities.json.
+
+Hardening: every request is time-bounded, the request count is fixed and
+small (<=4 per model), streamed chunks are capped, error strings are
+truncated and never contain the API key, and proxy environment variables are
+dropped before any client is constructed so model traffic (and the key) can
+never be routed through an ambient proxy (httpx trust_env equivalent).
 """
 
 from __future__ import annotations
@@ -10,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import datetime as _dt
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -21,30 +28,51 @@ from nova.core.model_manager import ModelManager  # noqa: E402
 from nova.db import Database  # noqa: E402
 
 CAPABILITIES_PATH = Path("config/model_capabilities.json")
+REQUEST_TIMEOUT = 60.0      # seconds per probe request
+MAX_STREAM_CHUNKS = 100     # bound streamed output we consume
+_PROXY_VARS = ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY",
+               "all_proxy", "ALL_PROXY")
+
+
+def _safe_error(exc: BaseException) -> str:
+    """Error text for the report: truncated, API key redacted, never logged raw."""
+    text = f"{type(exc).__name__}: {exc}"[:300]
+    key = os.environ.get("NOVA_API_KEY")
+    if key:
+        text = text.replace(key, "[redacted]")
+    return text
 
 
 async def probe(config: AgentConfig) -> dict:
     db = Database(":memory:")
     secrets = SecretStore("config/secrets.json")
     manager = ModelManager(config, db, secrets)
+    try:
+        return await _probe(config, manager)
+    finally:
+        await manager.aclose()
+        db.close()
+
+
+async def _probe(config: AgentConfig, manager: ModelManager) -> dict:
     report: dict = {"probed_at": _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds")}
 
     for name, model in (("primary", config.primary_model),
                         ("fallback", config.fallback_model)):
         entry: dict = {}
         try:
-            basic = await manager.chat(
+            basic = await asyncio.wait_for(manager.chat(
                 [{"role": "user", "content": "Reply with exactly: OK"}],
                 model=model, max_tokens=200,
-            )
+            ), timeout=REQUEST_TIMEOUT)
             entry["basic_inference"] = {"ok": bool(basic["content"]), "finish": basic["finish"]}
         except Exception as exc:  # noqa: BLE001 — a failed probe is still data
-            entry["basic_inference"] = {"ok": False, "error": str(exc)}
+            entry["basic_inference"] = {"ok": False, "error": _safe_error(exc)}
             report[name] = entry
             continue
 
         try:
-            with_tools = await manager.chat(
+            with_tools = await asyncio.wait_for(manager.chat(
                 [{"role": "user", "content": "What time is it? Use the tool."}],
                 model=model,
                 tools=[{"type": "function", "function": {
@@ -52,32 +80,39 @@ async def probe(config: AgentConfig) -> dict:
                     "description": "Current time",
                     "parameters": {"type": "object", "properties": {}}}}],
                 max_tokens=400,
-            )
+            ), timeout=REQUEST_TIMEOUT)
             entry["native_tool_calling"] = {"ok": bool(with_tools["tool_calls"])}
         except Exception as exc:  # noqa: BLE001
-            entry["native_tool_calling"] = {"ok": False, "error": str(exc)}
+            entry["native_tool_calling"] = {"ok": False, "error": _safe_error(exc)}
 
         try:
-            chunks = 0
-            async for chunk in manager.stream_chat(
-                [{"role": "user", "content": "Count from 1 to 3"}],
-                model=model, max_tokens=200,
-            ):
-                chunks += 1
+            async def _count_chunks() -> int:
+                count = 0
+                async for _chunk in manager.stream_chat(
+                    [{"role": "user", "content": "Count from 1 to 3"}],
+                    model=model, max_tokens=200,
+                ):
+                    count += 1
+                    if count >= MAX_STREAM_CHUNKS:
+                        break
+                return count
+
+            chunks = await asyncio.wait_for(_count_chunks(),
+                                            timeout=REQUEST_TIMEOUT)
             entry["streaming"] = {"ok": chunks > 0, "chunks": chunks}
         except Exception as exc:  # noqa: BLE001
-            entry["streaming"] = {"ok": False, "error": str(exc)}
+            entry["streaming"] = {"ok": False, "error": _safe_error(exc)}
 
         try:
-            structured = await manager.chat(
+            structured = await asyncio.wait_for(manager.chat(
                 [{"role": "user", "content":
                   'Return ONLY JSON: {"answer": 42}'}],
                 model=model, max_tokens=300, temperature=0,
-            )
+            ), timeout=REQUEST_TIMEOUT)
             parsed = json.loads(structured["content"].strip().strip("`").removeprefix("json"))
             entry["structured_json"] = {"ok": parsed.get("answer") == 42}
         except Exception as exc:  # noqa: BLE001
-            entry["structured_json"] = {"ok": False, "error": str(exc)}
+            entry["structured_json"] = {"ok": False, "error": _safe_error(exc)}
 
         report[name] = entry
 
@@ -90,21 +125,32 @@ async def probe(config: AgentConfig) -> dict:
     report["rate_limit_profile"] = {
         "policy": "handle 429 with Retry-After; single same-model retry then fallback",
     }
-    await manager.aclose()
-    db.close()
     return report
 
 
 def main() -> int:
-    config = AgentConfig.from_file("config/app.json")
+    for var in _PROXY_VARS:  # never route the API key through an ambient proxy
+        os.environ.pop(var, None)
+    try:
+        config = AgentConfig.from_file("config/app.json")
+    except Exception as exc:  # noqa: BLE001 - report, don't traceback
+        print(f"config error: {_safe_error(exc)}", file=sys.stderr)
+        return 2
     secrets = SecretStore("config/secrets.json")
     if not secrets.has_api_key():
         print("No API key configured (NOVA_API_KEY or config/secrets.json); "
               "probes not run.", file=sys.stderr)
         return 2
-    report = asyncio.run(probe(config))
+    try:
+        report = asyncio.run(asyncio.wait_for(probe(config),
+                                              timeout=REQUEST_TIMEOUT * 10))
+    except Exception as exc:  # noqa: BLE001
+        print(f"probe failed: {_safe_error(exc)}", file=sys.stderr)
+        return 1
     CAPABILITIES_PATH.parent.mkdir(parents=True, exist_ok=True)
-    CAPABILITIES_PATH.write_text(json.dumps(report, indent=2) + "\n")
+    tmp = CAPABILITIES_PATH.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(report, indent=2) + "\n")
+    tmp.replace(CAPABILITIES_PATH)  # atomic; no half-written report
     print(f"capabilities written to {CAPABILITIES_PATH}")
     return 0
 
