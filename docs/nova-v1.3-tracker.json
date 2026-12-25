@@ -1100,5 +1100,9 @@
       "blocking_conditions": "",
       "change_set": "CS-F4i"
     }
-  ]
+  ],
+  "milestone_a_testing_launch": {
+    "status": "PACKAGE_READY",
+    "note": "Docs+smoke+fixture verified locally (mock 7/7, live model via surrogate); A1 sandbox/A2 egress after, per Kai. Readiness A supervised localhost only."
+  }
 }

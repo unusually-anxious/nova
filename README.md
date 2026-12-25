@@ -51,6 +51,13 @@ tools/probe_models.py  Minimal live capability probes (needs API key)
 tests/                 Extensive test suite incl. hypothesis property tests
 ```
 
+## Testing Launch (v1.3 Milestone A)
+
+Supervised localhost hands-on testing: see
+[`docs/TESTING_LAUNCH.md`](docs/TESTING_LAUNCH.md) for install/config/start
+(Windows/Linux/Termux), safety box (**gate, not sandbox** — trusted test
+workspaces only), and `scripts/smoke_test.py` verification.
+
 ## Run
 
 ```bash
