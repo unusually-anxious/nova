@@ -82,3 +82,37 @@ def test_stepup_still_requires_token(seeded):
             "resource": "goals/x/approve", "params": {}})
         assert good.status_code == 200
         assert good.json()["nonce"]
+
+
+@pytest.mark.parametrize("host", ["127.0.0.1", "::1", "::ffff:127.0.0.1",
+                                  "127.0.0.2"])
+def test_loopback_variants_auto_session(seeded, host):
+    with _client(host) as c:
+        assert c.get("/api/settings").status_code == 200
+
+
+def test_stale_cookie_does_not_block_auto_session(seeded):
+    # Kai's Termux case: browser holds a revoked/unknown session cookie.
+    with _client() as c:
+        c.cookies.set("nova_session", "stale-revoked-token")
+        assert c.get("/api/settings").status_code == 200
+
+
+def test_stale_cookie_non_loopback_still_401(seeded):
+    with _client("203.0.113.9") as c:
+        c.cookies.set("nova_session", "stale-revoked-token")
+        assert c.get("/api/settings").status_code == 401
+
+
+def test_stale_cookie_require_login_still_401(seeded, monkeypatch):
+    monkeypatch.setenv("NOVA_REQUIRE_LOGIN", "1")
+    with _client() as c:
+        c.cookies.set("nova_session", "stale-revoked-token")
+        assert c.get("/api/settings").status_code == 401
+
+
+def test_login_error_rendering_no_object_object():
+    html = (dashboard_module.Path(dashboard_module.__file__).parent
+            / "static" / "index.html").read_text(encoding="utf-8")
+    assert "errText(d, \"sign-in failed\")" in html
+    assert 'd.detail || "sign-in failed"' not in html

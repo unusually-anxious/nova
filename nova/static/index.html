@@ -728,6 +728,22 @@ function button(label, handler, cls) {
   return b;
 }
 function clear(node) { while (node.firstChild) node.removeChild(node.firstChild); }
+function errText(d, fallback) {
+  /* FastAPI detail may be a string, an object, or a validation-error
+     array; never render "[object Object]" to the user. */
+  const detail = d && d.detail !== undefined ? d.detail : d;
+  if (typeof detail === "string" && detail) return detail;
+  if (Array.isArray(detail)) {
+    const msgs = detail.map((e) => (e && e.msg) ? String(e.msg) : "")
+      .filter(Boolean);
+    if (msgs.length) return msgs.join("; ");
+  }
+  if (detail && typeof detail === "object") {
+    if (typeof detail.message === "string") return detail.message;
+    try { return JSON.stringify(detail); } catch (e) { /* fall through */ }
+  }
+  return fallback || "request failed";
+}
 function emptyNote(node, text) { clear(node); node.appendChild(el("p", "muted", text)); }
 function item() { return el("div", "list-item"); }
 
@@ -743,8 +759,7 @@ async function api(path, method, body, stepupNonce, signal) {
   if (resp.status === 401) { showLogin(); throw new Error("unauthorized"); }
   if (!resp.ok) {
     const detail = await resp.json().catch(() => ({ detail: resp.statusText }));
-    throw new Error(typeof detail.detail === "string"
-      ? detail.detail : JSON.stringify(detail.detail || detail));
+    throw new Error(errText(detail, resp.statusText));
   }
   return resp.json();
 }
@@ -819,6 +834,10 @@ function toast(msg, isErr) {
 }
 
 async function login() {
+  if (!$("login-token").value.trim()) {
+    $("login-error").textContent = "Enter the dashboard token.";
+    return;
+  }
   try {
     const resp = await fetch("/api/login", { method: "POST",
       credentials: "same-origin",
@@ -827,7 +846,7 @@ async function login() {
     $("login-token").value = "";
     if (!resp.ok) {
       const d = await resp.json().catch(() => ({}));
-      $("login-error").textContent = d.detail || "sign-in failed";
+      $("login-error").textContent = errText(d, "sign-in failed");
       return;
     }
     showApp();
