@@ -153,9 +153,12 @@ class TestBackgroundReliability:
             task = asyncio.create_task(core._maintenance_loop())
             await asyncio.sleep(0.05)
             core._stopping.set()
-            task.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await task
+            # _sleep wakes on _stopping and the loop exits cleanly; whether
+            # a racing cancel() also lands is scheduler-dependent (flaked
+            # on CI Python 3.11), so assert clean termination, not
+            # CancelledError.
+            await asyncio.wait_for(task, timeout=5)
+            assert task.done() and not task.cancelled()
             assert calls == []  # default: nothing destroyed
 
             core.db.set_setting("maintenance_decay_enabled", "1")
@@ -164,9 +167,8 @@ class TestBackgroundReliability:
             task = asyncio.create_task(core._maintenance_loop())
             await asyncio.sleep(0.05)
             core._stopping.set()
-            task.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await task
+            await asyncio.wait_for(task, timeout=5)
+            assert task.done() and not task.cancelled()
             assert calls == ["decay", "prune"]
         finally:
             await core.shutdown()
@@ -190,8 +192,9 @@ class TestBackgroundReliability:
             await asyncio.sleep(1.2)  # backoff 1s then restart
             assert runs == ["alive"]
             core._stopping.set()
-            task.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await task
+            # Clean exit via _stopping may beat a racing cancel();
+            # assert termination, not CancelledError (CI flake class).
+            await asyncio.wait_for(task, timeout=5)
+            assert task.done()
         finally:
             await core.shutdown()
