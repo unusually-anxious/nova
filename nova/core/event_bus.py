@@ -1,44 +1,114 @@
-"""Asynchronous publish/subscribe event bus with handler isolation."""
+"""Publish/subscribe event bus with handler isolation.
+
+Both sync and async handlers are supported, and BOTH are bounded by
+``handler_timeout`` so one slow subscriber cannot block a publisher
+indefinitely:
+
+- async handlers are awaited with ``asyncio.wait_for``;
+- sync handlers run in a worker thread (``asyncio.to_thread``), never
+  inline on the event loop, so a blocking sync handler cannot stall
+  the loop or the publisher. If it returns an awaitable, that awaitable
+  is awaited within the same overall deadline.
+
+Timeout semantics for sync handlers: ``publish`` stops waiting at the
+deadline and logs a warning, but Python cannot kill the worker thread —
+the handler keeps running in the background until it returns. Handlers
+must therefore be thread-safe, must not assume they run on the event
+loop thread (use ``loop.call_soon_threadsafe`` to touch loop state),
+and should be short-lived; a permanently hung handler permanently
+occupies one default-executor thread. Handler side-effect ordering
+between subscribers is not guaranteed. Handler failures are logged,
+never propagated to publishers or to sibling handlers.
+"""
 
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
+import math
 from collections import defaultdict
-from typing import Any, Awaitable, Callable
+from typing import Any, Callable
 
 logger = logging.getLogger(__name__)
 
-Handler = Callable[[dict[str, Any]], Awaitable[None]]
+Handler = Callable[[dict[str, Any]], Any]
+
+DEFAULT_HANDLER_TIMEOUT_SECONDS = 5.0
 
 
 class EventBus:
-    def __init__(self) -> None:
+    def __init__(
+        self, handler_timeout: float = DEFAULT_HANDLER_TIMEOUT_SECONDS,
+    ) -> None:
+        if (
+            isinstance(handler_timeout, bool)
+            or not isinstance(handler_timeout, (int, float))
+            or not math.isfinite(float(handler_timeout))
+            or handler_timeout <= 0
+        ):
+            raise ValueError("handler_timeout must be a finite number > 0")
+        self.handler_timeout = float(handler_timeout)
         self._subs: dict[str, list[Handler]] = defaultdict(list)
 
     def subscribe(self, topic: str, handler: Handler) -> None:
+        if not isinstance(topic, str) or not topic:
+            raise ValueError("topic must be a non-empty string")
+        if not callable(handler):
+            raise ValueError("handler must be callable")
         self._subs[topic].append(handler)
 
     def unsubscribe(self, topic: str, handler: Handler) -> None:
-        handlers = self._subs.get(topic, [])
-        if handler in handlers:
+        """Remove one subscription; safe to call when not subscribed."""
+        handlers = self._subs.get(topic)
+        if not handlers:
+            return
+        try:
             handlers.remove(handler)
+        except ValueError:
+            return
+        if not handlers:
+            self._subs.pop(topic, None)
 
     async def publish(self, topic: str, payload: dict[str, Any]) -> None:
         handlers = list(self._subs.get(topic, ()))
         if not handlers:
             return
         results = await asyncio.gather(
-            *(self._run(handler, topic, payload) for handler in handlers),
+            *(self._run(handler, payload) for handler in handlers),
             return_exceptions=True,
         )
         for handler, result in zip(handlers, results):
-            if isinstance(result, BaseException):
+            if isinstance(result, asyncio.CancelledError):
+                # The publish itself was cancelled; do not swallow that.
+                raise result
+            if isinstance(result, (asyncio.TimeoutError, TimeoutError)):
+                logger.warning(
+                    "event bus handler %s timed out after %.1fs on topic %s",
+                    handler, self.handler_timeout, topic,
+                )
+            elif isinstance(result, BaseException):
                 logger.exception(
                     "event bus handler %s failed on topic %s", handler, topic,
                     exc_info=result,
                 )
 
-    @staticmethod
-    async def _run(handler: Handler, topic: str, payload: dict[str, Any]) -> None:
-        await handler(payload)
+    async def _run(self, handler: Handler, payload: dict[str, Any]) -> None:
+        # Each handler gets its own shallow copy so one handler mutating the
+        # payload cannot affect siblings or the publisher.
+        deadline = asyncio.get_running_loop().time() + self.handler_timeout
+
+        def remaining() -> float:
+            return max(0.0, deadline - asyncio.get_running_loop().time())
+
+        if inspect.iscoroutinefunction(handler):
+            await asyncio.wait_for(handler(dict(payload)),
+                                   timeout=remaining())
+            return
+        # Sync handler: worker thread, bounded wait. On timeout wait_for
+        # cancels our wait; the thread itself cannot be killed and runs
+        # to completion in the background (documented above).
+        result = await asyncio.wait_for(
+            asyncio.to_thread(handler, dict(payload)), timeout=remaining())
+        if inspect.isawaitable(result):
+            await asyncio.wait_for(result, timeout=remaining())

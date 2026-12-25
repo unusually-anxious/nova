@@ -1,0 +1,10 @@
+[
+  {
+    "name": "example",
+    "command": "python3",
+    "args": ["/absolute/path/to/mcp_server.py"],
+    "env": {
+      "EXAMPLE_SETTING": "value"
+    }
+  }
+]

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import sys
 import textwrap
@@ -106,6 +107,7 @@ class TestMcpBridge:
         assert entry["allowed"] is False
         assert entry["source"] == "mcp:tester"
         bridge.disconnect("tester")
+        await asyncio.sleep(0.3)  # let the scheduled close finish
 
     async def test_call_through_boundary(self, server_script, registry):
         reg, _ = registry
@@ -119,6 +121,7 @@ class TestMcpBridge:
         assert result["state"] == "done"
         assert result["result"]["content"][0]["text"] == "echo: nova"
         bridge.disconnect("tester")
+        await asyncio.sleep(0.3)  # let the scheduled close finish
 
     async def test_revoke_removes_tools(self, server_script, registry):
         reg, db = registry
@@ -126,6 +129,7 @@ class TestMcpBridge:
         await bridge.connect("tester", sys.executable, [server_script])
         assert any(t["name"] == "mcp_tester_echo" for t in reg.list_tools())
         bridge.disconnect("tester")
+        await asyncio.sleep(0.3)  # let the scheduled close finish
         assert not any(t["name"] == "mcp_tester_echo" for t in reg.list_tools())
         assert db.query_one(
             "SELECT * FROM tool_permissions WHERE tool_name = 'mcp_tester_echo'"

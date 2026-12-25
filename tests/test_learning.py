@@ -49,17 +49,22 @@ class TestPreferences:
         assert db.query("SELECT * FROM preferences WHERE key='prefers short answers'") == []
 
     def test_decay_drains_implicit(self, engine):
+        # v1.1.1 (A6): decay is opt-in; the default call is a no-op.
+        # Explicitly enabled+forced steps still drain implicit prefs.
         le, _ = engine
         le.record_feedback("likes tea", "yes", kind="implicit")
         for _ in range(10):
             le.apply_decay()
+        assert le.preference_rows() != []
+        for _ in range(10):
+            le.apply_decay(enabled=True, force=True)
         assert le.preference_rows() == []
 
     def test_decay_spares_explicit(self, engine):
         le, _ = engine
         le.record_feedback("allergic to peanuts", "yes", kind="explicit")
         for _ in range(10):
-            le.apply_decay()
+            le.apply_decay(enabled=True, force=True)
         assert le.active_preferences()["allergic to peanuts"] == "yes"
 
     def test_invalid_kind(self, engine):
@@ -91,7 +96,7 @@ class TestTraitProposals:
     def test_accept_applies_bounded_delta(self, engine):
         le, db = engine
         proposal = le.propose_trait_change("humor", 0.4, "reason")
-        result = le.decide_proposal(proposal["id"], accept=True)
+        result = le.decide_proposal(proposal["id"], accept=True, actor="user")
         assert result["status"] == "accepted"
         assert result["applied_trait_value"] == pytest.approx(
             le.personality.traits()["humor"]
@@ -103,7 +108,7 @@ class TestTraitProposals:
     def test_decline_logs_decision(self, engine):
         le, db = engine
         proposal = le.propose_trait_change("warmth", -0.05, "flat tone")
-        result = le.decide_proposal(proposal["id"], accept=False)
+        result = le.decide_proposal(proposal["id"], accept=False, actor="user")
         assert result["status"] == "declined"
         assert result["applied_trait_value"] is None
         assert db.query_one(

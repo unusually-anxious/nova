@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import pytest
+
 from nova.core import embeddings
 from nova.core.memory import MemoryStore
 from nova.core.retrieval import Retriever
@@ -10,11 +12,8 @@ def test_embedding_deterministic_and_normalized():
     a = embeddings.embed("walking trails outdoors")
     b = embeddings.embed("walking trails outdoors")
     assert a == b
-    assert embeddings.cosine(a, a) == pytest_approx(1.0)
+    assert embeddings.cosine(a, a) == pytest.approx(1.0)
 
-
-def pytest_approx(x):
-    return __import__("pytest").approx(x)
 
 
 def test_cosine_similarity_semantics():
@@ -52,7 +51,17 @@ def test_keyword_match_boosts_rank():
 def test_assumptions_excluded_by_default():
     db = Database()
     memory = MemoryStore(db)
-    memory.add("semantic", "assumption", "user may enjoy hiking", 0.3, evidence="msg:1")
+    db.execute(
+        "INSERT INTO conversations(id, created_at) VALUES('c1', '2026-01-01')"
+    )
+    cursor = db.execute(
+        "INSERT INTO messages(conversation_id, role, content, created_at) "
+        "VALUES('c1', 'user', 'I might try hiking', '2026-01-01')"
+    )
+    memory.add(
+        "semantic", "assumption", "user may enjoy hiking", 0.3,
+        evidence=f"msg:{cursor.lastrowid}",
+    )
     memory.add("fact", "user_fact", "user enjoys walking trails", 0.8)
     retriever = Retriever(db, memory)
     hits = retriever.relevant("hiking outdoors", limit=5)

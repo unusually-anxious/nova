@@ -1,16 +1,44 @@
 # Secrets — never commit
 config/secrets.json
+config/secrets.json.lock
+config/secrets.json.lock.stale-*
+config/mcp_servers.json
+*.pre-v*.bak
+*.pre-v*.bak.tmp-*
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+*.p12
+id_rsa*
+credentials*.json
 
-# Runtime data
+# Runtime data / exports / logs
 data/
+exports/
+logs/
+*.log
 *.db
-*.db-wal
-*.db-shm
+*.db-*
+*.sqlite
+*.sqlite3
 
 # Python
 __pycache__/
-*.pyc
+*.py[cod]
 .venv/
+venv/
 .pytest_cache/
 .hypothesis/
+.coverage
+htmlcov/
+*.egg-info/
+dist/
+build/
 .aicode/
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store

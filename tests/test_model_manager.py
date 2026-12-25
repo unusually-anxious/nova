@@ -96,15 +96,16 @@ async def test_429_twice_falls_back(tmp_ws):
 
 
 @pytest.mark.asyncio
-async def test_401_falls_back(tmp_ws):
+async def test_401_does_not_fall_back(tmp_ws):
+    # v1.1 (M16): auth errors must not be masked by fallback.
     def handler(request: httpx.Request) -> httpx.Response:
         if json.loads(request.content)["model"] == "GLM-5.3-Flash":
             return httpx.Response(401, json={"error": "unauthorized"})
         return httpx.Response(200, json=_resp("fb", model="DeepSeek-V4.1-Flash"))
 
     mgr = _mgr(handler)
-    result = await mgr.chat([{"role": "user", "content": "hi"}])
-    assert result["content"] == "fb"
+    with pytest.raises(ModelError):
+        await mgr.chat([{"role": "user", "content": "hi"}])
 
 
 @pytest.mark.asyncio

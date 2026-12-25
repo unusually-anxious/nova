@@ -1,13 +1,23 @@
 {
-  "endpoint": "https://api.tokenlab.amd.com/v1",
-  "primary_model": "GLM-5.3-Flash",
-  "fallback_model": "DeepSeek-V4.1-Flash",
   "autonomy_level": 1,
-  "daily_model_calls": 200,
-  "daily_autonomous_actions": 10,
-  "max_tokens": 1500,
   "context_messages": 12,
+  "daily_autonomous_actions": 10,
+  "daily_model_calls": 200,
+  "daily_model_requests": 400,
+  "daily_successful_model_calls": null,
+  "daily_token_budget": 500000,
   "dashboard_port": 8717,
+  "endpoint": "https://api.tokenlab.amd.com/v1",
+  "fallback_model": "DeepSeek-V4.1-Flash",
+  "max_tokens": 1500,
+  "primary_model": "GLM-5.3-Flash",
   "quiet_hours": null,
-  "scoring_weights": {"wp": 0.3, "wu": 0.2, "wv": 0.25, "ws": 0.15, "wc": 0.1}
+  "scoring_weights": {
+    "wc": 0.1,
+    "wp": 0.3,
+    "ws": 0.15,
+    "wu": 0.2,
+    "wv": 0.25
+  },
+  "timezone": "UTC"
 }
