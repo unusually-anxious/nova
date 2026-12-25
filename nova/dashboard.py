@@ -1,13 +1,21 @@
 """Localhost-only FastAPI dashboard.
 
-Security model (plan v1.3/v1.4, D1 + E1):
-- Login exchanges the dashboard token for a short-lived server-side session
-  (30 min sliding). Failed logins are rate-limited (5 per 15 min).
-- Every protected route authenticates the session AND routes mutations through
-  AuthorizationService.check() — session validity, resource/action, and, for
-  sensitive changes, freshness of user presence (step-up nonce from
-  re-entering the dashboard token). Tokens never travel in URLs.
-- Auth binds to 127.0.0.1 by convention (uvicorn --host 127.0.0.1).
+Security model (v1.1):
+- Login exchanges the dashboard token for a server-side session (30 min
+  sliding, 12 h absolute cap). The session token is delivered ONLY via an
+  HttpOnly SameSite=strict cookie — never in the JSON body (M3), so page
+  script cannot read or persist it. Bearer headers are still accepted for
+  API clients. Failed logins AND step-ups are rate-limited per source (M5),
+  and token verification (PBKDF2) runs off the event loop under a
+  concurrency cap.
+- Every mutation routes through AuthorizationService.check(). Sensitive
+  changes additionally require a step-up nonce bound to
+  (session, method, resource), single-use, short-lived, capped per session,
+  and cleared on logout / emergency stop (M1, M2).
+- TrustedHost + Origin/Referer checks, security headers, a request body
+  size cap, and no unauthenticated docs/OpenAPI (M7, M12). /api/health does
+  not instantiate the core.
+- Run with ``python -m nova.dashboard``; the launcher hard-binds 127.0.0.1.
 """
 
 from __future__ import annotations
@@ -15,101 +23,291 @@ from __future__ import annotations
 import asyncio
 import datetime as _dt
 import hashlib
-import hmac
 import json
 import logging
+import re
 import secrets
-import uuid
+import sqlite3
 from collections import deque
 from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
 
-from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, field_validator
 from sse_starlette.sse import EventSourceResponse
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from nova.config import AgentConfig
 from nova.core.agent_core import AgentCore
 
+# Core exception types, imported defensively so a core refactor that renames
+# one degrades to the generic handlers below instead of breaking import.
+try:
+    from nova.core.tools import (
+        ApprovalRequired,
+        EmergencyStopped,
+        PermissionDenied,
+        ToolDisabled,
+        ToolError,
+        UnknownTool,
+    )
+except Exception:  # pragma: no cover
+    class ToolError(RuntimeError):
+        pass
+
+    class UnknownTool(ToolError):
+        pass
+
+    class ToolDisabled(ToolError):
+        pass
+
+    class PermissionDenied(ToolError):
+        pass
+
+    class EmergencyStopped(ToolError):
+        pass
+
+    class ApprovalRequired(ToolError):
+        def __init__(self, op_id: str = "", message: str = "") -> None:
+            super().__init__(message or f"operation {op_id} requires user approval")
+            self.op_id = op_id
+
+try:
+    from nova.core.memory import MemoryError as NovaMemoryError
+except Exception:  # pragma: no cover
+    class NovaMemoryError(ValueError):
+        pass
+
+try:
+    from nova.core.model_manager import BudgetExceeded, ModelError
+except Exception:  # pragma: no cover
+    class ModelError(RuntimeError):
+        pass
+
+    class BudgetExceeded(ModelError):
+        pass
+
+try:
+    from nova.credentials import MissingCredential as CredentialMissing
+except Exception:  # pragma: no cover
+    class CredentialMissing(RuntimeError):
+        pass
+
 logger = logging.getLogger(__name__)
 
+APP_VERSION = "1.1.0"
 SESSION_TTL_S = 30 * 60
+SESSION_ABSOLUTE_TTL_S = 12 * 60 * 60
 STEPUP_TTL_S = 120
+STEPUP_MAX_PER_SESSION = 3
 LOGIN_WINDOW_S = 15 * 60
 LOGIN_MAX_FAILS = 5
 SSE_QUEUE_MAX = 100
+SSE_RECHECK_S = 5.0
+MAX_BODY_BYTES = 1_000_000
+ALLOWED_HOSTS = ["localhost", "127.0.0.1", "[::1]", "::1", "testserver", "testclient"]
 
-
-class AuthorizationService:
-    """The only path from an HTTP handler to protected state."""
-
-    SENSITIVE = {
-        ("PATCH", "settings"), ("PATCH", "personality"), ("PATCH", "tools"),
-        ("POST", "emergency_stop"), ("POST", "emergency_stop_clear"),
-        ("DELETE", "memories_bulk"), ("POST", "memories_export"),
-        ("POST", "operations_approve"), ("POST", "operations_resolve"),
-    }
-
-    def __init__(self, db) -> None:
-        self.db = db
-        self._stepup: dict[str, float] = {}
-
-    @staticmethod
-    def classify(method: str, resource: str) -> str:
-        if (method.upper(), resource) in AuthorizationService.SENSITIVE:
-            return "sensitive"
-        if method.upper() in ("POST", "PATCH", "PUT", "DELETE"):
-            return "write"
-        return "read"
-
-    def grant_stepup(self) -> dict:
-        nonce = secrets.token_urlsafe(24)
-        self._stepup[nonce] = _utcnow() + STEPUP_TTL_S
-        return {"nonce": nonce, "expires_in_s": STEPUP_TTL_S}
-
-    def consume_stepup(self, nonce: str | None) -> bool:
-        """Single-use, time-boxed proof of fresh user presence."""
-        if not nonce:
-            return False
-        expires = self._stepup.pop(nonce, None)  # single-use even if expired
-        return expires is not None and expires >= _utcnow()
-
-    def check(self, method: str, resource: str, actor: dict,
-              stepup_nonce: str | None = None) -> None:
-        level = self.classify(method, resource)
-        if level == "read":
-            return
-        if level == "sensitive":
-            if not self.consume_stepup(stepup_nonce):
-                raise HTTPException(
-                    status_code=403,
-                    detail="This change requires fresh authentication. "
-                           "Re-enter your dashboard token first (step-up).",
-                )
-        self.audit(actor.get("session_hash", "?"), f"{method} {resource}", "authorized")
-
-    def audit(self, actor: str, action: str, detail: str) -> None:
-        self.db.execute(
-            "INSERT INTO decision_log(actor, action, detail, created_at) VALUES(?,?,?,?)",
-            (actor, action, detail, _utcnow_iso()),
-        )
-
-
-
-def _stepup(request: Request) -> str | None:
-    return request.headers.get("x-nova-stepup")
+_HEX64 = re.compile(r"^[0-9a-f]{64}$")
 
 
 def _utcnow() -> float:
     return _dt.datetime.now(_dt.timezone.utc).timestamp()
 
 
+def _utcnow_dt() -> _dt.datetime:
+    return _dt.datetime.now(_dt.timezone.utc)
+
+
 def _utcnow_iso() -> str:
-    return _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds")
+    return _utcnow_dt().isoformat(timespec="seconds")
 
 
 def _hash(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def _parse_ts(value: Any) -> _dt.datetime | None:
+    if not value or not isinstance(value, str):
+        return None
+    try:
+        parsed = _dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=_dt.timezone.utc)
+    return parsed
+
+
+def _mask_actor(actor: Any) -> str:
+    """Never expose a full session hash in audit/activity output (L6)."""
+    text = str(actor or "?")
+    if _HEX64.match(text):
+        return f"session:{text[:8]}"
+    return text
+
+
+def _normalize_resource(resource: str) -> str:
+    """Canonical step-up resource: 'settings', 'memories/5/delete', ...
+
+    Accepts '/api/settings', 'api/settings' or 'settings' interchangeably so
+    the frontend can bind a nonce to the exact API path it is about to call.
+    """
+    text = str(resource or "").strip().strip("/")
+    if text.startswith("api/"):
+        text = text[4:]
+    return text.strip("/")
+
+
+class AuthorizationService:
+    """The only path from an HTTP handler to protected state."""
+
+    # Legacy abstract names, kept so classify() stays meaningful for callers
+    # that use them; concrete resources are matched by pattern below.
+    SENSITIVE = {
+        ("PATCH", "settings"), ("PATCH", "personality"), ("PATCH", "tools"),
+        ("POST", "emergency_stop"), ("POST", "emergency_stop_clear"),
+        ("DELETE", "memories_bulk"), ("POST", "memories_export"),
+        ("POST", "operations_approve"), ("POST", "operations_resolve"),
+        ("POST", "operations_decline"), ("POST", "proposals_decide"),
+        ("POST", "goals_approve"), ("POST", "autonomy_cycle"),
+        ("POST", "consolidate"), ("POST", "contradictions_resolve"),
+        ("PATCH", "memory_correct"), ("DELETE", "memory_delete"),
+        ("POST", "memory_supersede"),
+    }
+
+    def __init__(self, db) -> None:
+        self.db = db
+        # nonce -> {session_hash, method, resource, expires}
+        self._stepup: dict[str, dict[str, Any]] = {}
+
+    @staticmethod
+    def classify(method: str, resource: str) -> str:
+        method = method.upper()
+        r = _normalize_resource(resource)
+        if (method, r) in AuthorizationService.SENSITIVE:
+            return "sensitive"
+        parts = r.split("/") if r else []
+        sensitive = False
+        if method == "PATCH" and r in ("settings", "personality", "personality/traits"):
+            sensitive = True
+        elif method == "PATCH" and parts[:1] == ["tools"]:
+            sensitive = True
+        elif method == "PATCH" and parts[:1] == ["memories"] and len(parts) == 2:
+            sensitive = True  # memory correct
+        elif method == "DELETE" and parts[:1] == ["memories"]:
+            sensitive = True  # single delete and bulk purge
+        elif method == "POST" and r in (
+            "security/emergency-stop", "security/emergency-stop/clear",
+            "emergency-stop", "emergency-stop/clear", "memories/export",
+            "autonomy/run-cycle", "consolidate",
+        ):
+            sensitive = True
+        elif method == "POST" and len(parts) == 3 and parts[0] == "operations" \
+                and parts[2] in ("approve", "decline", "resolve"):
+            sensitive = True
+        elif method == "POST" and len(parts) == 3 and parts[0] == "proposals" \
+                and parts[2] == "decide":
+            sensitive = True  # trait proposals change personality
+        elif method == "POST" and len(parts) == 3 and parts[0] == "goals" \
+                and parts[2] == "approve":
+            sensitive = True
+        elif method == "POST" and len(parts) == 3 and parts[0] == "memories" \
+                and parts[2] == "supersede":
+            sensitive = True
+        elif method == "POST" and len(parts) == 4 and parts[:2] == ["memories", "contradictions"] \
+                and parts[3] == "resolve":
+            sensitive = True
+        if sensitive:
+            return "sensitive"
+        if method in ("POST", "PATCH", "PUT", "DELETE"):
+            return "write"
+        return "read"
+
+    # -- step-up nonces (M1: bound, single-use, capped, revocable) -----------
+
+    def _prune_stepups(self) -> None:
+        now = _utcnow()
+        expired = [n for n, rec in self._stepup.items() if rec["expires"] < now]
+        for nonce in expired:
+            del self._stepup[nonce]
+
+    def grant_stepup(self, session_hash: str, method: str, resource: str) -> dict:
+        self._prune_stepups()
+        mine = [n for n, rec in self._stepup.items()
+                if rec["session_hash"] == session_hash]
+        # Cap outstanding nonces per session; evict oldest first. Dicts keep
+        # insertion order, so `mine` is oldest-first.
+        while len(mine) >= STEPUP_MAX_PER_SESSION:
+            del self._stepup[mine.pop(0)]
+        nonce = secrets.token_urlsafe(24)
+        self._stepup[nonce] = {
+            "session_hash": session_hash,
+            "method": method.upper(),
+            "resource": _normalize_resource(resource),
+            "expires": _utcnow() + STEPUP_TTL_S,
+        }
+        return {"nonce": nonce, "expires_in_s": STEPUP_TTL_S,
+                "method": method.upper(),
+                "resource": _normalize_resource(resource)}
+
+    def consume_stepup(self, nonce: str | None, session_hash: str,
+                       method: str, resource: str) -> bool:
+        """Single-use and bound to (session, method, resource)."""
+        if not nonce:
+            return False
+        record = self._stepup.pop(nonce, None)  # single-use even if invalid
+        if record is None or record["expires"] < _utcnow():
+            return False
+        return (
+            record["session_hash"] == session_hash
+            and record["method"] == method.upper()
+            and record["resource"] == _normalize_resource(resource)
+        )
+
+    def clear_stepups(self, session_hash: str | None = None) -> None:
+        if session_hash is None:
+            self._stepup.clear()
+        else:
+            self._stepup = {
+                n: rec for n, rec in self._stepup.items()
+                if rec["session_hash"] != session_hash
+            }
+
+    def check(self, method: str, resource: str, actor: dict,
+              stepup_nonce: str | None = None, *,
+              force_sensitive: bool = False) -> None:
+        level = self.classify(method, resource)
+        if force_sensitive and level != "read":
+            level = "sensitive"
+        if level == "read":
+            return
+        if level == "sensitive":
+            if not self.consume_stepup(
+                stepup_nonce, actor.get("session_hash", ""), method, resource
+            ):
+                raise HTTPException(
+                    status_code=403,
+                    detail="This change requires fresh authentication. "
+                           "Re-enter your dashboard token first (step-up).",
+                )
+        self.audit(actor.get("session_hash", "?"),
+                   f"{method.upper()} {_normalize_resource(resource)}", "authorized")
+
+    def audit(self, actor: str, action: str, detail: str) -> None:
+        self.db.execute(
+            "INSERT INTO decision_log(actor, action, detail, created_at) VALUES(?,?,?,?)",
+            (_mask_actor(actor), action, detail, _utcnow_iso()),
+        )
+
+
+def _stepup(request: Request) -> str | None:
+    return request.headers.get("x-nova-stepup")
+
+
+def _source(request: Request) -> str:
+    return request.client.host if request.client else "unknown"
 
 
 class AgentState:
@@ -118,8 +316,13 @@ class AgentState:
     def __init__(self) -> None:
         self.core: AgentCore | None = None
         self.auth: AuthorizationService | None = None
-        self._login_fails: deque[float] = deque()
+        # Per-source auth failure buckets shared by login and step-up (M5):
+        # one source locking itself out must not lock out the owner elsewhere,
+        # and a success clears that source's bucket.
+        self._auth_fails: dict[str, deque[float]] = {}
         self._core_lock = asyncio.Lock()
+        self._verify_sem: asyncio.Semaphore | None = None
+        self._verify_loop: asyncio.AbstractEventLoop | None = None
 
     async def core_instance(self) -> AgentCore:
         async with self._core_lock:
@@ -130,14 +333,44 @@ class AgentState:
                 self.auth = AuthorizationService(core.db)
             return self.core
 
-    def login_rate_limited(self) -> bool:
-        now = _utcnow()
-        while self._login_fails and now - self._login_fails[0] > LOGIN_WINDOW_S:
-            self._login_fails.popleft()
-        return len(self._login_fails) >= LOGIN_MAX_FAILS
+    # -- rate limiting -------------------------------------------------------
 
-    def record_login_fail(self) -> None:
-        self._login_fails.append(_utcnow())
+    def _bucket(self, source: str) -> deque[float]:
+        now = _utcnow()
+        bucket = self._auth_fails.setdefault(source, deque())
+        while bucket and now - bucket[0] > LOGIN_WINDOW_S:
+            bucket.popleft()
+        if len(self._auth_fails) > 1000:  # bound memory from source churn
+            for key in [k for k, v in self._auth_fails.items() if not v]:
+                del self._auth_fails[key]
+        return bucket
+
+    def rate_limited(self, source: str) -> bool:
+        return len(self._bucket(source)) >= LOGIN_MAX_FAILS
+
+    def record_auth_fail(self, source: str) -> None:
+        self._bucket(source).append(_utcnow())
+
+    def clear_auth_fails(self, source: str) -> None:
+        self._auth_fails.pop(source, None)
+
+    # Back-compat names.
+    def login_rate_limited(self, source: str = "unknown") -> bool:
+        return self.rate_limited(source)
+
+    def record_login_fail(self, source: str = "unknown") -> None:
+        self.record_auth_fail(source)
+
+    # -- token verification off the event loop, concurrency-capped (M5) ------
+
+    async def verify_token(self, token: str) -> bool:
+        loop = asyncio.get_running_loop()
+        if self._verify_sem is None or self._verify_loop is not loop:
+            self._verify_sem = asyncio.Semaphore(2)
+            self._verify_loop = loop
+        async with self._verify_sem:
+            verify = self.core.secrets.verify_dashboard_token
+            return await asyncio.to_thread(verify, token)
 
 
 _STATE = AgentState()
@@ -156,70 +389,267 @@ async def get_auth(state: AgentState = Depends(get_state)) -> AuthorizationServi
     return state.auth
 
 
-async def get_actor(request: Request, core: AgentCore = Depends(get_core)) -> dict:
-    token = None
+def _session_token(request: Request) -> str | None:
     auth_header = request.headers.get("authorization", "")
     if auth_header.startswith("Bearer "):
-        token = auth_header[7:]
-    if not token:
-        token = request.cookies.get("nova_session")
+        return auth_header[7:] or None
+    return request.cookies.get("nova_session")
+
+
+def _absolute_expiry(row: dict) -> _dt.datetime | None:
+    absolute = _parse_ts(row.get("absolute_expires_at"))
+    if absolute is not None:
+        return absolute
+    created = _parse_ts(row.get("created_at"))
+    if created is not None:
+        return created + _dt.timedelta(seconds=SESSION_ABSOLUTE_TTL_S)
+    return None
+
+
+def _session_valid(core: AgentCore, session_hash: str) -> bool:
+    row = core.db.query_one(
+        "SELECT * FROM sessions WHERE token_hash = ? AND revoked = 0",
+        (session_hash,),
+    )
+    if not row:
+        return False
+    now = _utcnow_dt()
+    expires = _parse_ts(row.get("expires_at"))
+    absolute = _absolute_expiry(row)
+    if expires is None or now >= expires:
+        return False
+    if absolute is not None and now >= absolute:
+        return False
+    return True
+
+
+async def get_actor(request: Request, core: AgentCore = Depends(get_core)) -> dict:
+    token = _session_token(request)
     if not token:
         raise HTTPException(401, "sign in first")
+    session_hash = _hash(token)
     row = core.db.query_one(
-        "SELECT * FROM sessions WHERE token_hash = ? AND revoked = 0", (_hash(token),)
+        "SELECT * FROM sessions WHERE token_hash = ? AND revoked = 0",
+        (session_hash,),
     )
     if not row:
         raise HTTPException(401, "invalid session")
-    if _utcnow() >= _dt.datetime.fromisoformat(row["expires_at"]).timestamp():
+    now = _utcnow_dt()
+    expires = _parse_ts(row.get("expires_at"))
+    absolute = _absolute_expiry(row)
+    if expires is None or now >= expires or (absolute is not None and now >= absolute):
+        core.db.execute(
+            "UPDATE sessions SET revoked = 1 WHERE token_hash = ?", (session_hash,)
+        )
         raise HTTPException(401, "session expired")
+    # Sliding renewal, never beyond the absolute cap (M6).
+    new_expiry = now + _dt.timedelta(seconds=SESSION_TTL_S)
+    if absolute is not None and new_expiry > absolute:
+        new_expiry = absolute
     core.db.execute(
         "UPDATE sessions SET expires_at = ? WHERE token_hash = ?",
-        ((_dt.datetime.now(_dt.timezone.utc) +
-          _dt.timedelta(seconds=SESSION_TTL_S)).isoformat(timespec="seconds"),
-         _hash(token)),
+        (new_expiry.isoformat(timespec="seconds"), session_hash),
     )
-    return {"session_hash": _hash(token)}
+    return {
+        "session_hash": session_hash,
+        "created_at": row.get("created_at"),
+        "absolute_expires_at": absolute.isoformat(timespec="seconds") if absolute else None,
+    }
+
+
+# -- middleware (M7, M12) ---------------------------------------------------------
+# Pure ASGI (not BaseHTTPMiddleware) so SSE streaming is not buffered.
+
+_CSP = (
+    "default-src 'self'; script-src 'self' 'unsafe-inline'; "
+    "style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
+    "connect-src 'self'; object-src 'none'; base-uri 'none'; "
+    "frame-ancestors 'none'; form-action 'self'"
+)
+
+
+class SecurityHeadersMiddleware:
+    def __init__(self, app) -> None:
+        self.app = app
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        path = scope.get("path", "")
+
+        async def send_with_headers(message) -> None:
+            if message["type"] == "http.response.start":
+                headers = [
+                    (k, v) for k, v in message.get("headers", [])
+                    if k.lower() not in (
+                        b"content-security-policy", b"x-content-type-options",
+                        b"referrer-policy", b"x-frame-options",
+                    )
+                ]
+                headers += [
+                    (b"content-security-policy", _CSP.encode()),
+                    (b"x-content-type-options", b"nosniff"),
+                    (b"referrer-policy", b"no-referrer"),
+                    (b"x-frame-options", b"DENY"),
+                    (b"permissions-policy", b"microphone=(self), camera=(), geolocation=()"),
+                ]
+                if path.startswith("/api"):
+                    headers = [(k, v) for k, v in headers
+                               if k.lower() != b"cache-control"]
+                    headers.append((b"cache-control", b"no-store"))
+                message = {**message, "headers": headers}
+            await send(message)
+
+        await self.app(scope, receive, send_with_headers)
+
+
+class OriginCheckMiddleware:
+    """Mutations with an Origin/Referer must be same-host (CSRF / DNS rebinding)."""
+
+    def __init__(self, app) -> None:
+        self.app = app
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] == "http" and scope.get("method", "GET").upper() in (
+            "POST", "PATCH", "PUT", "DELETE",
+        ):
+            headers = {k.decode("latin-1").lower(): v.decode("latin-1")
+                       for k, v in scope.get("headers", [])}
+            host = headers.get("host", "").lower()
+            origin = headers.get("origin") or headers.get("referer")
+            if origin:
+                netloc = urlparse(origin).netloc.lower()
+                if not netloc or netloc != host:
+                    response = JSONResponse(
+                        {"detail": "cross-origin mutation rejected"}, status_code=403
+                    )
+                    await response(scope, receive, send)
+                    return
+        await self.app(scope, receive, send)
+
+
+class BodySizeLimitMiddleware:
+    """Cap request bodies (M12); buffers at most MAX_BODY_BYTES+1."""
+
+    def __init__(self, app, max_bytes: int = MAX_BODY_BYTES) -> None:
+        self.app = app
+        self.max_bytes = max_bytes
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] != "http" or scope.get("method", "GET").upper() in (
+            "GET", "HEAD", "OPTIONS",
+        ):
+            await self.app(scope, receive, send)
+            return
+        headers = {k.decode("latin-1").lower(): v.decode("latin-1")
+                   for k, v in scope.get("headers", [])}
+        declared = headers.get("content-length")
+        if declared is not None:
+            try:
+                if int(declared) > self.max_bytes:
+                    await JSONResponse(
+                        {"detail": "request body too large"}, status_code=413
+                    )(scope, receive, send)
+                    return
+            except ValueError:
+                pass
+        body = b""
+        while True:
+            message = await receive()
+            if message["type"] == "http.disconnect":
+                return
+            if message["type"] != "http.request":
+                continue
+            body += message.get("body", b"")
+            if len(body) > self.max_bytes:
+                await JSONResponse(
+                    {"detail": "request body too large"}, status_code=413
+                )(scope, receive, send)
+                return
+            if not message.get("more_body"):
+                break
+        sent = False
+
+        async def replay():
+            nonlocal sent
+            if not sent:
+                sent = True
+                return {"type": "http.request", "body": body, "more_body": False}
+            return {"type": "http.disconnect"}
+
+        await self.app(scope, replay, send)
 
 
 # -- request models --------------------------------------------------------------
 
 class LoginBody(BaseModel):
-    token: str
+    token: str = Field(min_length=1, max_length=512)
 
 
 class ChatBody(BaseModel):
-    message: str
-    conversation_id: str | None = None
+    message: str = Field(min_length=1, max_length=20_000)
+    conversation_id: str | None = Field(default=None, max_length=200)
 
 
 class MemoryBody(BaseModel):
-    kind: str = "fact"
-    origin: str = "user_fact"
-    content: str
-    importance: float = 0.7
-    evidence: str | None = None
+    kind: str = Field(default="fact", max_length=64)
+    origin: str = Field(default="user_fact", max_length=64)
+    content: str = Field(min_length=1, max_length=20_000)
+    importance: float = Field(default=0.7, ge=0.0, le=1.0)
+    evidence: str | None = Field(default=None, max_length=2_000)
 
 
 class MemoryPatchBody(BaseModel):
-    content: str
+    content: str = Field(min_length=1, max_length=20_000)
+
+
+class ExportBody(BaseModel):
+    include_inactive: bool = False
 
 
 class StepupBody(BaseModel):
-    token: str
+    token: str = Field(min_length=1, max_length=512)
+    method: str = Field(min_length=1, max_length=10)
+    resource: str = Field(min_length=1, max_length=500)
+
+    @field_validator("method")
+    @classmethod
+    def _method_ok(cls, value: str) -> str:
+        method = value.strip().upper()
+        if method not in ("GET", "POST", "PATCH", "PUT", "DELETE"):
+            raise ValueError("method must be an HTTP method")
+        return method
+
+    @field_validator("resource")
+    @classmethod
+    def _resource_ok(cls, value: str) -> str:
+        if any(ch.isspace() or ord(ch) < 32 for ch in value):
+            raise ValueError("resource must not contain whitespace or controls")
+        if not _normalize_resource(value):
+            raise ValueError("resource must not be empty")
+        return value
 
 
 class SettingsBody(BaseModel):
-    autonomy_level: int
+    autonomy_level: int = Field(ge=0, le=4)
+
+    @field_validator("autonomy_level", mode="before")
+    @classmethod
+    def _reject_bool_and_non_int(cls, value: Any) -> Any:
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ValueError("autonomy_level must be an integer 0-4")
+        return value
 
 
 class TraitBody(BaseModel):
-    trait: str
-    value: float
+    trait: str = Field(min_length=1, max_length=64)
+    value: float = Field(ge=0.0, le=1.0)
 
 
 class GoalBody(BaseModel):
-    title: str
-    description: str = ""
+    title: str = Field(min_length=1, max_length=500)
+    description: str = Field(default="", max_length=5_000)
 
 
 class ApproveBody(BaseModel):
@@ -235,9 +665,9 @@ class ReactBody(BaseModel):
 
 
 class ReminderBody(BaseModel):
-    message: str
-    due_at: str
-    repeat_seconds: float | None = None
+    message: str = Field(min_length=1, max_length=2_000)
+    due_at: str = Field(min_length=1, max_length=100)
+    repeat_seconds: float | None = Field(default=None, gt=0)
 
 
 class ToolPermBody(BaseModel):
@@ -245,25 +675,88 @@ class ToolPermBody(BaseModel):
 
 
 class ResolveBody(BaseModel):
-    resolution: str
-    result: str | None = None
+    resolution: str = Field(min_length=1, max_length=64)
+    result: str | None = Field(default=None, max_length=5_000)
+
+
+class ConsolidateBody(BaseModel):
+    conversation_id: str = Field(min_length=1, max_length=200)
+
+
+class PreferenceFeedbackBody(BaseModel):
+    key: str = Field(min_length=1, max_length=200)
+    value: str = Field(default="", max_length=2_000)
+    kind: str = Field(default="explicit", pattern="^(explicit|implicit)$")
+    positive: bool = True
+
+
+class CuriosityTopicBody(BaseModel):
+    topic: str = Field(min_length=1, max_length=200)
+
+
+class ContradictionResolveBody(BaseModel):
+    accept: bool
 
 
 # -- app factory ---------------------------------------------------------------------
 
 def create_app() -> FastAPI:
-    app = FastAPI(title="NOVA", version="1.0.0",
-                  docs_url="/api/docs", openapi_url="/api/openapi.json")
+    # Docs/OpenAPI disabled: no unauthenticated API surface description (M7).
+    app = FastAPI(title="NOVA", version=APP_VERSION,
+                  docs_url=None, redoc_url=None, openapi_url=None)
+    # Last added = outermost: security headers wrap every response.
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=ALLOWED_HOSTS)
+    app.add_middleware(OriginCheckMiddleware)
+    app.add_middleware(BodySizeLimitMiddleware)
+    app.add_middleware(SecurityHeadersMiddleware)
     static_dir = Path(__file__).parent / "static"
+
+    # -- error mapping (L6): known errors are JSON, never bare 500s -----------
+
+    @app.exception_handler(ApprovalRequired)
+    async def _approval_required(request: Request, exc: ApprovalRequired):
+        return JSONResponse(
+            {"detail": str(exc), "op_id": getattr(exc, "op_id", None)},
+            status_code=409,
+        )
+
+    @app.exception_handler(UnknownTool)
+    async def _unknown_tool(request: Request, exc: UnknownTool):
+        return JSONResponse({"detail": str(exc)}, status_code=404)
+
+    @app.exception_handler(EmergencyStopped)
+    @app.exception_handler(PermissionDenied)
+    @app.exception_handler(ToolDisabled)
+    async def _forbidden(request: Request, exc: Exception):
+        return JSONResponse({"detail": str(exc)}, status_code=403)
+
+    @app.exception_handler(BudgetExceeded)
+    @app.exception_handler(ModelError)
+    @app.exception_handler(CredentialMissing)
+    async def _model_unavailable(request: Request, exc: Exception):
+        return JSONResponse({"detail": str(exc)}, status_code=503)
+
+    @app.exception_handler(ToolError)
+    @app.exception_handler(NovaMemoryError)
+    @app.exception_handler(ValueError)
+    async def _bad_request(request: Request, exc: Exception):
+        return JSONResponse({"detail": str(exc)}, status_code=400)
 
     @app.get("/")
     async def index():
         return FileResponse(static_dir / "index.html")
 
     @app.get("/api/health")
-    async def health(core: AgentCore = Depends(get_core)):
+    async def health():
+        # Must NOT instantiate the core: an unauthenticated probe must not
+        # trigger first-boot token generation or recovery re-runs (M7).
+        if _STATE.core is None:
+            return {"status": "ok", "initialized": False, "version": APP_VERSION}
+        core = _STATE.core
         return {
             "status": "ok",
+            "initialized": True,
+            "version": APP_VERSION,
             "autonomy_level": core.config.autonomy_level,
             "model_configured": core.secrets.has_api_key(),
             "emergency_stop": core.db.get_setting("emergency_stop") == "1",
@@ -272,49 +765,84 @@ def create_app() -> FastAPI:
     # -- auth -----------------------------------------------------------------
 
     @app.post("/api/login")
-    async def login(body: LoginBody, state: AgentState = Depends(get_state)):
-        if state.login_rate_limited():
-            raise HTTPException(429, "too many failed logins; wait 15 minutes")
-        if not state.core.secrets.verify_dashboard_token(body.token):
-            state.record_login_fail()
-            state.auth.audit("anonymous", "login_failed", "bad dashboard token")
+    async def login(body: LoginBody, request: Request,
+                    state: AgentState = Depends(get_state)):
+        source = _source(request)
+        if state.rate_limited(source):
+            raise HTTPException(429, "too many failed attempts; wait 15 minutes")
+        if not await state.verify_token(body.token):
+            state.record_auth_fail(source)
+            state.auth.audit("anonymous", "login_failed",
+                             f"bad dashboard token from {source}")
             raise HTTPException(401, "invalid dashboard token")
+        state.clear_auth_fails(source)
         token = secrets.token_urlsafe(32)
-        state.core.db.execute(
-            "INSERT INTO sessions(token_hash, created_at, expires_at) VALUES(?,?,?)",
-            (_hash(token), _utcnow_iso(),
-             (_dt.datetime.now(_dt.timezone.utc) +
-              _dt.timedelta(seconds=SESSION_TTL_S)).isoformat(timespec="seconds")),
-        )
+        now = _utcnow_dt()
+        expires = now + _dt.timedelta(seconds=SESSION_TTL_S)
+        absolute = now + _dt.timedelta(seconds=SESSION_ABSOLUTE_TTL_S)
+        try:
+            state.core.db.execute(
+                "INSERT INTO sessions(token_hash, created_at, expires_at, "
+                "absolute_expires_at) VALUES(?,?,?,?)",
+                (_hash(token), now.isoformat(timespec="seconds"),
+                 expires.isoformat(timespec="seconds"),
+                 absolute.isoformat(timespec="seconds")),
+            )
+        except sqlite3.OperationalError as exc:
+            if "absolute_expires_at" not in str(exc):
+                raise
+            # Pre-v2 schema: absolute cap is derived from created_at.
+            state.core.db.execute(
+                "INSERT INTO sessions(token_hash, created_at, expires_at) VALUES(?,?,?)",
+                (_hash(token), now.isoformat(timespec="seconds"),
+                 expires.isoformat(timespec="seconds")),
+            )
         state.auth.audit("user", "login", "dashboard session created")
-        response = JSONResponse({"session_token": token, "expires_in_s": SESSION_TTL_S})
+        # Cookie-only delivery (M3): the session token never appears in JSON,
+        # so page script cannot read/persist it. Bearer remains accepted
+        # server-side for API clients that obtained a token out of band.
+        response = JSONResponse({
+            "ok": True,
+            "expires_in_s": SESSION_TTL_S,
+            "absolute_expires_in_s": SESSION_ABSOLUTE_TTL_S,
+        })
         response.set_cookie(
             "nova_session", token, httponly=True, samesite="strict",
-            max_age=SESSION_TTL_S, path="/",
+            max_age=SESSION_ABSOLUTE_TTL_S, path="/",
         )
         return response
 
     @app.post("/api/logout")
-    async def logout(request: Request, actor: dict = Depends(get_actor),
-                     core: AgentCore = Depends(get_core)):
-        auth_header = request.headers.get("authorization", "")
-        token = auth_header[7:] if auth_header.startswith("Bearer ") \
-            else request.cookies.get("nova_session", "")
-        if token:
-            core.db.execute(
-                "UPDATE sessions SET revoked = 1 WHERE token_hash = ?", (_hash(token),)
-            )
-        return {"ok": True}
+    async def logout(actor: dict = Depends(get_actor),
+                     core: AgentCore = Depends(get_core),
+                     auth: AuthorizationService = Depends(get_auth)):
+        core.db.execute(
+            "UPDATE sessions SET revoked = 1 WHERE token_hash = ?",
+            (actor["session_hash"],),
+        )
+        auth.clear_stepups(actor["session_hash"])
+        auth.audit(actor["session_hash"], "logout", "dashboard session revoked")
+        response = JSONResponse({"ok": True})
+        response.delete_cookie("nova_session", path="/", httponly=True,
+                               samesite="strict")
+        return response
 
     @app.post("/api/security/stepup")
-    async def stepup(body: StepupBody, actor: dict = Depends(get_actor),
+    async def stepup(body: StepupBody, request: Request,
+                     actor: dict = Depends(get_actor),
                      state: AgentState = Depends(get_state)):
-        if not state.core.secrets.verify_dashboard_token(body.token):
-            state.record_login_fail()
+        source = _source(request)
+        if state.rate_limited(source):
+            raise HTTPException(429, "too many failed attempts; wait 15 minutes")
+        if not await state.verify_token(body.token):
+            state.record_auth_fail(source)
             state.auth.audit(actor["session_hash"], "stepup_failed", "bad token")
             raise HTTPException(401, "invalid dashboard token")
-        state.auth.audit(actor["session_hash"], "stepup_granted", "fresh proof")
-        return state.auth.grant_stepup()
+        state.clear_auth_fails(source)
+        resource = _normalize_resource(body.resource)
+        state.auth.audit(actor["session_hash"], "stepup_granted",
+                         f"{body.method} {resource}")
+        return state.auth.grant_stepup(actor["session_hash"], body.method, resource)
 
     # -- chat ------------------------------------------------------------------
 
@@ -323,10 +851,9 @@ def create_app() -> FastAPI:
                    core: AgentCore = Depends(get_core),
                    auth: AuthorizationService = Depends(get_auth)):
         auth.check("POST", "chat", actor)
-        result = await core.conversation.handle_user_message(
+        return await core.conversation.handle_user_message(
             body.message, body.conversation_id
         )
-        return result
 
     @app.get("/api/conversations")
     async def conversations(actor: dict = Depends(get_actor),
@@ -342,56 +869,116 @@ def create_app() -> FastAPI:
     async def summarize(conversation_id: str, actor: dict = Depends(get_actor),
                         core: AgentCore = Depends(get_core),
                         auth: AuthorizationService = Depends(get_auth)):
-        auth.check("POST", "summarize", actor)
+        auth.check("POST", f"conversations/{conversation_id}/summarize", actor)
         return {"summary": await core.conversation.summarize(conversation_id)}
 
     # -- memory -----------------------------------------------------------------
+    # Literal routes (contradictions, export) precede /{memory_id} routes.
 
     @app.get("/api/memories")
-    async def list_memories(query: str | None = None,
+    async def list_memories(query: str | None = Query(default=None, max_length=500),
                             actor: dict = Depends(get_actor),
                             core: AgentCore = Depends(get_core)):
         if query:
             return core.memory.search(query, limit=50)
         return core.memory.active(limit=200)
 
+    @app.get("/api/memories/contradictions")
+    async def list_contradictions(actor: dict = Depends(get_actor),
+                                  core: AgentCore = Depends(get_core)):
+        fn = getattr(core.memory, "list_contradictions", None)
+        if callable(fn):
+            return fn()
+        try:  # pre-v2 core fallback
+            return core.db.query(
+                "SELECT * FROM memory_contradictions WHERE status = 'pending' "
+                "ORDER BY id"
+            )
+        except Exception:
+            return []
+
+    @app.post("/api/memories/contradictions/{contradiction_id}/resolve")
+    async def resolve_contradiction(contradiction_id: int,
+                                    body: ContradictionResolveBody,
+                                    request: Request,
+                                    actor: dict = Depends(get_actor),
+                                    core: AgentCore = Depends(get_core),
+                                    auth: AuthorizationService = Depends(get_auth)):
+        auth.check("POST",
+                   f"memories/contradictions/{contradiction_id}/resolve",
+                   actor, _stepup(request))
+        fn = getattr(core.memory, "resolve_contradiction", None)
+        if not callable(fn):
+            raise HTTPException(501, "contradiction review not available in this core")
+        result = fn(contradiction_id, body.accept)
+        return result if isinstance(result, dict) else {"ok": True, "result": result}
+
+    @app.post("/api/memories/export")
+    async def export_memories(request: Request, body: ExportBody | None = None,
+                              actor: dict = Depends(get_actor),
+                              core: AgentCore = Depends(get_core),
+                              auth: AuthorizationService = Depends(get_auth)):
+        auth.check("POST", "memories/export", actor, _stepup(request))
+        include_inactive = bool(body and body.include_inactive)
+        auth.audit(actor["session_hash"], "memories_export",
+                   f"include_inactive={include_inactive}")
+        # Explicit opt-in only: deleted/superseded content is excluded from
+        # the default export (M20). Newer cores accept include_inactive on
+        # export_all(); older ones always exported everything.
+        export_all = core.memory.export_all
+        try:
+            payload = export_all(include_inactive=include_inactive)
+        except TypeError:
+            if include_inactive:
+                payload = export_all()
+            else:
+                return core.memory.active(limit=10_000)
+        return JSONResponse(content=json.loads(payload))
+
     @app.post("/api/memories")
-    async def add_memory(body: MemoryBody, actor: dict = Depends(get_actor),
+    async def add_memory(body: MemoryBody, request: Request,
+                         actor: dict = Depends(get_actor),
                          core: AgentCore = Depends(get_core),
                          auth: AuthorizationService = Depends(get_auth)):
-        auth.check("POST", "memories", actor)
-        try:
-            mid = core.memory.add(body.kind, body.origin, body.content, body.importance,
-                                  evidence=body.evidence)
-        except ValueError as exc:  # includes the evidence guard
-            raise HTTPException(400, str(exc))
+        # Asserting a confirmed_fact is sensitive; ordinary adds are writes.
+        auth.check("POST", "memories", actor, _stepup(request),
+                   force_sensitive=(body.origin == "confirmed_fact"))
+        mid = core.memory.add(body.kind, body.origin, body.content, body.importance,
+                              evidence=body.evidence)
         return core.memory.get(mid)
 
     @app.patch("/api/memories/{memory_id}")
     async def correct_memory(memory_id: int, body: MemoryPatchBody,
+                             request: Request,
                              actor: dict = Depends(get_actor),
                              core: AgentCore = Depends(get_core),
                              auth: AuthorizationService = Depends(get_auth)):
-        auth.check("POST", "memories", actor)
+        auth.check("PATCH", f"memories/{memory_id}", actor, _stepup(request))
+        if core.memory.get(memory_id) is None:
+            raise HTTPException(404, f"memory {memory_id} not found")
         core.memory.correct(memory_id, body.content)
         return core.memory.get(memory_id)
 
     @app.post("/api/memories/{memory_id}/supersede")
     async def supersede_memory(memory_id: int, body: MemoryBody,
+                               request: Request,
                                actor: dict = Depends(get_actor),
                                core: AgentCore = Depends(get_core),
                                auth: AuthorizationService = Depends(get_auth)):
-        auth.check("POST", "memories", actor)
+        auth.check("POST", f"memories/{memory_id}/supersede", actor, _stepup(request))
         new_id = core.memory.supersede(memory_id, body.kind, body.origin,
                                        body.content, body.importance,
                                        evidence=body.evidence)
         return core.memory.get(new_id)
 
     @app.delete("/api/memories/{memory_id}")
-    async def delete_memory(memory_id: int, actor: dict = Depends(get_actor),
+    async def delete_memory(memory_id: int, request: Request,
+                            actor: dict = Depends(get_actor),
                             core: AgentCore = Depends(get_core),
                             auth: AuthorizationService = Depends(get_auth)):
-        auth.check("POST", "memories", actor)
+        auth.check("DELETE", f"memories/{memory_id}", actor, _stepup(request))
+        if core.memory.get(memory_id) is None:
+            raise HTTPException(404, f"memory {memory_id} not found")
         core.memory.delete(memory_id)
         return {"ok": True}
 
@@ -399,19 +986,20 @@ def create_app() -> FastAPI:
     async def purge_all_memories(request: Request, actor: dict = Depends(get_actor),
                                  core: AgentCore = Depends(get_core),
                                  auth: AuthorizationService = Depends(get_auth)):
-        auth.check(request.method, "memories_bulk", actor,
-                   request.headers.get("x-nova-stepup"))
-        rows = core.memory.active(limit=10000)
+        auth.check("DELETE", "memories", actor, _stepup(request))
+        # Hard delete ALL memories including superseded/deleted (M20) — the
+        # old soft-delete of active rows retained the content it claimed
+        # to purge.
+        # Iterate per-id purge(): a bare DELETE FROM memories (as in an
+        # early purge_all) corrupts the external-content FTS5 index
+        # ("database disk image is malformed") on this schema.
+        rows = core.db.query("SELECT id FROM memories")
         for row in rows:
-            core.memory.delete(row["id"])
-        return {"ok": True, "deleted": len(rows)}
+            core.memory.purge(row["id"])
+        count = len(rows)
+        auth.audit(actor["session_hash"], "memories_purged", f"{count} hard-deleted")
+        return {"ok": True, "deleted": count, "purged": count}
 
-    @app.post("/api/memories/export")
-    async def export_memories(request: Request, actor: dict = Depends(get_actor),
-                              core: AgentCore = Depends(get_core),
-                              auth: AuthorizationService = Depends(get_auth)):
-        auth.check("POST", "memories_export", actor, _stepup(request))
-        return JSONResponse(content=json.loads(core.memory.export_all()))
 
     # -- personality & settings (sensitive) ---------------------------------------
 
@@ -426,7 +1014,7 @@ def create_app() -> FastAPI:
                         actor: dict = Depends(get_actor),
                         core: AgentCore = Depends(get_core),
                         auth: AuthorizationService = Depends(get_auth)):
-        auth.check("PATCH", "personality", actor, _stepup(request))
+        auth.check("PATCH", "personality/traits", actor, _stepup(request))
         value = core.personality.set_trait(body.trait, body.value)
         return {"trait": body.trait, "value": value}
 
@@ -440,9 +1028,12 @@ def create_app() -> FastAPI:
                            actor: dict = Depends(get_actor),
                            core: AgentCore = Depends(get_core),
                            auth: AuthorizationService = Depends(get_auth)):
-        auth.check(request.method, "settings", actor, _stepup(request))
+        # Body model enforces int (non-bool) 0-4 (M8); persist so a restart
+        # cannot silently restore a higher file value.
+        auth.check("PATCH", "settings", actor, _stepup(request))
         old = core.config.autonomy_level
-        core.config.autonomy_level = body.autonomy_level  # validated by model
+        core.db.set_setting("autonomy_level", str(body.autonomy_level))
+        core.config.autonomy_level = body.autonomy_level
         auth.audit(actor["session_hash"], "autonomy_changed",
                    f"{old} -> {body.autonomy_level}")
         return {"autonomy_level": body.autonomy_level}
@@ -450,7 +1041,8 @@ def create_app() -> FastAPI:
     # -- goals & autonomy ------------------------------------------------------------
 
     @app.get("/api/goals")
-    async def goals(status: str | None = None, actor: dict = Depends(get_actor),
+    async def goals(status: str | None = Query(default=None, max_length=64),
+                    actor: dict = Depends(get_actor),
                     core: AgentCore = Depends(get_core)):
         return core.autonomy.list_goals(status)
 
@@ -462,28 +1054,30 @@ def create_app() -> FastAPI:
         return core.autonomy.propose_goal(body.title, body.description)
 
     @app.post("/api/goals/{goal_id}/approve")
-    async def approve_goal(goal_id: str, body: ApproveBody,
+    async def approve_goal(goal_id: str, body: ApproveBody, request: Request,
                            actor: dict = Depends(get_actor),
                            core: AgentCore = Depends(get_core),
                            auth: AuthorizationService = Depends(get_auth)):
-        auth.check("POST", "goals", actor)
+        # Approving a goal authorizes autonomous tool execution: sensitive.
+        auth.check("POST", f"goals/{goal_id}/approve", actor, _stepup(request))
         return core.autonomy.approve_goal(goal_id, body.approved)
 
     @app.post("/api/goals/{goal_id}/plan")
     async def plan_goal(goal_id: str, actor: dict = Depends(get_actor),
                         core: AgentCore = Depends(get_core),
                         auth: AuthorizationService = Depends(get_auth)):
-        auth.check("POST", "goals", actor)
+        auth.check("POST", f"goals/{goal_id}/plan", actor)
         return {"tasks": await core.autonomy.plan_goal(goal_id)}
 
     @app.post("/api/autonomy/run-cycle")
-    async def run_cycle(actor: dict = Depends(get_actor),
+    async def run_cycle(request: Request, actor: dict = Depends(get_actor),
                         core: AgentCore = Depends(get_core),
                         auth: AuthorizationService = Depends(get_auth)):
-        auth.check("POST", "autonomy_cycle", actor)
+        # Executes tools: sensitive (M2).
+        auth.check("POST", "autonomy/run-cycle", actor, _stepup(request))
         return await core.autonomy.run_cycle()
 
-    # -- proposals & curiosity ---------------------------------------------------------
+    # -- proposals, preferences & curiosity -------------------------------------------
 
     @app.get("/api/proposals")
     async def proposals(actor: dict = Depends(get_actor),
@@ -494,22 +1088,77 @@ def create_app() -> FastAPI:
 
     @app.post("/api/proposals/{proposal_id}/decide")
     async def decide_proposal(proposal_id: str, body: DecideBody,
+                              request: Request,
                               actor: dict = Depends(get_actor),
                               core: AgentCore = Depends(get_core),
                               auth: AuthorizationService = Depends(get_auth)):
-        auth.check("POST", "proposals", actor)
+        # Trait proposals change personality: sensitive (M2).
+        auth.check("POST", f"proposals/{proposal_id}/decide", actor, _stepup(request))
         return core.learning.decide_proposal(proposal_id, body.accept)
+
+    @app.get("/api/preferences")
+    async def get_preferences(actor: dict = Depends(get_actor),
+                              core: AgentCore = Depends(get_core)):
+        rows_fn = getattr(core.learning, "preference_rows", None)
+        return {
+            "preferences": core.learning.active_preferences(),
+            "rows": rows_fn() if callable(rows_fn) else [],
+        }
+
+    @app.post("/api/preferences/feedback")
+    async def preference_feedback(body: PreferenceFeedbackBody,
+                                  actor: dict = Depends(get_actor),
+                                  core: AgentCore = Depends(get_core),
+                                  auth: AuthorizationService = Depends(get_auth)):
+        auth.check("POST", "preferences/feedback", actor)
+        return core.learning.record_feedback(
+            body.key, body.value, body.kind, body.positive
+        )
 
     @app.get("/api/curiosity")
     async def curiosity_pending(actor: dict = Depends(get_actor),
                                 core: AgentCore = Depends(get_core)):
         return core.curiosity.pending_questions()
 
+    @app.get("/api/curiosity/topics")
+    async def curiosity_topics(actor: dict = Depends(get_actor),
+                               core: AgentCore = Depends(get_core)):
+        fn = getattr(core.curiosity, "topics", None)
+        return fn(include_muted=True) if callable(fn) else []
+
+    @app.post("/api/curiosity/topics")
+    async def curiosity_add_topic(body: CuriosityTopicBody,
+                                  actor: dict = Depends(get_actor),
+                                  core: AgentCore = Depends(get_core),
+                                  auth: AuthorizationService = Depends(get_auth)):
+        auth.check("POST", "curiosity/topics", actor)
+        add_topic = getattr(core.curiosity, "add_topic", None)
+        if callable(add_topic):
+            result = add_topic(body.topic)
+        else:  # pre-v1.1 core: reinforce() creates the interest row
+            core.curiosity.reinforce(body.topic)
+            result = None
+        topics_fn = getattr(core.curiosity, "topics", None)
+        return {
+            "ok": True,
+            "topic": body.topic.strip().lower(),
+            "result": result if isinstance(result, (dict, list)) else None,
+            "topics": topics_fn(include_muted=True) if callable(topics_fn) else [],
+        }
+
+    @app.post("/api/curiosity/topics/{topic}/mute")
+    async def curiosity_mute_topic(topic: str, actor: dict = Depends(get_actor),
+                                  core: AgentCore = Depends(get_core),
+                                  auth: AuthorizationService = Depends(get_auth)):
+        auth.check("POST", f"curiosity/topics/{topic}/mute", actor)
+        core.curiosity.mute(topic)
+        return {"ok": True, "topic": topic.strip().lower(), "muted": True}
+
     @app.post("/api/curiosity/generate")
     async def curiosity_generate(actor: dict = Depends(get_actor),
                                  core: AgentCore = Depends(get_core),
                                  auth: AuthorizationService = Depends(get_auth)):
-        auth.check("POST", "curiosity", actor)
+        auth.check("POST", "curiosity/generate", actor)
         out = await core.curiosity.generate_question()
         return out or {"question": None, "why": "no question this cycle"}
 
@@ -518,7 +1167,7 @@ def create_app() -> FastAPI:
                               actor: dict = Depends(get_actor),
                               core: AgentCore = Depends(get_core),
                               auth: AuthorizationService = Depends(get_auth)):
-        auth.check("POST", "curiosity", actor)
+        auth.check("POST", f"curiosity/{proposal_id}/react", actor)
         return core.curiosity.react(proposal_id, body.interested)
 
     # -- scheduler ----------------------------------------------------------------------
@@ -535,13 +1184,25 @@ def create_app() -> FastAPI:
         auth.check("POST", "reminders", actor)
         return core.scheduler.add_reminder(body.message, body.due_at, body.repeat_seconds)
 
+    @app.delete("/api/reminders/{reminder_id}")
+    async def cancel_reminder(reminder_id: str, actor: dict = Depends(get_actor),
+                              core: AgentCore = Depends(get_core),
+                              auth: AuthorizationService = Depends(get_auth)):
+        auth.check("DELETE", f"reminders/{reminder_id}", actor)
+        core.scheduler.cancel(reminder_id)
+        return {"ok": True}
+
     @app.post("/api/reminders/fire-due")
     async def fire_due(actor: dict = Depends(get_actor),
-                       core: AgentCore = Depends(get_core)):
+                       core: AgentCore = Depends(get_core),
+                       auth: AuthorizationService = Depends(get_auth)):
+        # Authenticated (get_actor) and audited (auth.check) (M2).
+        auth.check("POST", "reminders/fire-due", actor)
         fired = core.scheduler.due_reminders()
         for item in fired:
             await core.event_bus.publish("notification",
                                          {"kind": "reminder", "message": item["message"]})
+        auth.audit(actor["session_hash"], "reminders_fired", f"{len(fired)} fired")
         return fired
 
     @app.get("/api/briefing")
@@ -554,23 +1215,43 @@ def create_app() -> FastAPI:
     # -- activity, operations, tools --------------------------------------------------------
 
     @app.get("/api/activity")
-    async def activity(limit: int = 100, actor: dict = Depends(get_actor),
+    async def activity(limit: int = Query(default=100, ge=1, le=500),
+                       actor: dict = Depends(get_actor),
                        core: AgentCore = Depends(get_core)):
-        return core.db.query(
-            "SELECT * FROM decision_log ORDER BY id DESC LIMIT ?", (min(limit, 500),)
+        rows = core.db.query(
+            "SELECT * FROM decision_log ORDER BY id DESC LIMIT ?", (limit,)
         )
+        for row in rows:  # mask any legacy full session hashes (L6)
+            row["actor"] = _mask_actor(row.get("actor"))
+        return rows
 
     @app.get("/api/usage")
     async def usage(actor: dict = Depends(get_actor),
                     core: AgentCore = Depends(get_core)):
+        summary_fn = getattr(core.model, "usage_summary", None)
+        if callable(summary_fn):
+            summary = summary_fn()
+            if isinstance(summary, dict):
+                return {
+                    "calls_today": summary.get(
+                        "successful_requests", core.model.calls_today()),
+                    "daily_budget": core.config.daily_model_calls,
+                    **summary,
+                }
         return {"calls_today": core.model.calls_today(),
                 "daily_budget": core.config.daily_model_calls}
 
     @app.get("/api/operations")
     async def operations(actor: dict = Depends(get_actor),
                          core: AgentCore = Depends(get_core)):
+        awaiting = core.tools.pending_approvals()
+        now = _utcnow_dt()
+        for op in awaiting:  # surface age for approval hygiene (L1)
+            created = _parse_ts(op.get("created_at"))
+            if created is not None and "age_seconds" not in op:
+                op["age_seconds"] = max(0, int((now - created).total_seconds()))
         return {
-            "awaiting_approval": core.tools.pending_approvals(),
+            "awaiting_approval": awaiting,
             "needs_review": core.tools.operations_needing_review(),
         }
 
@@ -579,7 +1260,7 @@ def create_app() -> FastAPI:
                                 actor: dict = Depends(get_actor),
                                 core: AgentCore = Depends(get_core),
                                 auth: AuthorizationService = Depends(get_auth)):
-        auth.check("POST", "operations_approve", actor, _stepup(request))
+        auth.check("POST", f"operations/{op_id}/approve", actor, _stepup(request))
         return await core.tools.approve_operation(op_id)
 
     @app.post("/api/operations/{op_id}/decline")
@@ -587,7 +1268,7 @@ def create_app() -> FastAPI:
                                 actor: dict = Depends(get_actor),
                                 core: AgentCore = Depends(get_core),
                                 auth: AuthorizationService = Depends(get_auth)):
-        auth.check("POST", "operations_approve", actor, _stepup(request))
+        auth.check("POST", f"operations/{op_id}/decline", actor, _stepup(request))
         core.tools.decline_operation(op_id)
         return {"ok": True}
 
@@ -596,7 +1277,7 @@ def create_app() -> FastAPI:
                                 actor: dict = Depends(get_actor),
                                 core: AgentCore = Depends(get_core),
                                 auth: AuthorizationService = Depends(get_auth)):
-        auth.check("POST", "operations_resolve", actor, _stepup(request))
+        auth.check("POST", f"operations/{op_id}/resolve", actor, _stepup(request))
         core.tools.resolve_review(op_id, body.resolution, body.result)
         return {"ok": True}
 
@@ -610,7 +1291,10 @@ def create_app() -> FastAPI:
                               actor: dict = Depends(get_actor),
                               core: AgentCore = Depends(get_core),
                               auth: AuthorizationService = Depends(get_auth)):
-        auth.check(request.method, "tools", actor, _stepup(request))
+        auth.check("PATCH", f"tools/{tool_name}", actor, _stepup(request))
+        known = {t.get("name") for t in core.tools.list_tools()}
+        if tool_name not in known:
+            raise HTTPException(404, f"unknown tool {tool_name!r}")
         core.tools.set_permission(tool_name, body.allowed)
         return {"tool": tool_name, "allowed": body.allowed}
 
@@ -620,29 +1304,36 @@ def create_app() -> FastAPI:
     async def emergency_stop(request: Request, actor: dict = Depends(get_actor),
                              core: AgentCore = Depends(get_core),
                              auth: AuthorizationService = Depends(get_auth)):
-        auth.check("POST", "emergency_stop", actor, _stepup(request))
-        core.tools.emergency_stop()
+        auth.check("POST", "security/emergency-stop", actor, _stepup(request))
+        summary = core.tools.emergency_stop()
         core.db.execute("UPDATE sessions SET revoked = 1 WHERE revoked = 0")
+        auth.clear_stepups()  # no nonce survives an emergency stop (M1)
+        auth.audit(actor["session_hash"], "emergency_stop",
+                   json.dumps(summary, default=str)[:500]
+                   if isinstance(summary, dict) else "engaged")
         await core.event_bus.publish("notification", {"kind": "emergency_stop"})
-        return {"ok": True}
+        result: dict[str, Any] = {"ok": True}
+        if isinstance(summary, dict):
+            result.update(summary)
+        return result
 
     @app.post("/api/security/emergency-stop/clear")
     async def emergency_stop_clear(request: Request, actor: dict = Depends(get_actor),
                                    core: AgentCore = Depends(get_core),
                                    auth: AuthorizationService = Depends(get_auth)):
-        auth.check("POST", "emergency_stop_clear", actor, _stepup(request))
+        auth.check("POST", "security/emergency-stop/clear", actor, _stepup(request))
         core.tools.clear_emergency_stop()
+        auth.audit(actor["session_hash"], "emergency_stop_cleared", "cleared")
         return {"ok": True}
 
     @app.post("/api/consolidate")
-    async def consolidate(body: dict, actor: dict = Depends(get_actor),
+    async def consolidate(body: ConsolidateBody, request: Request,
+                          actor: dict = Depends(get_actor),
                           core: AgentCore = Depends(get_core),
                           auth: AuthorizationService = Depends(get_auth)):
-        auth.check("POST", "consolidate", actor)
-        conversation_id = body.get("conversation_id")
-        if not conversation_id:
-            raise HTTPException(400, "conversation_id required")
-        stored = await core.consolidator.consolidate(conversation_id)
+        # Writes memories from model output: sensitive (M2).
+        auth.check("POST", "consolidate", actor, _stepup(request))
+        stored = await core.consolidator.consolidate(body.conversation_id)
         return {"stored": stored}
 
     # -- SSE events -------------------------------------------------------------------------
@@ -652,6 +1343,7 @@ def create_app() -> FastAPI:
     async def events(request: Request, actor: dict = Depends(get_actor),
                      core: AgentCore = Depends(get_core)):
         queue: asyncio.Queue = asyncio.Queue(maxsize=SSE_QUEUE_MAX)
+        session_hash = actor["session_hash"]
 
         def on_event(payload: dict) -> None:
             try:
@@ -664,11 +1356,22 @@ def create_app() -> FastAPI:
 
         async def generator():
             try:
+                yield {"event": "message",
+                       "data": json.dumps({"kind": "connected"})}
                 while True:
                     if await request.is_disconnected():
                         break
-                    payload = await queue.get()
-                    yield {"event": "message", "data": json.dumps(payload, default=str)}
+                    # Revocation/expiry must terminate established streams (M6).
+                    if not _session_valid(core, session_hash):
+                        break
+                    try:
+                        payload = await asyncio.wait_for(
+                            queue.get(), timeout=SSE_RECHECK_S
+                        )
+                    except (asyncio.TimeoutError, TimeoutError):
+                        continue
+                    yield {"event": "message",
+                           "data": json.dumps(payload, default=str)}
             finally:
                 core.event_bus.unsubscribe("notification", on_event)
                 core.event_bus.unsubscribe("conversation.turn", on_event)
@@ -676,3 +1379,17 @@ def create_app() -> FastAPI:
         return EventSourceResponse(generator(), ping=15)
 
     return app
+
+
+def main() -> None:
+    """Launcher: hard-binds 127.0.0.1 on the configured dashboard port (M7)."""
+    import uvicorn
+
+    config = AgentConfig.from_file(Path("config") / "app.json")
+    uvicorn.run(create_app(), host="127.0.0.1", port=config.dashboard_port)
+
+
+run = main
+
+if __name__ == "__main__":
+    main()
