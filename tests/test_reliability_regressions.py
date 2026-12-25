@@ -214,3 +214,10 @@ async def test_planner_routes_structured_and_parses_fenced_json(tmp_ws):
     assert model.kwargs[0].get("model") == config.fallback_model
     assert model.kwargs[0].get("max_tokens", 0) >= 2000
     db.close()
+
+
+def test_version_single_source_of_truth():
+    """Health/dashboard version must match package version (was stale 1.1.1)."""
+    import nova
+    from nova.dashboard import APP_VERSION
+    assert APP_VERSION == nova.__version__ == "1.3.0"

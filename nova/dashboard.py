@@ -105,7 +105,7 @@ except Exception:  # pragma: no cover
 
 logger = logging.getLogger(__name__)
 
-APP_VERSION = "1.1.1"
+from nova import __version__ as APP_VERSION
 SESSION_TTL_S = 30 * 60
 SESSION_ABSOLUTE_TTL_S = 12 * 60 * 60
 STEPUP_TTL_S = 120
