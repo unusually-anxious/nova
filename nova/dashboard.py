@@ -356,6 +356,16 @@ class AuthorizationService:
             level = "sensitive"
         if level == "read":
             return
+        if level == "sensitive" and actor.get("auto_session"):
+            # Loopback auto-session (Kai's own device): no token re-entry
+            # popup. The action is still audited; CSRF/Origin checks and
+            # the loopback-only auto-session boundary remain. Non-loopback
+            # and NOVA_REQUIRE_LOGIN=1 sessions never carry auto_session,
+            # so they keep full step-up.
+            self.audit(actor.get("session_hash", "?"),
+                       f"{method.upper()} {_normalize_resource(resource)}",
+                       "authorized_loopback_auto_session")
+            return
         if level == "sensitive":
             if not self.consume_stepup(
                 stepup_nonce, actor.get("session_hash", ""), method,
@@ -748,6 +758,15 @@ class BodySizeLimitMiddleware:
         self.app = app
         self.max_bytes = max_bytes
 
+    def _limit_for(self, scope) -> int:
+        # File upload / ZIP import get a larger, still-bounded cap.
+        path = scope.get("path", "")
+        if path.startswith("/api/files/") and (
+                path.endswith("/upload") or path.endswith("/import-zip")):
+            from nova.files import MAX_UPLOAD_BYTES
+            return MAX_UPLOAD_BYTES
+        return self.max_bytes
+
     async def __call__(self, scope, receive, send) -> None:
         if scope["type"] != "http" or scope.get("method", "GET").upper() in (
             "GET", "HEAD", "OPTIONS",
@@ -759,7 +778,7 @@ class BodySizeLimitMiddleware:
         declared = headers.get("content-length")
         if declared is not None:
             try:
-                if int(declared) > self.max_bytes:
+                if int(declared) > self._limit_for(scope):
                     await JSONResponse(
                         {"detail": "request body too large"}, status_code=413
                     )(scope, receive, send)
@@ -774,7 +793,7 @@ class BodySizeLimitMiddleware:
             if message["type"] != "http.request":
                 continue
             body += message.get("body", b"")
-            if len(body) > self.max_bytes:
+            if len(body) > self._limit_for(scope):
                 await JSONResponse(
                     {"detail": "request body too large"}, status_code=413
                 )(scope, receive, send)
@@ -1148,8 +1167,14 @@ def create_app() -> FastAPI:
             if not is_crisis(body.message):
                 _require_not_emergency(core, "chat (model spend)")
         try:
-            return await core.conversation.handle_user_message(
+            from nova.file_dashboard import maybe_generate_from_chat
+            generated = maybe_generate_from_chat(core, body.message)
+            result = await core.conversation.handle_user_message(
                 body.message, body.conversation_id)
+            if generated is not None:
+                result = {**result, "artifacts": [generated["artifact"]],
+                          "generated_project": generated["project"]}
+            return result
         except PermissionError as exc:
             raise HTTPException(403, str(exc)) from exc
 
@@ -1369,7 +1394,8 @@ def create_app() -> FastAPI:
     @app.get("/api/settings")
     async def get_settings(actor: dict = Depends(get_actor),
                            core: AgentCore = Depends(get_core)):
-        return core.config.to_dict()
+        return {**core.config.to_dict(),
+                "auto_session": bool(actor.get("auto_session"))}
 
     @app.patch("/api/settings")
     async def set_autonomy(body: SettingsBody, request: Request,
@@ -1792,6 +1818,10 @@ def create_app() -> FastAPI:
     # -- developer experience (Phase 7): jobs/diffs/logs/approvals/curation/
     # routing/costs/compute/explorer/terminal/history.  Session + step-up
     # dependencies are injected so auth semantics stay single-sourced here.
+    from nova.file_dashboard import register_file_routes
+    register_file_routes(
+        app, get_actor=get_actor, get_core=get_core, get_auth=get_auth,
+        stepup_header=_stepup, emergency_active=_emergency_active)
     from nova.dev_dashboard import register_dev_routes
     register_dev_routes(
         app, get_actor=get_actor, get_core=get_core, get_auth=get_auth,
