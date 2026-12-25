@@ -304,11 +304,12 @@ class SessionGrant:
                 raise ComputeError(
                     "POLICY_DENIED",
                     f"method {method} outside grant method classes")
-        if self.workspace_ids and workspace_id is not None \
-                and workspace_id not in self.workspace_ids:
+        if self.workspace_ids and workspace_id not in self.workspace_ids:
             raise ComputeError("POLICY_DENIED",
                                f"workspace {workspace_id!r} outside grant")
-        if self.job_ids and job_id is not None and job_id not in self.job_ids:
+        # A job-scoped grant requires the request to name an in-scope
+        # job: omitting job_id must not bypass the scope.
+        if self.job_ids and job_id not in self.job_ids:
             raise ComputeError("POLICY_DENIED",
                                f"job {job_id!r} outside grant")
         if _QUOTA_RANK.get(quota_class, 99) > \
@@ -336,9 +337,15 @@ def mint_approval_token(secret: str, method: str, ttl_seconds: float = 300,
                         now: Optional[float] = None) -> str:
     """Core-side minting (after Kai approval).  Agent only verifies.
 
-    In production ``secret`` is a Core<->Agent approval key distinct from the
-    session token; Phase 1 defaults it to the session token.
+    ``secret`` MUST be an approval key distinct from the session
+    token: whoever holds only the session token must not be able to
+    mint approvals for themselves.
     """
+    if not secret:
+        raise ComputeError(
+            "APPROVAL_REQUIRED",
+            "no approval secret configured; approval-gated operations "
+            "are denied (fail closed)")
     now = time.time() if now is None else now
     payload = {"method": method, "job_id": job_id,
                "exp": now + ttl_seconds, "nonce": secrets.token_hex(16)}
@@ -357,9 +364,15 @@ class SessionGuard:
                  approval_secret: Optional[str] = None) -> None:
         if not token:
             raise ValueError("session token must be non-empty")
+        if approval_secret is not None and approval_secret == token:
+            raise ValueError(
+                "approval_secret must be distinct from the session "
+                "token (a session-token holder must not self-mint "
+                "approvals)")
         self._token = token
-        self._approval_secret = approval_secret or token
-        self.grant = grant
+        self._approval_secret = approval_secret
+        self.grant = grant          # agent-configured grant (ceiling)
+        self._session_grants: list = []  # hello grants, intersected
         self.session_epoch = uuid.uuid4().hex
         self._last_seq = -1
         self._idempotency: dict = {}   # key -> (method, params_hash, outcome)
@@ -389,13 +402,27 @@ class SessionGuard:
         return self._last_seq
 
     # -- grant ------------------------------------------------------------
+    def add_session_grant(self, grant: Optional[SessionGrant]) -> None:
+        """Record a hello grant.  Grants only ever intersect: the
+        agent-configured grant and every hello grant are all checked,
+        so a hello can narrow but never widen the configured scope."""
+        if grant is not None:
+            self._session_grants.append(grant)
+
+    @property
+    def grant_id(self) -> Optional[str]:
+        if self._session_grants:
+            return self._session_grants[-1].grant_id
+        return self.grant.grant_id if self.grant else None
+
     def check_grant(self, method: str, job_id: Optional[str] = None,
                     workspace_id: Optional[str] = None,
                     quota_class: str = "read") -> None:
-        if self.grant is not None:
-            self.grant.check(method, job_id=job_id,
-                             workspace_id=workspace_id,
-                             quota_class=quota_class)
+        for grant in [self.grant, *self._session_grants]:
+            if grant is not None:
+                grant.check(method, job_id=job_id,
+                            workspace_id=workspace_id,
+                            quota_class=quota_class)
 
     # -- idempotency ------------------------------------------------------
     def check_idempotency(self, key: Optional[str], method: str,
@@ -441,6 +468,11 @@ class SessionGuard:
                        job_id: Optional[str] = None,
                        now: Optional[float] = None) -> None:
         """Verify + consume a single-use approval token for ``method``."""
+        if not self._approval_secret:
+            raise ComputeError(
+                "APPROVAL_REQUIRED",
+                f"{method} requires an approval token but no approval "
+                "secret is configured on the agent (fail closed)")
         if not token:
             raise ComputeError("APPROVAL_REQUIRED",
                                f"{method} requires an approval token")
@@ -461,7 +493,8 @@ class SessionGuard:
                 "APPROVAL_REQUIRED",
                 f"approval token scoped to {payload.get('method')!r}, "
                 f"not {method!r}")
-        if payload.get("job_id") is not None and job_id is not None \
+        # Job-scoped approval: omitting job_id does not bypass scope.
+        if payload.get("job_id") is not None \
                 and payload["job_id"] != job_id:
             raise ComputeError("APPROVAL_REQUIRED",
                                "approval token scoped to another job")

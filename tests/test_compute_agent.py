@@ -17,6 +17,7 @@ from nova.compute.protocol import (SessionGrant, build_request,
 from nova.compute.types import ComputeError, IsolationTier
 
 TOKEN = "test-session-token-0123456789"
+APPROVAL_SECRET = 'test-approval-secret-distinct'
 PY = sys.executable
 
 
@@ -29,12 +30,12 @@ def ws(tmp_path):
 
 @pytest.fixture()
 def agent(ws):
-    return Agent(ws, TOKEN)
+    return Agent(ws, TOKEN, approval_secret=APPROVAL_SECRET)
 
 
 @pytest.fixture()
 def client(agent):
-    return AgentClient(agent, TOKEN)
+    return AgentClient(agent, TOKEN, approval_secret=APPROVAL_SECRET)
 
 
 def sleep_argv(seconds=30):
@@ -158,7 +159,7 @@ def test_approval_token_single_use_and_scope(client, ws):
 
 def test_approval_token_expired(client):
     client.call("fs.write", {"path": "a.txt", "content": "x"})
-    token = mint_approval_token(TOKEN, "fs.delete", ttl_seconds=-1)
+    token = mint_approval_token(APPROVAL_SECRET, "fs.delete", ttl_seconds=-1)
     with pytest.raises(ComputeError) as exc:
         client.call("fs.delete", {"path": "a.txt"}, approval_token=token)
     assert exc.value.code == "APPROVAL_EXPIRED"
@@ -255,8 +256,9 @@ def test_shell_disabled_by_default(client):
 
 
 def test_shell_enabled_requires_approval(ws):
-    agent = Agent(ws, TOKEN, shell_enabled=True)
-    client = AgentClient(agent, TOKEN)
+    agent = Agent(ws, TOKEN, shell_enabled=True,
+                  approval_secret=APPROVAL_SECRET)
+    client = AgentClient(agent, TOKEN, approval_secret=APPROVAL_SECRET)
     with pytest.raises(ComputeError) as exc:
         client.call("shell.exec", {"command": "echo hi"})
     assert exc.value.code == "APPROVAL_REQUIRED"
@@ -383,8 +385,9 @@ def test_audit_jsonl_file(ws, tmp_path):
 # ------------------------------------------------------------- tier/egress
 
 def test_proot_tier_restrictions(ws):
-    agent = Agent(ws, TOKEN, tier=IsolationTier.PROOT, shell_enabled=True)
-    client = AgentClient(agent, TOKEN)
+    agent = Agent(ws, TOKEN, tier=IsolationTier.PROOT, shell_enabled=True,
+                  approval_secret=APPROVAL_SECRET)
+    client = AgentClient(agent, TOKEN, approval_secret=APPROVAL_SECRET)
     caps = client.call("capabilities.get")["capabilities"]
     assert caps["isolation_tier"] == "proot"
     assert "NOT a security boundary" in caps["disclosure"]

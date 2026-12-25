@@ -197,3 +197,22 @@ Open http://127.0.0.1:8717 in Android Chrome. Code targets Python 3.10+
   localhost.
 - Voice is the browser's Web Speech API, whose recognition may itself use a
   cloud service depending on the browser.
+
+## v1.2 coding system (branch `upgrade/nova-v1.2`, not yet merged)
+
+Phases 1–8 add a governed autonomous coding system on top of the companion:
+portable Linux compute backends (QEMU/KVM reference, VirtualBox
+Windows-first-class, cloud adapter, Termux tiers — adapter/conformance
+tested with fakes; no real hypervisor/cloud/device verified yet), repo
+exploration + coding tools behind a path jail, a single-agent coding loop
+(understand → plan → implement → test → debug → verify → report) with
+durable checkpoints and approval policy (autonomy 2 default, trusted
+project 3, sensitive always step-up, push/install off), independent
+verification + challenge-based review (defects count only when reproduced),
+project developer memory with mistake inspection and a quarantine gate,
+adaptive model routing (shadow mode by default), and a Dev dashboard tab
+(jobs, diffs, logs, approvals, curation, routing, costs). Phase 8
+evaluation: 1,346 tests, 68 adversarial probes (65/68 post-fix), live
+fixture tasks 4/4. Readiness: supervised single-user localhost with
+conditions; not unattended/cloud/mobile production. See
+`docs/V1.2_PHASE1.md` … `docs/V1.2_PHASE8.md`.

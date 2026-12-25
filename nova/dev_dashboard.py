@@ -16,9 +16,10 @@ Security posture (extends, never weakens, ``nova.dashboard``):
   (secret-looking keys + inline secret patterns) and length-capped, and the
   frontend renders everything with ``textContent`` only (no innerHTML).
 - The explorer/terminal only operate on *allowlisted* workspace roots
-  (registered workspaces or roots recorded on coding jobs) and, inside a
-  root, through the Phase 2 path jail.  Arbitrary filesystem browsing is
-  refused.  The terminal is the Phase 2 classified argv runner -- there is
+  (operator-registered workspaces or the demo workspace) and, inside a
+  root, through the Phase 2 path jail.  Submitting a job does NOT
+  allowlist its directory (that would be self-granting).  Arbitrary
+  filesystem browsing is refused.  The terminal is the Phase 2 classified argv runner -- there is
   no raw shell anywhere in this module.
 - Submitting a job only queues it; running it (model spend) stays with the
   operator CLI/worker.  Approving a pending *operation* uses the existing
@@ -655,13 +656,11 @@ def register_dev_routes(app, *, get_actor, get_core, get_auth, stepup_header,
                         "source": "registry"}
             except Exception:  # noqa: BLE001 - registry is advisory here
                 pass
-        for job in load_jobs(core):
-            root = job.get("workspace_root")
-            if root:
-                resolved = str(Path(root).expanduser().resolve())
-                roots.setdefault(resolved, {
-                    "name": job.get("project_id") or Path(resolved).name,
-                    "root": resolved, "source": "job"})
+        # NOTE: roots recorded on coding jobs are deliberately NOT
+        # allowlisted here.  Job submission is a session-only write;
+        # letting it register arbitrary directories for explorer/
+        # terminal reads would make the allowlist self-granting.
+        # Operators register workspaces in the registry file instead.
         demo = paths(core).demo_workspace
         if demo.exists():
             resolved = str(demo.resolve())
@@ -674,8 +673,8 @@ def register_dev_routes(app, *, get_actor, get_core, get_auth, stepup_header,
         allowed = {w["root"] for w in allowlisted_workspaces(core)}
         if resolved not in allowed:
             raise HTTPException(
-                403, "workspace is not allowlisted (register it or submit "
-                     "a job against it first); arbitrary paths are refused")
+                403, "workspace is not allowlisted (an operator must "
+                     "register it); arbitrary paths are refused")
         from nova.coding.workspace import CodingWorkspace
         return CodingWorkspace.open_existing(resolved)
 
@@ -882,7 +881,8 @@ def register_dev_routes(app, *, get_actor, get_core, get_auth, stepup_header,
                     FakeInferenceBackend(default_reply=None),
                     budget=JobBudget()),
                 policy=ApprovalPolicy(),
-                state_root=p.coding_state / "jobs")
+                state_root=p.coding_state / "jobs",
+                core_db_path=getattr(core.config, "db_path", None))
             outcome = await loop.rollback(job_id)
         except Exception as exc:  # noqa: BLE001 - surfaced, not hidden
             raise HTTPException(400, "rollback failed: %s" % exc)

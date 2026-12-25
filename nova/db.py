@@ -458,18 +458,37 @@ class Database:
                     f"{Path(self.path).parent}")
         self._lock = threading.RLock()
         self._tx_depth = 0
-        self._conn = sqlite3.connect(self.path, check_same_thread=False)
-        self._conn.row_factory = sqlite3.Row
-        self._conn.execute("PRAGMA foreign_keys = ON")
-        self._conn.execute("PRAGMA busy_timeout = 5000")
-        if self.path != ":memory:":
-            self._conn.execute("PRAGMA journal_mode = WAL")
-            self._conn.execute("PRAGMA synchronous = FULL")
-        self._conn.isolation_level = None  # explicit transaction control
         try:
+            self._conn = sqlite3.connect(self.path,
+                                         check_same_thread=False)
+            self._conn.row_factory = sqlite3.Row
+            self._conn.execute("PRAGMA foreign_keys = ON")
+            self._conn.execute("PRAGMA busy_timeout = 5000")
+            if self.path != ":memory:":
+                self._conn.execute("PRAGMA journal_mode = WAL")
+                self._conn.execute("PRAGMA synchronous = FULL")
+            self._conn.isolation_level = None  # explicit tx control
             self.migrate()
+        except MigrationError:
+            self._close_quietly()
+            raise
+        except sqlite3.Error as exc:
+            # Corrupt/truncated/non-database file: domain error with
+            # the path, never a raw sqlite3 error to callers.
+            self._close_quietly()
+            raise MigrationError(
+                "database %r is corrupt or unreadable: %s"
+                % (self.path, exc)) from exc
         finally:
             self._secure_file_permissions()
+
+    def _close_quietly(self) -> None:
+        conn = getattr(self, "_conn", None)
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:  # noqa: BLE001
+                pass
 
     def _secure_file_permissions(self) -> None:
         if self.path == ":memory:":

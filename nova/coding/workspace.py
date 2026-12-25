@@ -28,10 +28,40 @@ PathLike = Union[str, "os.PathLike[str]"]
 
 STATE_DIR_NAME = ".nova-coding"
 
-_SECRET_ENV_RE = re.compile(
-    r"(?i)(?:_KEY|_TOKEN|_SECRET|_PASSWORD|_PASSWD|_CREDENTIALS?)$"
-    r"|^(?:API_KEY|TOKEN|SECRET|PASSWORD)$"
+# Env names that must never reach a subprocess.  Deliberately broad:
+# a marker anywhere in the name (MY_SECRET_VALUE, AUTH_HEADER,
+# SESSION_COOKIE, DATABASE_URL) is enough -- false positives cost a
+# missing env var, false negatives leak a credential.
+_SECRET_ENV_MARKERS = (
+    "KEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL",
+    "AUTH", "COOKIE", "SESSION", "PRIVATE", "BEARER", "SIGNING",
+    "CERTIFICATE", "DATABASE_URL", "DSN", "CONNECTION_STRING",
 )
+# Values that carry credentials even under an innocuous name:
+# scheme://user:pass@host URLs and proxy variables.
+_CREDENTIAL_URL_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.\-]*://[^/@\s]*:[^/@\s]+@")
+_SECRET_VALUE_RE = re.compile(
+    r"(?i)(api[_-]?key|access[_-]?token|secret|password|passwd)\s*[:=]")
+
+
+def is_secret_env(name: str, value: str = "") -> bool:
+    """True when env var *name*/*value* looks credential-bearing."""
+    upper = str(name).upper()
+    if upper.endswith("_PROXY") or upper.startswith(("AWS_", "GCP_",
+                                                     "AZURE_")):
+        return True
+    if any(marker in upper for marker in _SECRET_ENV_MARKERS):
+        return True
+    # *_URL / *_URI commonly embed credentials (DATABASE_URL above is
+    # explicit; REDIS_URL, AMQP_URL, ... carry passwords too).
+    if upper.endswith(("_URL", "_URI")) and value and \
+            _CREDENTIAL_URL_RE.match(str(value)):
+        return True
+    if value and _CREDENTIAL_URL_RE.match(str(value)):
+        return True
+    if value and _SECRET_VALUE_RE.search(str(value)):
+        return True
+    return False
 # Git environment variables that could redirect git outside the jail.
 _GIT_REDIRECT_ENV = (
     "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
@@ -55,7 +85,7 @@ def scrubbed_env(extra: Optional[dict] = None) -> dict:
     """Environment for subprocesses: no secrets, no git redirection."""
     env = {}
     for key, value in os.environ.items():
-        if _SECRET_ENV_RE.search(key):
+        if is_secret_env(key, value):
             continue
         if key in _GIT_REDIRECT_ENV:
             continue
@@ -603,5 +633,5 @@ class WorkspaceRegistry:
 
 __all__ = [
     "CodingError", "JailError", "CodingWorkspace", "WorkspaceRegistry",
-    "STATE_DIR_NAME", "sanitize_task_id", "scrubbed_env",
+    "STATE_DIR_NAME", "sanitize_task_id", "scrubbed_env", "is_secret_env",
 ]

@@ -26,7 +26,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Protocol
 
-from .budgets import BudgetEnvelopes, evaluate_runtime_policy, validate_approval
+from .budgets import (BudgetEnvelopes, consume_approval,
+                      evaluate_runtime_policy, validate_approval)
 from .types import (LIFECYCLE_TRANSITIONS, ApprovalRecord, BackendKind,
                     Capabilities, ComputeError, CostEstimate, IsolationTier,
                     LifecycleState)
@@ -1058,6 +1059,9 @@ class CloudAdapter(BackendAdapter):
                           now=self._clock())
         if self.budgets is not None:
             self.budgets.check_can_spend(estimate.high)
+        # Authorised: burn the single-use approval so the same record
+        # cannot provision/start/resize a second time.
+        consume_approval(approval, now=self._clock())
         return estimate
 
     def _precondition(self, op: str, spec: dict | None = None,

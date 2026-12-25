@@ -160,13 +160,19 @@ class ApprovalRecord:
     max_cost_high: float | None = None
     max_runtime_seconds: int | None = None
     spec_hash: str = ""
+    # Single-use marking: set when the approval authorises an action.
+    # Excluded from equality/repr; mutated via object.__setattr__
+    # because the record is otherwise frozen.
+    consumed_at: str | None = field(default=None, compare=False,
+                                    repr=False)
 
     def to_dict(self) -> dict:
         return {"approval_id": self.approval_id, "action": self.action,
                 "approver": self.approver, "expires_at": self.expires_at,
                 "max_cost_high": self.max_cost_high,
                 "max_runtime_seconds": self.max_runtime_seconds,
-                "spec_hash": self.spec_hash}
+                "spec_hash": self.spec_hash,
+                "consumed_at": self.consumed_at}
 
 
 def spec_hash(spec: Any) -> str:

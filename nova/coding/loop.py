@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import sqlite3
 import json
 import time
 from pathlib import Path
@@ -144,6 +145,54 @@ def _signature(*parts: Any) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
 
+def _escape_fence(text: Any) -> str:
+    """Neutralise untrusted-content fence markers inside *text*.
+
+    Repo filenames / tool output are untrusted: a file literally named
+    to close ``</untrusted_repo_content>`` must not break the planning
+    prompt's delimiters (same discipline as lesson rendering).
+    """
+    return str(text or "").replace(
+        "</untrusted_repo_content>", "<\\/untrusted_repo_content>").replace(
+        "<untrusted_repo_content>", "<untrusted_repo_content_escaped>")
+
+
+def _raw_diff_text(diff: Any) -> str:
+    """Raw unified-diff text from a coding.git_diff() result.
+
+    The verifier / security reviewer / challenge reviewer parse added
+    lines (``+eval(...)``); JSON-wrapping the dict escapes newlines
+    and blinds every diff check, so pass the diff text itself.
+    """
+    if isinstance(diff, dict):
+        text = diff.get("diff")
+        return text if isinstance(text, str) else ""
+    return diff if isinstance(diff, str) else ""
+
+
+def _emergency_stop_engaged(db_path: Path) -> bool:
+    """Read-only check of a settings DB's emergency_stop flag.
+
+    Never creates the file; a missing/unreadable DB is not a stop
+    (the registry DB is created by _open_runtime before this runs,
+    and the core DB path is operator-configured when supplied).
+    """
+    try:
+        if not db_path.is_file():
+            return False
+        conn = sqlite3.connect(
+            "file:%s?mode=ro" % db_path, uri=True, timeout=2.0)
+        try:
+            row = conn.execute(
+                "SELECT value FROM settings WHERE key = 'emergency_stop'"
+            ).fetchone()
+        finally:
+            conn.close()
+        return bool(row) and row[0] == "1"
+    except Exception:  # noqa: BLE001 -- unreadable != engaged
+        return False
+
+
 _SYSTEM_PROMPT = (
     "You are NOVA's coding agent. Reply with ONE JSON object only, no prose.\n"
     "Plan shape: {\"plan\": {\"summary\": str, \"test_target\": str|null, "
@@ -178,7 +227,8 @@ class CodingLoop:
                  max_verification_rounds: int = 2,
                  dev_memory: Any = None,
                  lesson_retrieval_enabled: bool = True,
-                 performance_ledger: Any = None) -> None:
+                 performance_ledger: Any = None,
+                 core_db_path: str | Path | None = None) -> None:
         if max_iterations < 1:
             raise ValueError("max_iterations must be >= 1")
         self.store = store
@@ -203,6 +253,12 @@ class CodingLoop:
         # behaviour).  Outcomes are graded by verifier/tests, never
         # by the model -- see _record_routing_outcome.
         self.performance_ledger = performance_ledger
+        # Emergency stop: the per-job registry DB is always checked;
+        # when the operator wires the core DB path, a stop engaged on
+        # the core DB (dashboard) is honoured too.  Without it, only
+        # the registry DB stop is visible -- callers that have a core
+        # DB should pass core_db_path.
+        self.core_db_path = Path(core_db_path) if core_db_path else None
 
     # -- job API ---------------------------------------------------------
     def submit(self, task: str, workspace_root: str | Path, *,
@@ -241,6 +297,8 @@ class CodingLoop:
         pending = (job.checkpoint or {}).get("pending_op")
         if job.state != "awaiting_approval" or not pending:
             raise LoopError("job %s is not awaiting approval" % job_id)
+        if self._emergency_stopped(job):
+            raise LoopError("emergency stop active")
         registry, db, _coding = self._open_runtime(job)
         try:
             outcome = await registry.approve_operation(pending["op_id"])
@@ -314,7 +372,16 @@ class CodingLoop:
         return await registry.execute(
             "agent", tool, args, intent_id=intent, source="coding-loop")
 
+    def _emergency_stopped(self, job: Job) -> bool:
+        registry_db = self.state_root / job.id / "registry.db"
+        if _emergency_stop_engaged(registry_db):
+            return True
+        return bool(self.core_db_path
+                    and _emergency_stop_engaged(self.core_db_path))
+
     def _check_limits(self, job: Job, checkpoint: dict) -> Optional[str]:
+        if self._emergency_stopped(job):
+            return "emergency stop active"
         if self.store.is_cancel_requested(job.id):
             return "cancelled by operator"
         deadline = checkpoint.get("deadline_epoch")
@@ -337,6 +404,10 @@ class CodingLoop:
         checkpoint.setdefault("failure_signatures", [])
         checkpoint.setdefault("edit_signatures", [])
         checkpoint.setdefault("edits_made", 0)
+        if self._emergency_stopped(job):
+            return self._finish(job, checkpoint, success=False,
+                                error="emergency stop active",
+                                escalate=True)
         registry, db, coding = self._open_runtime(job)
         try:
             return await self._run_inner(job, checkpoint, registry, coding)
@@ -347,6 +418,10 @@ class CodingLoop:
         except EmergencyStopped:
             return self._finish(job, checkpoint, success=False,
                                 error="emergency stop active", escalate=True)
+        except LoopError as exc:
+            return self._finish(
+                job, checkpoint, success=False, error=str(exc),
+                escalate="emergency stop" in str(exc))
         except Exception as exc:  # noqa: BLE001 -- truthful terminal state
             return self._finish(
                 job, checkpoint, success=False,
@@ -486,8 +561,9 @@ class CodingLoop:
         while True:
             limit = self._check_limits(job, checkpoint)
             if limit:
-                return self._finish(job, checkpoint, success=False,
-                                    error=limit)
+                return self._finish(
+                    job, checkpoint, success=False, error=limit,
+                    escalate="emergency stop" in limit)
             stage = checkpoint.get("stage", "understanding")
             iteration = int(checkpoint.get("iteration", 0))
 
@@ -506,7 +582,8 @@ class CodingLoop:
                     user=("Task:\n%s\n\n<untrusted_repo_content>\n%s\n"
                           "</untrusted_repo_content>%s\n"
                           "Produce the plan JSON." % (
-                              job.task, checkpoint.get("context", ""),
+                              job.task,
+                              _escape_fence(checkpoint.get("context", "")),
                               self._lesson_context(job, checkpoint))))
                 checkpoint["plan"] = plan
                 checkpoint["step_index"] = 0
@@ -580,7 +657,8 @@ class CodingLoop:
                           "Diagnose and produce corrected steps JSON, or "
                           "give_up=true with a diagnosis.%s" % (
                               job.task,
-                              json.dumps(test, default=str)[:6000],
+                              _escape_fence(
+                                  json.dumps(test, default=str)[:6000]),
                               json.dumps(checkpoint.get("plan"),
                                          default=str)[:3000],
                               self._lesson_context(
@@ -683,7 +761,7 @@ class CodingLoop:
             except ToolError as exc:
                 parts.append("(%s unavailable: %s)" % (tool, exc))
         self._event(job.id, "understood", {"chars": sum(map(len, parts))})
-        return "\n".join(parts)[:20000]
+        return _escape_fence("\n".join(parts)[:20000])
 
     def _lesson_context(self, job: Job, checkpoint: dict, *,
                         error_text: str = "") -> str:
@@ -848,8 +926,7 @@ class CodingLoop:
         from nova.coding.verification import IndependentVerifier
         diff_text = ""
         try:
-            diff = coding.git_diff()
-            diff_text = json.dumps(diff, default=str)
+            diff_text = _raw_diff_text(coding.git_diff())
         except Exception:  # noqa: BLE001
             diff_text = ""
         verifier = IndependentVerifier(
@@ -873,7 +950,15 @@ class CodingLoop:
                 {"severity": "medium", "category": "security-review-error",
                  "message": str(exc)[:500]})
         # Challenge reviewer (injected; spends its own budget).
-        if self.challenge_reviewer is not None:
+        if self.challenge_reviewer is not None \
+                and self._emergency_stopped(job):
+            verdict.setdefault("findings", []).append(
+                {"severity": "medium", "category": "challenge-skipped",
+                 "message": "emergency stop active; challenge review "
+                            "not run (no model spend)"})
+            if verdict.get("verdict") == "pass":
+                verdict["verdict"] = "needs_changes"
+        elif self.challenge_reviewer is not None:
             try:
                 report = await self.challenge_reviewer.review(
                     job.task, diff_text)
@@ -915,8 +1000,7 @@ class CodingLoop:
                 *, success: bool) -> dict:
         diff_excerpt = ""
         try:
-            diff = coding.git_diff()
-            diff_excerpt = json.dumps(diff, default=str)[:8000]
+            diff_excerpt = _raw_diff_text(coding.git_diff())[:8000]
             if len(diff_excerpt) > MAX_DIFF_CHARS:
                 diff_excerpt = diff_excerpt[:MAX_DIFF_CHARS]
         except Exception:  # noqa: BLE001 -- report must not crash

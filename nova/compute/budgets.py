@@ -6,6 +6,7 @@ that shows budget figures.
 """
 from __future__ import annotations
 
+import threading
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
@@ -50,14 +51,33 @@ def _now(now: Any = None) -> datetime:
 # Approval validation (blueprint 4.7.4)
 # --------------------------------------------------------------------------
 
+def consume_approval(record: ApprovalRecord, now: Any = None) -> None:
+    """Mark an approval single-use-consumed (idempotent check first).
+
+    Raises APPROVAL_REQUIRED if already consumed.  Callers invoke
+    this once the action is authorised (after budget checks) so a
+    refused action does not burn the approval.
+    """
+    if getattr(record, "consumed_at", None):
+        raise ComputeError(
+            "APPROVAL_REQUIRED",
+            f"approval {record.approval_id!r} already consumed at "
+            f"{record.consumed_at} (approvals are single-use)")
+    object.__setattr__(record, "consumed_at", _now(now).isoformat())
+
+
 def validate_approval(record: ApprovalRecord | None, action: str,
                       spec: Any = None, estimate: CostEstimate | None = None,
-                      now: Any = None) -> ApprovalRecord:
+                      now: Any = None,
+                      consume: bool = False) -> ApprovalRecord:
     """Return the record if it authorises `action`, else raise.
 
-    Fail-closed: missing, expired, action-mismatched, spec-mismatched or
-    over-ceiling approvals all raise ComputeError(APPROVAL_REQUIRED).
-    Agents can request approval; nothing here can grant or widen it.
+    Fail-closed: missing, consumed (single-use), expired,
+    action-mismatched, spec-mismatched or over-ceiling approvals all
+    raise ComputeError(APPROVAL_REQUIRED).  Agents can request
+    approval; nothing here can grant or widen it.  With
+    ``consume=True`` a successful validation also marks the record
+    consumed, so it cannot authorise a second action.
     """
     def refuse(reason: str) -> ComputeError:
         return ComputeError("APPROVAL_REQUIRED",
@@ -69,6 +89,10 @@ def validate_approval(record: ApprovalRecord | None, action: str,
         raise refuse("approval record lacks id/approver")
     if record.action != action:
         raise refuse(f"approval is for {record.action!r}, not {action!r}")
+    if getattr(record, "consumed_at", None):
+        raise refuse(
+            f"approval already consumed at {record.consumed_at} "
+            "(approvals are single-use)")
     try:
         expires = parse_iso(record.expires_at)
     except (ValueError, TypeError):
@@ -87,6 +111,8 @@ def validate_approval(record: ApprovalRecord | None, action: str,
             raise refuse(
                 f"estimate high {estimate.high:.2f} exceeds approved "
                 f"ceiling {record.max_cost_high:.2f}")
+    if consume:
+        consume_approval(record, now=now)
     return record
 
 
@@ -170,6 +196,7 @@ class BudgetEnvelopes:
                           for name, cap in caps.items()}
         self.events: list[BudgetEvent] = []
         self.honest_limit_note = HONEST_LIMIT_NOTE
+        self._lock = threading.Lock()
 
     # -- queries ---------------------------------------------------------
     def remaining(self) -> float:
@@ -205,7 +232,16 @@ class BudgetEnvelopes:
     # -- mutation --------------------------------------------------------
     def charge(self, amount: float, job_id: str | None = None,
                category: str = "compute") -> list[BudgetEvent]:
-        """Charge every envelope; refuse (charging nothing) over cap."""
+        """Charge every envelope; refuse (charging nothing) over cap.
+
+        Check-and-charge is atomic under a lock: concurrent charges
+        cannot overshoot a cap.
+        """
+        with self._lock:
+            return self._charge_locked(amount, job_id, category)
+
+    def _charge_locked(self, amount: float, job_id: str | None,
+                       category: str) -> list[BudgetEvent]:
         self.check_can_spend(amount)
         fired: list[BudgetEvent] = []
         for env in self.envelopes.values():
@@ -227,9 +263,10 @@ class BudgetEnvelopes:
         """Reset one envelope (e.g. new day/month/job). Audited by caller."""
         if envelope not in self.envelopes:
             raise ValueError(f"unknown envelope {envelope!r}")
-        env = self.envelopes[envelope]
-        env.spent = 0.0
-        env._alerted.clear()
+        with self._lock:
+            env = self.envelopes[envelope]
+            env.spent = 0.0
+            env._alerted.clear()
 
 
 # --------------------------------------------------------------------------

@@ -653,6 +653,32 @@ class PerformanceLedger:
                 (since_prefix + "%",)).fetchone()
         return float(row["total"])
 
+    def exploration_spend(self) -> float:
+        """Spend attributable to exploration decisions only.
+
+        Outcomes linked to an exploration decision count at their
+        recorded cost; exploration decisions with no outcome yet
+        count at their chosen candidate's estimated cost, so repeated
+        decisions cannot overshoot the sub-envelope before outcomes
+        land.  Ordinary (non-exploration) spend never counts here.
+        """
+        total = 0.0
+        outcome_cost: dict = {}
+        for row in self.outcomes(limit=100000):
+            if row.get("decision_id"):
+                outcome_cost[row["decision_id"]] = \
+                    outcome_cost.get(row["decision_id"], 0.0) \
+                    + float(row.get("cost_usd") or 0.0)
+        for row in self.decisions(limit=100000):
+            if not row.get("exploration"):
+                continue
+            if row["id"] in outcome_cost:
+                total += outcome_cost[row["id"]]
+            else:
+                chosen = (row.get("detail") or {}).get("chosen") or {}
+                total += float(chosen.get("est_cost_per_call_usd") or 0.0)
+        return total
+
     def exploration_share(self, window: int = 100) -> dict:
         rows = self.decisions(limit=window)
         eligible = [r for r in rows
@@ -870,19 +896,32 @@ class AdaptiveRouter:
                 draw = int(_hash({"job": job_id, "task": task_type,
                                   "n": share["eligible"]})[:8], 16) / 0xFFFFFFFF
                 others = [c for c in eligible if c.key != adaptive.key]
+                explore_cand = (min(others,
+                                    key=lambda c: stats[c.key]["n"])
+                                if others else None)
+                # Sub-envelope is charged against exploration spend
+                # (not total ledger spend) including this call's
+                # estimated cost.
                 explore_cost_ok = (
-                    cfg.exploration_budget_usd is None
-                    or self.ledger.spend() < cfg.exploration_budget_usd)
+                    explore_cand is not None and (
+                        cfg.exploration_budget_usd is None
+                        or self.ledger.exploration_spend()
+                        + explore_cand.est_cost_per_call_usd
+                        <= cfg.exploration_budget_usd + 1e-9))
                 if (draw < cfg.exploration_cap
                         and projected <= cfg.exploration_cap + 1e-9
                         and explore_cost_ok and others):
-                    chosen = min(others, key=lambda c: stats[c.key]["n"])
+                    chosen = explore_cand
                     exploration = True
                     reason = (f"exploration (cap {cfg.exploration_cap:.0%}, "
                               f"share {share['share']:.1%}): sampling "
                               f"{chosen.key} for evidence; {basis}")
-        predicted = stats[chosen.key]["shrunk_rate"] \
-            if stats[chosen.key]["n"] else None
+        # predicted_success is the adaptive (would-choose) model's
+        # prediction -- in shadow mode that is NOT the executed fixed
+        # choice, and calibration must not validate fixed routing
+        # under an adaptive label.
+        predicted = stats[would.key]["shrunk_rate"] \
+            if stats[would.key]["n"] else None
         decision = RoutingDecision(
             decision_id=uuid.uuid4().hex[:16], task_type=task_type,
             mode=mode, chosen=chosen, would_choose=would,
@@ -952,14 +991,27 @@ class AdaptiveRouter:
 
 
 def calibration(ledger: PerformanceLedger) -> dict:
-    """Predicted vs actual success for decisions with graded outcomes."""
+    """Predicted vs actual success for decisions with graded outcomes.
+
+    Only decisions where the executed model is the would-choose model
+    (active/pinned) are paired: in shadow mode the outcome belongs
+    to the fixed choice, while predicted_success describes the
+    adaptive would-choose, so pairing them would validate the wrong
+    model.
+    """
     outcomes = {r["decision_id"]: r for r in ledger.outcomes()
                 if r["decision_id"]}
     pairs = []
     for row in ledger.decisions(limit=10000):
         predicted = row["predicted_success"]
         outcome = outcomes.get(row["id"])
-        if predicted is not None and outcome is not None:
+        detail = row.get("detail") or {}
+        chosen = detail.get("chosen") or {}
+        would = detail.get("would_choose") or {}
+        same_model = (
+            chosen.get("provider") == would.get("provider")
+            and chosen.get("model") == would.get("model"))
+        if predicted is not None and outcome is not None and same_model:
             pairs.append((float(predicted), int(outcome["success"])))
     if not pairs:
         return {"n": 0, "brier": None, "mean_predicted": None,

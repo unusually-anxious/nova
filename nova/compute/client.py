@@ -33,8 +33,10 @@ class _BaseClient:
     def __init__(self, token: str, grant: Optional[SessionGrant] = None,
                  protocol_versions=(PROTOCOL_VERSION,),
                  job_id: Optional[str] = None,
-                 workspace_id: str = "default") -> None:
+                 workspace_id: str = "default",
+                 approval_secret: Optional[str] = None) -> None:
         self._token = token
+        self._approval_secret = approval_secret
         self._grant = grant
         self._protocol_versions = tuple(protocol_versions)
         self.job_id = job_id
@@ -120,8 +122,22 @@ class _BaseClient:
     # -- convenience -------------------------------------------------------
     def mint_approval(self, method: str, ttl_seconds: float = 300,
                       job_id: Optional[str] = None) -> str:
-        """Mint a single-use approval token (Core-side, post-Kai-approval)."""
-        return mint_approval_token(self._token, method,
+        """Mint a single-use approval token (Core-side, post-Kai-approval).
+
+        Requires a configured approval secret distinct from the
+        session token; without one this refuses (fail closed) rather
+        than self-minting with the session token.
+        """
+        if not self._approval_secret:
+            raise ComputeError(
+                "APPROVAL_REQUIRED",
+                "no approval secret configured on the client; refusing "
+                "to mint an approval with the session token")
+        if self._approval_secret == self._token:
+            raise ComputeError(
+                "APPROVAL_REQUIRED",
+                "approval secret must be distinct from the session token")
+        return mint_approval_token(self._approval_secret, method,
                                    ttl_seconds=ttl_seconds,
                                    job_id=job_id if job_id is not None
                                    else self.job_id)
@@ -197,6 +213,9 @@ class SubprocessAgentClient(_BaseClient):
         self._io_lock = threading.Lock()
         env = dict(os.environ)
         env[token_env] = agent_token if agent_token is not None else token
+        approval_env = "NOVA_AGENT_APPROVAL_SECRET"
+        if self._approval_secret:
+            env[approval_env] = self._approval_secret
         if env_extra:
             env.update(env_extra)
         argv = [python_executable or sys.executable, "-m",
@@ -206,6 +225,8 @@ class SubprocessAgentClient(_BaseClient):
                 "--workspace-id", self.workspace_id]
         if shell_enabled:
             argv.append("--shell-enabled")
+        if self._approval_secret:
+            argv += ["--approval-secret-env", approval_env]
         for host in egress_allowlist:
             argv += ["--egress", host]
         if audit_path:

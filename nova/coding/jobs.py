@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import copy
 import json
+import logging
 import os
 import sqlite3
 import threading
@@ -32,6 +33,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Union
+
+_LOG = logging.getLogger(__name__)
 
 __all__ = [
     "STATES",
@@ -310,12 +313,18 @@ class JobStore:
         if self.path is not None:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             self._restrict_perms(self.path, create=True)
-        self._conn = sqlite3.connect(
-            raw,
-            timeout=_BUSY_TIMEOUT_MS / 1000.0,
-            isolation_level=None,  # explicit BEGIN IMMEDIATE below
-            check_same_thread=False,
-        )
+        self._recovery_notes: list = []
+        try:
+            self._conn = sqlite3.connect(
+                raw,
+                timeout=_BUSY_TIMEOUT_MS / 1000.0,
+                isolation_level=None,  # explicit BEGIN IMMEDIATE below
+                check_same_thread=False,
+            )
+        except sqlite3.Error as exc:
+            raise JobError(
+                "cannot open job store database %r: %s" % (raw, exc)
+            ) from exc
         try:
             self._conn.row_factory = sqlite3.Row
             self._conn.execute(f"PRAGMA busy_timeout={_BUSY_TIMEOUT_MS}")
@@ -327,6 +336,7 @@ class JobStore:
             self._conn.execute("PRAGMA legacy_alter_table=ON")
             self._conn.execute("PRAGMA foreign_keys=OFF")
             with self._write_tx():
+                self._recover_pre_v2_leftover()
                 # Not executescript(): it implicitly commits, which would
                 # break the surrounding BEGIN IMMEDIATE transaction.
                 for statement in _SCHEMA.split(";"):
@@ -338,12 +348,31 @@ class JobStore:
                     "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                     ("schema_version", _SCHEMA_VERSION),
                 )
+                for note in self._recovery_notes:
+                    self._conn.execute(
+                        "INSERT INTO meta(key, value) VALUES (?, ?) "
+                        "ON CONFLICT(key) DO UPDATE SET "
+                        "value=excluded.value",
+                        ("migration_recovery", note),
+                    )
             self._conn.execute("PRAGMA foreign_keys=ON")
             self._conn.execute("PRAGMA legacy_alter_table=OFF")
             violations = self._conn.execute(
                 "PRAGMA foreign_key_check").fetchall()
             if violations:
                 raise JobError("job store foreign-key check failed")
+        except JobError:
+            self._conn.close()
+            self._closed = True
+            raise
+        except sqlite3.Error as exc:
+            # Corrupt/truncated/non-database files surface as a domain
+            # error with the path, never a raw sqlite3 error.
+            self._conn.close()
+            self._closed = True
+            raise JobError(
+                "job store database %r is corrupt or unreadable: %s"
+                % (raw, exc)) from exc
         except BaseException:
             self._conn.close()
             self._closed = True
@@ -353,6 +382,69 @@ class JobStore:
                 self._restrict_perms(Path(str(self.path) + suffix))
 
     # -- plumbing ---------------------------------------------------------
+
+    def _table_names(self) -> set:
+        return {row[0] for row in self._conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'")}
+
+    def _columns_of(self, table: str) -> list:
+        return [row[1] for row in self._conn.execute(
+            "PRAGMA table_info(%s)" % table)]
+
+    def _recover_pre_v2_leftover(self) -> None:
+        """Recover from a jobs migration killed mid-rename.
+
+        ``jobs_pre_v2`` leftover cases:
+        - ``jobs`` missing: the rename happened, the rebuild did not;
+          restore ``jobs_pre_v2`` as ``jobs`` (migration then reruns).
+        - both present: merge any rows only in the leftover (by id),
+          then rename the leftover to a timestamped archive table --
+          preserved, never silently dropped -- so the migration can
+          proceed instead of crash-looping on the name collision.
+        Every recovery is logged and recorded in meta.
+        """
+        tables = self._table_names()
+        if "jobs_pre_v2" not in tables:
+            return
+        if "jobs" not in tables:
+            self._conn.execute(
+                "ALTER TABLE jobs_pre_v2 RENAME TO jobs")
+            note = ("restored jobs from jobs_pre_v2 leftover "
+                    "(interrupted migration)")
+            self._recovery_notes.append(note)
+            _LOG.warning("job store recovery: %s", note)
+            return
+        # Both present: preserve leftover-only rows, archive leftover.
+        jobs_cols = self._columns_of("jobs")
+        leftover_cols = self._columns_of("jobs_pre_v2")
+        # Exclude seq: leftover seq values may collide with live rows
+        # under a different id; merged rows get fresh seq values.
+        common = [c for c in jobs_cols
+                  if c in leftover_cols and c != "seq"]
+        merged = 0
+        if "id" in common and common:
+            defaults = {"budget_json": "'{}'", "checkpoint_json": "'{}'",
+                        "trusted": "0", "cancel_requested": "0"}
+            cols = ",".join(common)
+            exprs = ",".join(
+                "COALESCE(%s, %s)" % (c, defaults[c]) if c in defaults
+                else c for c in common)
+            before = self._conn.execute(
+                "SELECT COUNT(*) FROM jobs").fetchone()[0]
+            self._conn.execute(
+                "INSERT OR IGNORE INTO jobs(%s) SELECT %s "
+                "FROM jobs_pre_v2" % (cols, exprs))
+            after = self._conn.execute(
+                "SELECT COUNT(*) FROM jobs").fetchone()[0]
+            merged = after - before
+        archive = "jobs_pre_v2_recovered_%s" % uuid.uuid4().hex[:8]
+        self._conn.execute(
+            "ALTER TABLE jobs_pre_v2 RENAME TO %s" % archive)
+        note = ("archived jobs_pre_v2 leftover as %s "
+                "(%d leftover-only row(s) merged into jobs)"
+                % (archive, merged))
+        self._recovery_notes.append(note)
+        _LOG.warning("job store recovery: %s", note)
 
     def _migrate_verifying_state(self) -> None:
         """Phase 4: add 'verifying' to the jobs.state CHECK constraint.

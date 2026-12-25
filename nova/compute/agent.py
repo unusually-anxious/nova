@@ -28,6 +28,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
 
+from nova.coding.workspace import is_secret_env
+
 from .protocol import (METHOD_CATALOG, SessionGrant, SessionGuard,
                        build_response, method_info, negotiate_version,
                        params_hash, validate_envelope)
@@ -55,9 +57,6 @@ _GIT_READ = {"status", "diff", "log", "blame", "show", "rev-parse",
 _GIT_BUILD = {"add", "commit", "checkout", "switch", "restore", "stash",
               "merge", "rebase", "init", "rm", "mv"}
 _NETWORK_PROGRAMS = {"curl", "wget"}
-_SECRET_ENV_RE = re.compile(
-    r"(KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|PRIVATE|_PROXY$|"
-    r"^AWS_|^NOVA_API_KEY$)", re.IGNORECASE)
 
 
 @dataclass
@@ -90,6 +89,95 @@ class _Op:
     started_at: float = field(default_factory=time.time)
 
 
+# git global options that redirect the repo or inject config: never
+# classified read/build (unclassified => approval required).
+_GIT_GLOBAL_REFUSED = frozenset({
+    "-c", "--config-env", "--git-dir", "--work-tree", "-C",
+    "--exec-path", "--namespace", "--super-prefix",
+})
+_GIT_GLOBAL_VALUE_OPTS = frozenset({
+    "--git-dir", "--work-tree", "--namespace", "--exec-path",
+    "--super-prefix", "--config-env", "-C", "-c",
+})
+_GIT_GLOBAL_FLAGS = frozenset({
+    "-p", "--paginate", "-P", "--no-pager", "--bare",
+    "--literal-pathspecs", "--glob-pathspecs", "--noglob-pathspecs",
+    "--icase-pathspecs", "--no-optional-locks", "--no-replace-objects",
+})
+# Flags that make a nominally read-only git subcommand write, execute
+# helpers, or read outside the repo.
+_GIT_READ_REFUSED_FLAGS = frozenset({
+    "--output", "--ext-diff", "--textconv", "--no-index",
+    "--open-files-in-pager", "-O", "--contents", "--delete", "-d",
+    "-D", "--move", "--copy",
+    "--edit-description", "--set-upstream-to",
+    "--unset-upstream", "--track", "--no-track", "--force",
+    "--create-reflog", "--recurse-submodules",
+})
+
+
+def _classify_git(args: list) -> Optional[str]:
+    """Category for a git argv (args after ``git``), or None.
+
+    Global options are parsed so ``git -c k=v log`` / ``git
+    --git-dir=<outside> log`` cannot masquerade as plain reads, and
+    mutating/output flags demote read subcommands to unclassified.
+    """
+    i = 0
+    sub = None
+    while i < len(args):
+        arg = args[i]
+        if not isinstance(arg, str):
+            return None
+        if not arg.startswith("-"):
+            sub = arg
+            i += 1
+            break
+        name = arg.split("=", 1)[0]
+        if name in _GIT_GLOBAL_REFUSED or \
+                (arg.startswith(("-c", "-C")) and len(arg) > 2):
+            # Config injection / repo redirection.  push stays
+            # sensitive (approval-gated) rather than unclassified.
+            rest = [a for a in args[i:] if not a.startswith("-")]
+            return "sensitive" if rest and rest[-1] == "push" else None
+        if name in _GIT_GLOBAL_VALUE_OPTS:
+            i += 1 if "=" in arg else 2
+            continue
+        if name in _GIT_GLOBAL_FLAGS:
+            i += 1
+            continue
+        return None  # unknown global option: fail closed
+    if sub is None:
+        return None
+    if sub == "push":
+        return "sensitive"
+    rest = args[i:]
+    if sub in _GIT_READ:
+        for arg in rest:
+            if not isinstance(arg, str):
+                return None
+            name = arg.split("=", 1)[0]
+            if name in _GIT_READ_REFUSED_FLAGS or \
+                    (arg.startswith("--delete") or
+                     arg.startswith("--output") or
+                     arg.startswith("--set-upstream")):
+                return None
+            # Combined short flags, e.g. branch -Df, log -O<cmd>.
+            if arg.startswith("-O") and len(arg) > 1:
+                return None  # grep --open-files-in-pager=<cmd>
+            if re.fullmatch(r"-[A-Za-z]+", arg) and sub == "branch" \
+                    and any(f in arg[1:] for f in "dDmMcCfu"):
+                return None
+            # rev:absolute-path / pathspec magic reads outside the repo.
+            if re.match(r"^[^:\s]+:/", arg) or arg.startswith(":/") \
+                    or arg.startswith(":("):
+                return None
+        return "read"
+    if sub in _GIT_BUILD:
+        return "build"
+    return None
+
+
 def classify_program(argv: list) -> tuple:
     """Return (program, category); category None = unclassified.
 
@@ -106,22 +194,14 @@ def classify_program(argv: list) -> tuple:
     if program in _NETWORK_PROGRAMS:
         return program, "network"
     if program == "git":
-        sub = next((a for a in argv[1:] if not a.startswith("-")), None)
-        if sub == "push":
-            return program, "sensitive"
-        if sub in _GIT_READ and not any(
-                a in ("-d", "-D", "-m", "-c", "--delete") for a in argv[1:]):
-            return program, "read"
-        if sub in _GIT_BUILD:
-            return program, "build"
-        return program, None
+        return program, _classify_git(argv[1:])
     return program, PROGRAM_CATEGORIES.get(program)
 
 
 def scrub_env(base: Optional[dict] = None) -> dict:
     """Child env with secrets and proxy credentials removed (C.13.3/4)."""
     env = {k: v for k, v in (base if base is not None else os.environ).items()
-           if not _SECRET_ENV_RE.search(k)}
+           if not is_secret_env(k, v)}
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     env["NOVA_AGENT"] = "1"
     return env
@@ -183,6 +263,7 @@ class Agent:
                  egress_allowlist=(), shell_enabled: bool = False,
                  tier: IsolationTier = IsolationTier.VM,
                  grant: Optional[SessionGrant] = None,
+                 approval_secret: Optional[str] = None,
                  workspace_id: str = "default",
                  audit_path=None,
                  backend_kind: BackendKind = BackendKind.LOCAL_AGENT,
@@ -196,7 +277,8 @@ class Agent:
         self.egress_allowlist = tuple(h.lower() for h in egress_allowlist)
         self.workspace_id = workspace_id
         self.protocol_versions = tuple(protocol_versions)
-        self.guard = SessionGuard(token, grant=grant)
+        self.guard = SessionGuard(token, grant=grant,
+                                  approval_secret=approval_secret)
         self._capabilities = capabilities or Capabilities(
             backend_kind=backend_kind, isolation_tier=self.tier,
             methods=tuple(METHOD_CATALOG),
@@ -246,8 +328,9 @@ class Agent:
                         outcome="error", error_code=exc.code)
             raise
         grant = SessionGrant.from_dict(msg.get("session_grant"))
-        if grant is not None:
-            self.guard.grant = grant
+        # Intersect, never replace: hello can only narrow the
+        # agent-configured grant.
+        self.guard.add_session_grant(grant)
         self._authenticated = True
         ack = {"kind": "hello_ack", "protocol_version": selected,
                "agent_version": AGENT_VERSION,
@@ -259,8 +342,7 @@ class Agent:
                "limits": self.limits.to_dict(),
                "session_epoch": self.guard.session_epoch,
                "nonce_echo": msg.get("nonce"),
-               "grant_id": self.guard.grant.grant_id
-               if self.guard.grant else None}
+               "grant_id": self.guard.grant_id}
         if self.tier is IsolationTier.PROOT:
             ack["disclosure"] = PROOT_DISCLOSURE
         self._audit(method="hello", params={}, decision="allowed",
@@ -422,6 +504,11 @@ class Agent:
                 "shell.exec", "fs.delete"):
             raise ComputeError("POLICY_DENIED",
                                f"{method} always denied on proot tier")
+        if method == "shell.exec" and not self.shell_enabled:
+            # Policy denial before approval consumption: a disabled
+            # shell is denied outright, approval or not.
+            raise ComputeError("POLICY_DENIED",
+                               "shell.exec disabled by agent policy")
 
     def _dispatch(self, method: str, params: dict, request: dict,
                   deadline_ms: int) -> dict:
@@ -916,13 +1003,20 @@ def main(argv=None) -> int:
                         help="allowlisted egress host (repeatable)")
     parser.add_argument("--audit-path", default=None)
     parser.add_argument("--workspace-id", default="default")
+    parser.add_argument(
+        "--approval-secret-env", default=None,
+        help="env var holding the approval secret (distinct from the "
+             "session token); unset = approval-gated ops denied")
     args = parser.parse_args(argv)
     token = os.environ.get(args.token_env)
     if not token:
         print(f"nova-vm-agent: token env var {args.token_env} unset/empty",
               file=sys.stderr)
         return 2
+    approval_secret = (os.environ.get(args.approval_secret_env)
+                       if args.approval_secret_env else None)
     agent = Agent(args.workspace, token, shell_enabled=args.shell_enabled,
+                  approval_secret=approval_secret,
                   tier=IsolationTier(args.tier),
                   egress_allowlist=tuple(args.egress),
                   audit_path=args.audit_path, workspace_id=args.workspace_id)

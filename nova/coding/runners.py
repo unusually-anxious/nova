@@ -27,7 +27,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
-from nova.coding.workspace import CodingError
+from nova.coding.workspace import CodingError, is_secret_env
 from nova.compute.evidence import FailureRecord
 
 ALLOWED_PROGRAMS = frozenset({
@@ -37,10 +37,6 @@ ALLOWED_PROGRAMS = frozenset({
 _GIT_FORBIDDEN = frozenset({
     "push", "config", "clean", "reset", "checkout", "switch", "restore",
 })
-_SECRET_ENV_MARKERS = (
-    "KEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD", "AUTH",
-    "CREDENTIAL", "PRIVATE", "SESSION", "COOKIE",
-)
 _EXCERPT_CAP = 8000
 _MAX_COMPILE_FILES = 2000
 _SKIP_DIRS = frozenset({
@@ -52,8 +48,7 @@ _SKIP_DIRS = frozenset({
 def _scrubbed_env() -> Dict[str, str]:
     env = {}
     for key, value in os.environ.items():
-        upper = key.upper()
-        if any(marker in upper for marker in _SECRET_ENV_MARKERS):
+        if is_secret_env(key, value):
             continue
         env[key] = value
     env["GIT_TERMINAL_PROMPT"] = "0"
@@ -304,6 +299,106 @@ class Runners:
     # ------------------------------------------------------------------
     # declared commands
     # ------------------------------------------------------------------
+    # Modules that install code / bootstrap package managers: running
+    # them via ``python -m`` bypasses the deps_install gate.
+    _PYTHON_FORBIDDEN_MODULES = frozenset({
+        "pip", "ensurepip", "venv", "virtualenv", "zipapp", "compileall",
+        "http.server", "webbrowser", "antigravity",
+    })
+
+    def _check_python_argv(self, operation: str, args: List[str]) -> None:
+        """Refuse inline code / installer modules in any spelling.
+
+        ``-c<code>``, ``-c code``, combined short flags (``-Ic``),
+        ``-m pip`` / ``-mpip`` / ``-m ensurepip`` etc.  Scanning stops
+        at the script path / ``-m`` module / ``--``: later args belong
+        to the script, not the interpreter.
+        """
+        i = 0
+        while i < len(args):
+            arg = args[i]
+            if arg == "--":
+                return
+            if not arg.startswith("-") or arg == "-":
+                return  # script path; rest is script argv
+            if arg.startswith("--"):
+                return  # long interpreter flags take no inline code here
+            # Short-flag cluster, e.g. -I, -u, -Bc<code>, -mpip.
+            cluster = arg[1:]
+            j = 0
+            while j < len(cluster):
+                flag = cluster[j]
+                if flag == "c":
+                    raise self._fail(
+                        operation, "python -c inline code is not allowed")
+                if flag == "m":
+                    module = cluster[j + 1:]
+                    if not module and i + 1 < len(args):
+                        module = args[i + 1]
+                    root = module.split(".")[0]
+                    if root in self._PYTHON_FORBIDDEN_MODULES \
+                            or module in self._PYTHON_FORBIDDEN_MODULES:
+                        raise self._fail(
+                            operation,
+                            "python -m %s must go through the dependency "
+                            "gate, not run_declared" % module)
+                    return  # module argv follows; not interpreter flags
+                if flag in "WX":
+                    j = len(cluster)  # -W/-X consume the rest/next arg
+                    break
+                j += 1
+            i += 1
+
+    # git global options that redirect git or inject config: refused
+    # outright in declared commands (the jail owns repo location).
+    _GIT_GLOBAL_REFUSED = (
+        "-c", "--config-env", "--git-dir", "--work-tree", "-C",
+        "--exec-path", "--namespace", "--super-prefix",
+    )
+    _GIT_GLOBAL_VALUE_OPTS = frozenset({
+        "--git-dir", "--work-tree", "--namespace", "--exec-path",
+        "--super-prefix", "--config-env", "-C", "-c",
+    })
+    _GIT_GLOBAL_FLAGS = frozenset({
+        "-p", "--paginate", "-P", "--no-pager", "--bare",
+        "--literal-pathspecs", "--glob-pathspecs", "--noglob-pathspecs",
+        "--icase-pathspecs", "--no-optional-locks", "--no-replace-objects",
+        "-v", "--version", "-h", "--help", "--html-path", "--man-path",
+        "--info-path",
+    })
+
+    def _git_subcommand(self, operation: str,
+                        args: List[str]) -> Optional[str]:
+        """Real git subcommand after parsing global options.
+
+        ``git -c k=v clean`` must classify as ``clean`` (and ``-c``
+        config injection is refused regardless); value-taking global
+        options must not be mistaken for the subcommand.
+        """
+        i = 0
+        while i < len(args):
+            arg = args[i]
+            if not arg.startswith("-"):
+                return arg
+            name = arg.split("=", 1)[0]
+            if name in self._GIT_GLOBAL_REFUSED or \
+                    (arg.startswith("-c") and len(arg) > 2) or \
+                    (arg.startswith("-C") and len(arg) > 2):
+                raise self._fail(
+                    operation,
+                    "git global option %s is not allowed in run_declared "
+                    "(config injection / jail redirection)" % name)
+            if name in self._GIT_GLOBAL_VALUE_OPTS:
+                i += 1 if "=" in arg else 2
+                continue
+            if name in self._GIT_GLOBAL_FLAGS:
+                i += 1
+                continue
+            raise self._fail(
+                operation,
+                "unrecognised git global option %r in run_declared" % arg)
+        return None
+
     def run_declared(self, argv: Sequence[str], timeout: float = 120,
                      cwd: Optional[str] = None) -> Dict[str, Any]:
         operation = "run_declared"
@@ -332,17 +427,20 @@ class Runners:
             raise self._fail(
                 operation,
                 "rejected env-assignment style argument: %r" % (argv[1],))
-        if program in ("python", "python3") and "-c" in argv[1:]:
-            raise self._fail(operation, "python -c inline code is not allowed")
-        if program == "node" and any(a in ("-e", "--eval") for a in argv[1:]):
+        if program in ("python", "python3"):
+            self._check_python_argv(operation, argv[1:])
+        if program == "node" and any(
+                a == "-e" or a == "--eval" or a.startswith("--eval=")
+                or (a.startswith("-e") and len(a) > 2)
+                for a in argv[1:]):
             raise self._fail(operation, "node -e inline code is not allowed")
         if program == "git":
-            subcommands = [a for a in argv[1:] if not a.startswith("-")]
-            if subcommands and subcommands[0] in _GIT_FORBIDDEN:
+            subcommand = self._git_subcommand(operation, argv[1:])
+            if subcommand in _GIT_FORBIDDEN:
                 raise self._fail(
                     operation,
                     "git %s must go through GitOps, not run_declared"
-                    % subcommands[0])
+                    % subcommand)
         run_cwd = Path(self.ws.root)
         if cwd is not None:
             rel = self._jailed_rel(cwd, operation, must_exist=True)

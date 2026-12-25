@@ -173,6 +173,62 @@ class GitOps:
         return {"branch": self._current_branch(),
                 "dirty": bool(entries), "entries": entries}
 
+    def _untracked_diff(self, rel: Optional[str],
+                        budget: int) -> str:
+        """Synthetic unified diff for untracked files.
+
+        Plain ``git diff`` omits new files -- exactly the shape a
+        feature-add job produces -- so the verifier/security review
+        would never see their content.  Read-only: lists via
+        ``ls-files --others`` and renders added lines without
+        touching the user's index (no ``add -N``).  Symlinks are not
+        followed; binary files are noted, not dumped.
+        """
+        result = self.ws.git("ls-files", "--others",
+                             "--exclude-standard", "-z", check=False)
+        if result.get("exit_code") != 0:
+            return ""
+        names = [n for n in (result.get("stdout") or "").split("\x00")
+                 if n]
+        root = Path(self.ws.root)
+        parts: List[str] = []
+        used = 0
+        for name in sorted(names):
+            if rel is not None and not (
+                    name == rel or name.startswith(rel.rstrip("/") + "/")):
+                continue
+            if name.split("/")[0] in (".git", ".nova-coding"):
+                continue
+            if used >= budget:
+                parts.append("... (untracked diff truncated)\n")
+                break
+            target = root / name
+            header = ("diff --git a/%s b/%s\nnew file\n"
+                      "--- /dev/null\n+++ b/%s\n" % (name, name, name))
+            try:
+                if target.is_symlink():
+                    body = "@@ -0,0 +1 @@\n+%s\n" % target.readlink()
+                elif not target.is_file():
+                    continue
+                else:
+                    raw = target.read_bytes()[:budget]
+                    if b"\x00" in raw:
+                        body = ("Binary file b/%s (untracked, %d bytes) "
+                                "not shown\n" % (name, target.stat().st_size))
+                    else:
+                        text = raw.decode("utf-8", "replace")
+                        lines = text.splitlines()
+                        body = "@@ -0,0 +%d @@\n" % len(lines) + "".join(
+                            "+" + line + "\n" for line in lines)
+                        if text and not text.endswith("\n"):
+                            body += "\\ No newline at end of file\n"
+            except OSError:
+                continue
+            chunk = header + body
+            parts.append(chunk)
+            used += len(chunk)
+        return "".join(parts)
+
     def diff(self, staged: bool = False,
              path: Optional[str] = None) -> Dict[str, Any]:
         args = ["diff"]
@@ -184,6 +240,10 @@ class GitOps:
             args += ["--", rel]
         result = self._git("diff", *args)
         text = result.get("stdout") or ""
+        if not staged:
+            # Include untracked new files so diff review sees them.
+            text += self._untracked_diff(
+                rel, max(0, MAX_DIFF_CHARS - len(text)))
         truncated = len(text) > MAX_DIFF_CHARS
         return {"diff": text[:MAX_DIFF_CHARS], "staged": bool(staged),
                 "path": rel, "truncated": truncated}
