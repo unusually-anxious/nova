@@ -13,6 +13,7 @@
     --elevated: #1C2638; --accent: #6EA8FE; --accent-ink: #0A1428;
     --text: #F1F5F9; --dim: #94A3B8; --line: #263247;
     --ok: #34D399; --warn: #FBBF24; --bad: #F87171;
+    --line-strong: #526C96; /* >=3:1 on bg/surface for control boundaries */
     --radius: 14px; --radius-sm: 10px;
     --shadow: 0 8px 28px rgba(0,0,0,.38);
     --font: "Inter", system-ui, -apple-system, "Segoe UI", Roboto,
@@ -27,7 +28,7 @@
   button { background: var(--elevated); color: var(--text);
            border: 1px solid var(--line); border-radius: var(--radius-sm);
            padding: 8px 14px; cursor: pointer; font: 500 14px var(--font);
-           min-height: 38px; transition: background .15s, border-color .15s,
+           min-height: 42px; transition: background .15s, border-color .15s,
            transform .05s; }
   button:hover { border-color: var(--accent); background: #22304A; }
   button:active { transform: translateY(1px); }
@@ -40,14 +41,47 @@
   button.ghost { background: transparent; border-color: transparent; color: var(--dim); }
   button.ghost:hover { color: var(--text); background: var(--elevated); }
   input, textarea, select { background: var(--bg); color: var(--text);
-       border: 1px solid var(--line); border-radius: var(--radius-sm);
+       border: 1px solid var(--line-strong); border-radius: var(--radius-sm);
        padding: 10px 12px; font: 14px var(--font); width: 100%;
        transition: border-color .15s; }
   input:focus, textarea:focus, select:focus {
        outline: none; border-color: var(--accent);
        box-shadow: 0 0 0 3px rgba(110,168,254,.18); }
-  button:focus-visible, a:focus-visible, [tabindex]:focus-visible {
+  button:focus-visible, a:focus-visible, [tabindex]:focus-visible,
+  summary:focus-visible, label.button-like:focus-within {
        outline: 2px solid var(--accent); outline-offset: 2px; }
+  ::placeholder { color: var(--dim); opacity: 1; }
+  .skip-link { position: fixed; left: 12px; top: -60px; z-index: 120;
+       background: var(--accent); color: var(--accent-ink); font-weight: 700;
+       padding: 10px 16px; border-radius: 0 0 10px 10px; transition: top .15s; }
+  .skip-link:focus { top: 0; }
+  input[type="checkbox"] { width: 20px; height: 20px; accent-color: var(--accent);
+       flex: 0 0 auto; }
+  button.is-loading { pointer-events: none; opacity: .75; }
+  button.is-loading::after { content: ""; display: inline-block; width: 13px;
+       height: 13px; margin-left: 8px; vertical-align: -2px; border-radius: 50%;
+       border: 2px solid currentColor; border-top-color: transparent;
+       animation: spin .7s linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  .sr-only-file { position: absolute; width: 1px; height: 1px; opacity: 0;
+       overflow: hidden; }
+  label.button-like { min-height: 42px; }
+  .msg-text a { color: var(--accent); text-underline-offset: 3px; }
+  .msg, .list-item { content-visibility: auto;
+       contain-intrinsic-size: auto 72px; }
+  #toast-region { position: fixed; bottom: calc(20px + env(safe-area-inset-bottom));
+       left: 50%; transform: translateX(-50%); z-index: 80; display: flex;
+       flex-direction: column; gap: 8px; align-items: center;
+       width: min(92vw, 520px); pointer-events: none; }
+  #toast-region .toast { position: static; transform: none; max-width: 100%;
+       pointer-events: auto; }
+  .toast.err { border-color: var(--bad); border-left: 4px solid var(--bad); }
+  .toast.ok { border-left: 4px solid var(--ok); }
+  @media (hover: none) { .msg-actions { opacity: 1; } }
+  @media (forced-colors: active) {
+    button, input, textarea, select, .card, .composer { border: 1px solid ButtonText; }
+    .dot { forced-color-adjust: none; }
+  }
   .hidden { display: none !important; }
   .muted { color: var(--dim); font-size: 13px; }
   .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden;
@@ -76,7 +110,7 @@
   #conv-history { overflow-y: auto; max-height: 30vh; margin-bottom: 6px; }
   .conv-item { display: block; width: 100%; text-align: left; border: none;
                background: transparent; color: var(--dim); padding: 8px 10px;
-               border-radius: 8px; font-size: 13.5px; min-height: 36px;
+               border-radius: 8px; font-size: 13.5px; min-height: 42px;
                white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .conv-item:hover { background: var(--elevated); color: var(--text); }
   .conv-item.active { background: var(--elevated); color: var(--text); }
@@ -84,7 +118,7 @@
   nav#tabs button { display: flex; align-items: center; gap: 10px; border: none;
                     background: transparent; color: var(--dim); text-align: left;
                     padding: 9px 10px; border-radius: 8px; font-size: 14px;
-                    min-height: 40px; }
+                    min-height: 42px; }
   nav#tabs button:hover { background: var(--elevated); color: var(--text); }
   nav#tabs button.active { background: var(--elevated); color: var(--text);
                            font-weight: 600; }
@@ -129,7 +163,7 @@
   /* ---------- cards & lists (all sections) ---------- */
   .card { background: var(--surface); border: 1px solid var(--line);
           border-radius: var(--radius); padding: 18px; margin-bottom: 14px; }
-  .card h3 { margin: 0 0 12px; font-size: 13px; font-weight: 650;
+  .card h2, .card h3 { margin: 0 0 12px; font-size: 13px; font-weight: 650;
              color: var(--dim); text-transform: uppercase; letter-spacing: 1px; }
   .button-like { display:inline-flex; align-items:center; padding:8px 14px; border:1px solid var(--border,#263247); border-radius:10px; cursor:pointer; color:var(--accent,#6EA8FE); text-decoration:none; }
   .artifact-card { margin:10px 0; }
@@ -158,7 +192,7 @@
 
   /* dashboard overview grid */
   .overview-grid { display: grid; gap: 14px; margin-bottom: 14px;
-                   grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); }
+                   grid-template-columns: repeat(auto-fit, minmax(min(250px, 100%), 1fr)); }
   .overview-grid .card { margin-bottom: 0; }
   .stat-num { font-size: 26px; font-weight: 700; line-height: 1.15; }
   .stat-sub { color: var(--dim); font-size: 13px; }
@@ -194,7 +228,7 @@
   .code-block pre { margin: 0; padding: 14px; }
   .code-block .code-lang { font-size: 11px; color: var(--dim);
        text-transform: uppercase; letter-spacing: .8px; padding: 0 2px 5px; }
-  .code-copy { position: absolute; top: 6px; right: 6px; min-height: 30px;
+  .code-copy { position: absolute; top: 6px; right: 6px; min-height: 40px;
        padding: 3px 10px; font-size: 12px; }
   .msg.user { justify-content: flex-end; }
   .msg.user .msg-body { flex: 0 1 auto; max-width: 78%; background: var(--elevated);
@@ -206,7 +240,7 @@
   .msg-actions { display: flex; gap: 4px; margin-top: 6px; opacity: 0;
                  transition: opacity .15s; }
   .msg:hover .msg-actions, .msg:focus-within .msg-actions { opacity: 1; }
-  .msg-actions button { min-height: 30px; padding: 3px 10px; font-size: 12px;
+  .msg-actions button { min-height: 40px; padding: 3px 10px; font-size: 12px;
                         background: transparent; border-color: transparent;
                         color: var(--dim); }
   .msg-actions button:hover { background: var(--elevated); color: var(--text); }
@@ -226,20 +260,21 @@
   details.activity-panel { border: 1px solid var(--line); border-radius: var(--radius);
        background: var(--surface); margin: 0 0 10px; padding: 10px 16px; }
   details.activity-panel summary { cursor: pointer; font-weight: 600;
-       font-size: 13.5px; color: var(--dim); min-height: 28px; }
+       font-size: 13.5px; color: var(--dim); min-height: 42px;
+       display: flex; align-items: center; }
   details.activity-panel summary:hover { color: var(--text); }
 
   /* composer */
   .composer-zone { padding: 8px 0 calc(14px + env(safe-area-inset-bottom)); }
   .composer { display: flex; align-items: flex-end; gap: 8px;
-       background: var(--surface); border: 1px solid var(--line);
+       background: var(--surface); border: 1px solid var(--line-strong);
        border-radius: 22px; padding: 8px 8px 8px 18px; box-shadow: var(--shadow);
        transition: border-color .15s; }
   .composer:focus-within { border-color: var(--accent); }
   #chat-input { flex: 1; border: none; background: transparent; resize: none;
        padding: 8px 0; font-size: 15.5px; max-height: 180px; line-height: 1.45; }
   #chat-input:focus { box-shadow: none; }
-  .composer .icon-btn { flex: 0 0 auto; width: 40px; height: 40px; padding: 0;
+  .composer .icon-btn { flex: 0 0 auto; width: 44px; height: 44px; padding: 0;
        border-radius: 50%; display: grid; place-items: center; font-size: 16px; }
   #send-btn { background: var(--accent); color: var(--accent-ink); border: none;
        font-weight: 700; }
@@ -325,16 +360,17 @@
 </style>
 </head>
 <body>
+<a class="skip-link" href="#main-scroll">Skip to main content</a>
 
 <!-- Login: session arrives only as an HttpOnly cookie; no token in JS (M3). -->
-<div id="login-view" class="login-wrap">
+<main id="login-view" class="login-wrap" aria-label="Sign in to NOVA">
   <div class="login-brand">
     <div class="avatar" aria-hidden="true">N</div>
     <h1>NOVA</h1>
     <p>Neural Operations &amp; Virtual Assistant</p>
   </div>
   <div class="card">
-    <h3>Sign in</h3>
+    <h2>Sign in</h2>
     <p class="muted">On this device (localhost) NOVA signs you in
       automatically. This token sign-in appears only when login is
       required (NOVA_REQUIRE_LOGIN=1 or a non-localhost connection).
@@ -346,11 +382,11 @@
     <p><button class="primary" id="login-btn" style="width:100%">Sign in</button></p>
     <div id="login-error" class="muted" style="color:var(--bad)" role="alert"></div>
   </div>
-</div>
+</main>
 
 <!-- Step-up dialog: masked in-page password field, never a browser prompt dialog (M3). -->
 <div id="stepup-overlay" class="overlay hidden" role="dialog" aria-modal="true"
-     aria-labelledby="stepup-title">
+     aria-labelledby="stepup-title" aria-describedby="stepup-action">
   <div class="dialog">
     <h3 id="stepup-title">Confirm sensitive change</h3>
     <p class="muted" id="stepup-action"></p>
@@ -406,20 +442,20 @@
 
   <div class="main-col">
     <header class="topbar">
-      <button id="menu-btn" class="ghost" aria-label="Open navigation">☰</button>
-      <button id="collapse-btn" class="ghost" aria-label="Toggle sidebar">☰</button>
+      <button id="menu-btn" class="ghost" aria-label="Open navigation" aria-controls="sidebar" aria-expanded="false">☰</button>
+      <button id="collapse-btn" class="ghost" aria-label="Toggle sidebar" aria-controls="sidebar" aria-expanded="true">☰</button>
       <div class="avatar" aria-hidden="true">N</div>
       <div class="agent-id">
         <div class="agent-name">NOVA</div>
-        <div id="agent-status" role="status"><span class="dot off"></span>Connecting…</div>
+        <div id="agent-status" role="status" aria-live="polite" aria-atomic="true"><span class="dot off"></span>Connecting…</div>
       </div>
       <span class="spacer"></span>
       <span id="status-model-name" class="status-pill hidden"></span>
     </header>
-    <main id="main-scroll">
+    <main id="main-scroll" tabindex="-1" aria-label="NOVA workspace">
     <section id="tab-chat" aria-label="Chat with NOVA">
       <div class="chat-wrap">
-        <div id="chat-log" role="log" aria-live="polite" aria-label="Conversation">
+        <div id="chat-log" role="log" aria-live="polite" aria-relevant="additions" aria-atomic="false" aria-label="Conversation">
           <div id="chat-empty">
             <div class="avatar" aria-hidden="true">N</div>
             <h2>How can I help?</h2>
@@ -436,16 +472,16 @@
         <div class="composer-zone">
           <div class="composer">
             <label class="sr-only" for="chat-input">Message NOVA</label>
-            <textarea id="chat-input" rows="1" placeholder="Message NOVA…"></textarea>
+            <textarea id="chat-input" rows="1" placeholder="Message NOVA…" aria-describedby="composer-keys" enterkeyhint="send" autocomplete="off"></textarea>
             <button class="icon-btn ghost" id="mic-btn" title="Voice input"
-                    aria-label="Voice input">&#127908;</button>
+                    aria-label="Voice input" aria-pressed="false">&#127908;</button>
             <button class="icon-btn hidden" id="stop-btn" title="Stop waiting for this reply (the server may still finish and save it)"
                     aria-label="Stop waiting for reply">■</button>
             <button class="icon-btn" id="send-btn" title="Send message"
-                    aria-label="Send message">↑</button>
+                    aria-label="Send message" aria-keyshortcuts="Enter">↑</button>
           </div>
           <div class="composer-hint">
-            <span class="keys">Enter to send · Shift+Enter for a new line</span>
+            <span class="keys" id="composer-keys">Enter to send · Shift+Enter new line · / focus · Ctrl/⌘+K new chat</span>
             <label><input type="checkbox" id="speak-replies">
               Speak replies aloud</label>
           </div>
@@ -453,7 +489,7 @@
       </div>
     </section>
 
-<section id="tab-dash" class="hidden page">
+<section id="tab-dash" class="hidden page" aria-label="Dashboard">
       <h2>Dashboard</h2><p class="lede">Agent overview — live data from NOVA's backend.</p>
       <div id="overview-grid" class="overview-grid" aria-label="Overview"></div>
       <div class="card">
@@ -473,38 +509,38 @@
         <div id="curiosity"></div>
         <button id="curiosity-generate-btn">Suggest a research question</button>
         <p class="row" style="margin-top:12px">
-          <input id="topic-input" placeholder="interest topic, e.g. astronomy">
+          <input id="topic-input" aria-label="Interest topic" placeholder="interest topic, e.g. astronomy">
           <button id="topic-add-btn" style="flex:0 0 auto">Add topic</button>
         </p>
         <div id="topic-list"></div>
       </div>
     </section>
 
-    <section id="tab-memory" class="hidden page">
+    <section id="tab-memory" class="hidden page" aria-label="Memory">
       <h2>Memory</h2><p class="lede">What NOVA remembers, with provenance. Search, review contradictions, export or purge.</p>
       <div class="card">
         <h3>Add a memory</h3>
         <div class="row">
-          <select id="mem-origin">
+          <select id="mem-origin" aria-label="Memory origin">
             <option value="user_fact">user_fact</option>
             <option value="confirmed_fact">confirmed_fact</option>
             <option value="agent_observation">agent_observation</option>
           </select>
-          <select id="mem-kind">
+          <select id="mem-kind" aria-label="Memory kind">
             <option>fact</option><option>preference</option>
             <option>episode</option><option>semantic</option>
           </select>
-          <input id="mem-importance" type="number" min="0" max="1" step="0.1" value="0.8"
+          <input id="mem-importance" aria-label="Memory importance" type="number" min="0" max="1" step="0.1" value="0.8"
                  style="max-width:110px">
         </div>
-        <p><textarea id="mem-content" rows="2" placeholder="e.g. Favorite tea is jasmine green tea"></textarea></p>
+        <p><textarea id="mem-content" aria-label="Memory content" rows="2" placeholder="e.g. Favorite tea is jasmine green tea"></textarea></p>
         <button class="primary" id="mem-add-btn">Store</button>
         <span class="muted">user_fact/confirmed_fact ask for step-up.</span>
       </div>
       <div class="card">
         <h3>Search</h3>
         <div class="row">
-          <input id="mem-query" placeholder="search memories...">
+          <input id="mem-query" aria-label="Search memories" type="search" autocomplete="off" enterkeyhint="search" placeholder="search memories...">
         </div>
         <div id="mem-list" style="margin-top:10px"></div>
       </div>
@@ -523,19 +559,19 @@
       </div>
     </section>
 
-    <section id="tab-goals" class="hidden page">
+    <section id="tab-goals" class="hidden page" aria-label="Goals">
       <h2>Goals</h2><p class="lede">Propose goals, approve them, and let NOVA plan the work.</p>
       <div class="card">
         <h3>New goal proposal</h3>
-        <div class="row"><input id="goal-title" placeholder="title"></div>
-        <p><input id="goal-desc" placeholder="description"></p>
+        <div class="row"><input id="goal-title" aria-label="Goal title" placeholder="title"></div>
+        <p><input id="goal-desc" aria-label="Goal description" placeholder="description"></p>
         <button class="primary" id="goal-propose-btn">Propose</button>
       </div>
       <div class="card"><h3>Goals</h3><div id="goal-list"></div>
         <button id="goals-refresh">Refresh</button></div>
     </section>
 
-    <section id="tab-proposals" class="hidden page">
+    <section id="tab-proposals" class="hidden page" aria-label="Proposals">
       <h2>Proposals</h2><p class="lede">Pending suggestions and learned preferences awaiting your decision.</p>
       <div class="card"><h3>Pending proposals</h3><div id="proposal-list"></div>
         <button id="proposals-refresh">Refresh</button></div>
@@ -543,21 +579,21 @@
         <h3>Preferences</h3>
         <div id="preference-list"></div>
         <p class="row">
-          <input id="pref-key" placeholder="key, e.g. tone">
-          <input id="pref-value" placeholder="value, e.g. concise">
+          <input id="pref-key" aria-label="Preference key" placeholder="key, e.g. tone">
+          <input id="pref-value" aria-label="Preference value" placeholder="value, e.g. concise">
           <button id="pref-save-btn" style="flex:0 0 auto">Save feedback</button>
         </p>
       </div>
     </section>
 
-    <section id="tab-reminders" class="hidden page">
+    <section id="tab-reminders" class="hidden page" aria-label="Reminders">
       <h2>Reminders</h2><p class="lede">Scheduled reminders NOVA will surface when due.</p>
       <div class="card">
         <h3>New reminder</h3>
-        <div class="row"><input id="rem-msg" placeholder="message"></div>
+        <div class="row"><input id="rem-msg" aria-label="Reminder message" placeholder="message"></div>
         <p class="row">
-          <input id="rem-due" type="datetime-local">
-          <input id="rem-repeat" type="number" placeholder="repeat (seconds)" style="max-width:160px">
+          <input id="rem-due" aria-label="Reminder due date and time" type="datetime-local">
+          <input id="rem-repeat" aria-label="Reminder repeat interval in seconds" type="number" placeholder="repeat (seconds)" style="max-width:160px">
         </p>
         <button class="primary" id="rem-add-btn">Add</button>
         <button id="rem-fire-btn">Check due now</button>
@@ -565,13 +601,13 @@
       <div class="card"><h3>Scheduled</h3><div id="reminder-list"></div></div>
     </section>
 
-    <section id="tab-activity" class="hidden page">
+    <section id="tab-activity" class="hidden page" aria-label="Activity">
       <h2>Activity</h2><p class="lede">Decision and activity log.</p>
       <div class="card"><h3>Decision &amp; activity log</h3><div id="activity-list"></div>
         <button id="activity-refresh">Refresh</button></div>
     </section>
 
-    <section id="tab-ops" class="hidden page">
+    <section id="tab-ops" class="hidden page" aria-label="Reviews">
       <h2>Reviews</h2><p class="lede">Operations awaiting approval or recovery review.</p>
       <div class="card">
         <h3>Awaiting approval</h3>
@@ -584,7 +620,7 @@
       </div>
     </section>
 
-    <section id="tab-tools" class="hidden page">
+    <section id="tab-tools" class="hidden page" aria-label="Tools">
       <h2>Tools</h2><p class="lede">Tool permissions and risk classes.</p>
       <div class="card"><h3>Tool permissions</h3>
         <p class="muted">Changing tool permissions is a sensitive action and asks for
@@ -598,14 +634,14 @@
         <p class="row"><input id="files-new-name" placeholder="New project name" aria-label="New project name">
         <button id="files-create">Create project</button>
         <button id="files-create-fastapi">Create FastAPI project</button>
-        <label class="button-like">Import ZIP <input id="files-import-zip" type="file" accept=".zip" class="hidden"></label></p>
+        <label class="button-like">Import ZIP <input id="files-import-zip" type="file" accept=".zip" class="sr-only-file"></label></p>
         <div id="files-projects"></div>
         <p id="files-status" class="muted" role="status"></p></div>
       <div class="card"><h3>Explorer</h3>
         <p class="row"><button id="files-refresh">Refresh</button>
         <button id="files-export">Export project ZIP</button>
-        <label class="button-like">Upload file <input id="files-upload" type="file" class="hidden"></label>
-        <input id="files-search-q" placeholder="Search files" aria-label="Search files">
+        <label class="button-like">Upload file <input id="files-upload" type="file" class="sr-only-file"></label>
+        <input id="files-search-q" type="search" autocomplete="off" enterkeyhint="search" placeholder="Search files" aria-label="Search files">
         <button id="files-search">Search</button></p>
         <div id="files-tree"></div>
         <h3>Preview</h3><pre id="files-preview" class="code-block">Select a file to preview.</pre></div>
@@ -650,7 +686,7 @@
             <option value="active">Active</option>
             <option value="">All</option>
           </select>
-          <input id="dev-lesson-q" placeholder="search lessons..." aria-label="Search lessons">
+          <input id="dev-lesson-q" type="search" autocomplete="off" enterkeyhint="search" placeholder="search lessons..." aria-label="Search lessons">
         </div>
         <div id="dev-lesson-list" style="margin-top:10px"></div>
       </div>
@@ -696,12 +732,12 @@
       <div class="card"><h3>History &amp; benchmarks</h3><div id="dev-history"></div></div>
     </section>
 
-    <section id="tab-settings" class="hidden page">
+    <section id="tab-settings" class="hidden page" aria-label="Settings">
       <h2>Settings</h2><p class="lede">Autonomy, personality and emergency controls.</p>
       <div class="card">
         <h3>Autonomy level</h3>
         <div class="row">
-          <select id="autonomy-select">
+          <select id="autonomy-select" aria-label="Autonomy level">
             <option value="0">0 — Manual</option>
             <option value="1">1 — Assisted</option>
             <option value="2">2 — Supervised</option>
@@ -727,6 +763,7 @@
  </div>
 </div>
 
+<div id="toast-region" aria-live="polite" aria-atomic="false"></div>
 <script>
 "use strict";
 /* Cookie-only auth (M3): the session token lives in an HttpOnly cookie and is
@@ -750,7 +787,8 @@ function button(label, handler, cls) {
   b.addEventListener("click", handler);
   return b;
 }
-function clear(node) { while (node.firstChild) node.removeChild(node.firstChild); }
+function clear(node) { if (node.removeAttribute) node.removeAttribute("aria-busy");
+  while (node.firstChild) node.removeChild(node.firstChild); }
 function errText(d, fallback) {
   /* FastAPI detail may be a string, an object, or a validation-error
      array; never render "[object Object]" to the user. */
@@ -767,8 +805,64 @@ function errText(d, fallback) {
   }
   return fallback || "request failed";
 }
-function emptyNote(node, text) { clear(node); node.appendChild(el("p", "muted", text)); }
+function emptyNote(node, text) {
+  clear(node); doneLoading(node);
+  const box = el("div", "empty-state");
+  box.appendChild(el("p", "muted", text));
+  node.appendChild(box);
+}
 function item() { return el("div", "list-item"); }
+function debounce(fn, ms) {
+  let timer = null;
+  return (...args) => { clearTimeout(timer);
+    timer = setTimeout(() => fn(...args), ms || 250); };
+}
+function rafThrottle(fn) {
+  let queued = false;
+  return (...args) => { if (queued) return; queued = true;
+    requestAnimationFrame(() => { queued = false; fn(...args); }); };
+}
+/* Incremental list rendering: first chunk paints immediately, the rest
+   stream in idle slices so long lists never block input (Android). */
+function renderIncremental(root, rows, render, chunkSize) {
+  clear(root);
+  const size = chunkSize || 40;
+  let i = 0;
+  const step = () => {
+    const frag = document.createDocumentFragment();
+    const end = Math.min(rows.length, i + size);
+    for (; i < end; i += 1) frag.appendChild(render(rows[i], i));
+    root.appendChild(frag);
+    if (i < rows.length) {
+      if ("requestIdleCallback" in window) requestIdleCallback(step, { timeout: 200 });
+      else setTimeout(step, 0);
+    }
+  };
+  step();
+}
+function skeletonInto(root, label) {
+  if (!root || root.firstChild) return;
+  root.setAttribute("aria-busy", "true");
+  const sk = el("div", "skeleton");
+  sk.setAttribute("aria-hidden", "true");
+  root.append(sk, el("p", "sr-only", label || "Loading…"));
+}
+function doneLoading(root) { if (root) root.removeAttribute("aria-busy"); }
+async function withLoading(btn, fn) {
+  if (btn) { btn.disabled = true; btn.classList.add("is-loading");
+    btn.setAttribute("aria-busy", "true"); }
+  try { return await fn(); }
+  finally { if (btn) { btn.disabled = false;
+    btn.classList.remove("is-loading"); btn.removeAttribute("aria-busy"); } }
+}
+function trapTab(container, e) {
+  const focusables = container.querySelectorAll(
+    "button:not([disabled]), input:not([disabled]), select, textarea, a[href], [tabindex]:not([tabindex='-1'])");
+  if (!focusables.length) return;
+  const first = focusables[0], last = focusables[focusables.length - 1];
+  if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+  else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+}
 
 async function api(path, method, body, stepupNonce, signal) {
   const opts = { method: method || "GET", credentials: "same-origin", headers: {} };
@@ -800,6 +894,7 @@ let stepupWorkspace = "default";
 let stepupCeiling = null;
 
 let autoSession = null;
+let stepupReturnFocus = null;
 async function isAutoSession() {
   if (autoSession === null) {
     try { autoSession = !!(await api("/api/settings")).auto_session; }
@@ -818,6 +913,7 @@ async function requireStepup(method, resource, params, workspaceId, ceiling) {
   $("stepup-action").textContent = method + " " + resource;
   $("stepup-error").textContent = "";
   $("stepup-token").value = "";
+  stepupReturnFocus = document.activeElement;
   $("stepup-overlay").classList.remove("hidden");
   $("stepup-token").focus();
   return new Promise((resolve, reject) => {
@@ -828,6 +924,8 @@ async function requireStepup(method, resource, params, workspaceId, ceiling) {
 function closeStepup() {
   $("stepup-overlay").classList.add("hidden");
   $("stepup-token").value = "";
+  if (stepupReturnFocus && stepupReturnFocus.focus) stepupReturnFocus.focus();
+  stepupReturnFocus = null;
 }
 async function confirmStepup() {
   const token = $("stepup-token").value;
@@ -867,15 +965,23 @@ function inlineConfirm(btn, label) {
 }
 function reportError(e) { if (e.message !== "cancelled") toast(e.message, true); }
 
+let lastToast = { msg: "", at: 0 };
 function toast(msg, isErr) {
-  const node = el("div", "toast", msg);
+  const now = Date.now();
+  if (msg === lastToast.msg && now - lastToast.at < 4000) return;
+  lastToast = { msg: msg, at: now };
+  const region = $("toast-region") || document.body;
+  while (region.children.length >= 3) region.firstChild.remove();
+  const node = el("div", "toast " + (isErr ? "err" : "ok"), msg);
   node.setAttribute("role", isErr ? "alert" : "status");
-  if (isErr) node.style.borderColor = "var(--bad)";
-  document.body.appendChild(node);
-  setTimeout(() => node.remove(), 3500);
+  region.appendChild(node);
+  setTimeout(() => node.remove(), isErr ? 6000 : 3500);
 }
 
 async function login() {
+  return withLoading($("login-btn"), doLogin);
+}
+async function doLogin() {
   if (!$("login-token").value.trim()) {
     $("login-error").textContent = "Enter the dashboard token.";
     return;
@@ -904,17 +1010,16 @@ function showLogin() {
   if (eventsSource) { eventsSource.close(); eventsSource = null; }
   $("app-view").classList.add("hidden");
   $("login-view").classList.remove("hidden");
+  const t = $("login-token"); if (t) t.focus();
 }
 
 function showApp() {
   $("login-view").classList.add("hidden");
   $("app-view").classList.remove("hidden");
-  loadHealth(); loadBriefing(); loadMemories(); loadContradictions();
-  loadGoals(); loadProposals(); loadPreferences(); loadReminders();
-  loadActivity(); loadOps(); loadTools(); loadPersonality(); loadTopics();
-  loadDev();
+  /* Lazy sections: load a tab's data on first visit (switchTab), not
+     15 endpoints up front — faster first paint on phones. */
+  loadHealth();
   loadConvHistory();
-  loadOverview();
   setAgentStatus("busy", "Connecting…");
   restoreConversation();
   connectEvents();
@@ -962,10 +1067,12 @@ async function restoreConversation() {
     const log = $("chat-log"); clear(log);
     const empty = $("chat-empty");
     if (empty) log.appendChild(empty);
+    const frag = document.createDocumentFragment();
     for (const m of msgs) {
       renderMessage(m.role === "user" ? "user" : "assistant",
-                    m.content, m.created_at);
+                    m.content, m.created_at, frag);
     }
+    log.appendChild(frag);
     if (empty) empty.classList.add("hidden");
     scrollChat(true);
     loadConvHistory();
@@ -1036,10 +1143,11 @@ function toggleMic() {
     $("chat-input").value = e.results[0][0].transcript;
     sendChat();
   };
-  recognition.onend = () => { listening = false; $("mic-btn").style.opacity = 1; };
+  recognition.onend = () => { listening = false; $("mic-btn").style.opacity = 1; $("mic-btn").setAttribute("aria-pressed", "false"); };
   recognition.start();
   listening = true;
   $("mic-btn").style.opacity = 0.5;
+  $("mic-btn").setAttribute("aria-pressed", "true");
 }
 
 /* ---- SSE (cookie-authenticated by the browser) ---- */
@@ -1064,7 +1172,9 @@ function briefingSection(parent, title, rows, render) {
   rows.forEach((r) => parent.appendChild(render(r)));
 }
 async function loadBriefing() {
+  skeletonInto($("briefing"), "Loading briefing…");
   const b = await api("/api/briefing");
+  doneLoading($("briefing"));
   const root = $("briefing");
   clear(root);
   briefingSection(root, "Active goals", b.goals, (g) => {
@@ -1147,10 +1257,14 @@ async function addTopic() {
 }
 
 /* ---- memory ---- */
+let memSeq = 0;
 async function loadMemories() {
+  const seq = ++memSeq;
+  skeletonInto($("mem-list"), "Loading memories…");
   const q = $("mem-query").value.trim();
   const rows = await api("/api/memories" + (q ? "?query=" + encodeURIComponent(q) : ""));
-  const root = $("mem-list");
+  if (seq !== memSeq) return; /* stale search response */
+  const root = $("mem-list"); doneLoading(root);
   if (!rows.length) { emptyNote(root, "No memories yet."); return; }
   clear(root);
   rows.forEach((m) => {
@@ -1241,6 +1355,7 @@ async function purgeMemories(ev) {
 
 /* ---- goals ---- */
 async function loadGoals() {
+  skeletonInto($("goal-list"), "Loading goals…");
   const rows = await api("/api/goals");
   const root = $("goal-list");
   if (!rows.length) { emptyNote(root, "No goals."); return; }
@@ -1373,6 +1488,7 @@ async function fireDue() {
 
 /* ---- activity ---- */
 async function loadActivity() {
+  skeletonInto($("activity-list"), "Loading activity…");
   const rows = await api("/api/activity?limit=80");
   const root = $("activity-list");
   clear(root);
@@ -1395,6 +1511,7 @@ function formatAge(op) {
   return op.created_at || "";
 }
 async function loadOps() {
+  skeletonInto($("approval-list"), "Loading approvals…");
   const data = await api("/api/operations");
   const approvals = $("approval-list");
   if (!data.awaiting_approval.length) {
@@ -1452,6 +1569,7 @@ async function resolveOp(id, resolution) {
 
 /* ---- tools (names rendered as text, never interpolated into handlers, M4) ---- */
 async function loadTools() {
+  skeletonInto($("tools-list"), "Loading tools…");
   const rows = await api("/api/tools");
   const root = $("tools-list");
   clear(root);
@@ -1626,7 +1744,15 @@ async function inspectDevJob(jobId) {
   } catch (e) { reportError(e); }
 }
 
+let devPollBusy = false;
+let devDetailHash = "";
 async function pollDevJobEvents() {
+  if (devPollBusy || document.hidden ||
+      $("tab-dev").classList.contains("hidden")) return;
+  devPollBusy = true;
+  try { await pollDevJobEventsInner(); } finally { devPollBusy = false; }
+}
+async function pollDevJobEventsInner() {
   if (!devSelectedJob) return;
   try {
     const out = await api("/api/dev/jobs/" + encodeURIComponent(devSelectedJob) +
@@ -1940,7 +2066,7 @@ $("run-cycle-btn").addEventListener("click", runCycle);
 $("curiosity-generate-btn").addEventListener("click", generateCuriosity);
 $("topic-add-btn").addEventListener("click", addTopic);
 $("mem-add-btn").addEventListener("click", addMemory);
-$("mem-query").addEventListener("input", loadMemories);
+$("mem-query").addEventListener("input", debounce(loadMemories, 250));
 $("mem-export-btn").addEventListener("click", exportMemories);
 $("mem-purge-btn").addEventListener("click", purgeMemories);
 $("contradictions-refresh").addEventListener("click", loadContradictions);
@@ -1972,7 +2098,7 @@ $("dev-job-submit").addEventListener("click", async () => {
   } catch (e) { reportError(e); }
 });
 $("dev-lesson-state").addEventListener("change", loadDevLessons);
-$("dev-lesson-q").addEventListener("input", loadDevLessons);
+$("dev-lesson-q").addEventListener("input", debounce(loadDevLessons, 250));
 $("dev-pin-btn").addEventListener("click", async () => {
   try {
     await sensitiveApi("/api/dev/routing/pins", "POST", {
@@ -2016,9 +2142,13 @@ $("dev-term-run").addEventListener("click", async () => {
 
 /* ---- AgentStatus: reflects real request/backend state only ---- */
 let agentBusy = false;
+let lastStatusText = "";
 function setAgentStatus(state, detail) {
   const node = $("agent-status");
   if (!node) return;
+  const text = detail || state;
+  if (text === lastStatusText && node.dataset.state === state) return;
+  lastStatusText = text; node.dataset.state = state;
   clear(node);
   const dot = el("span", "dot" +
     (state === "busy" ? " busy" : state === "error" ? " err" :
@@ -2174,7 +2304,7 @@ function updateScrollButton() {
   if (log && btn) btn.classList.toggle("hidden", nearBottom(log));
 }
 
-function renderMessage(role, text, createdAt) {
+function renderMessage(role, text, createdAt, parent) {
   const log = $("chat-log");
   const empty = $("chat-empty");
   if (empty) empty.classList.add("hidden");
@@ -2189,8 +2319,10 @@ function renderMessage(role, text, createdAt) {
   } else {
     head.appendChild(el("span", "msg-name sr-only", "You"));
   }
-  const time = formatTime(createdAt || new Date().toISOString());
-  if (time) head.appendChild(el("time", "msg-time", time));
+  const iso = createdAt || new Date().toISOString();
+  const time = formatTime(iso);
+  if (time) { const t = el("time", "msg-time", time);
+    t.setAttribute("datetime", iso); head.appendChild(t); }
   body.appendChild(head);
   const content = el("div", "msg-text");
   if (role === "user") {
@@ -2207,8 +2339,8 @@ function renderMessage(role, text, createdAt) {
   body.appendChild(actions);
   wrap.appendChild(body);
   const stick = nearBottom(log);
-  log.appendChild(wrap);
-  if (stick) scrollChat(true); else updateScrollButton();
+  (parent || log).appendChild(wrap);
+  if (!parent) { if (stick) scrollChat(true); else updateScrollButton(); }
   return wrap;
 }
 
@@ -2222,7 +2354,9 @@ function showTyping() {
   avatar.setAttribute("aria-hidden", "true");
   const body = el("div", "msg-body");
   const dots = el("div", "typing");
+  dots.setAttribute("aria-hidden", "true");
   dots.append(el("span", ""), el("span", ""), el("span", ""));
+  body.appendChild(el("span", "sr-only", "NOVA is thinking…"));
   body.appendChild(dots);
   typingNode.append(avatar, body);
   log.appendChild(typingNode);
@@ -2243,12 +2377,14 @@ async function loadConvHistory() {
       root.appendChild(el("p", "muted", "No conversations yet."));
       return;
     }
-    convs.forEach((c) => {
+    renderIncremental(root, convs, (c) => {
       const label = (c.last_message || c.summary || "Conversation").slice(0, 80);
       const b = button(label, () => openConversation(c.id), "conv-item" +
         (c.id === convId ? " active" : ""));
       b.title = label + (c.turns ? " (" + c.turns + " messages)" : "");
-      root.appendChild(b);
+      if (c.id === convId) b.setAttribute("aria-current", "true");
+      b.setAttribute("role", "listitem");
+      return b;
     });
   } catch (e) { /* history is best-effort; chat still works */ }
 }
@@ -2262,9 +2398,11 @@ async function openConversation(id) {
     clear(log);
     const empty = $("chat-empty");
     if (empty) log.appendChild(empty);
+    const frag = document.createDocumentFragment();
     (msgs || []).forEach((m) =>
       renderMessage(m.role === "user" ? "user" : "assistant",
-                    m.content, m.created_at));
+                    m.content, m.created_at, frag));
+    log.appendChild(frag);
     if (empty) empty.classList.toggle("hidden", !!(msgs && msgs.length));
     switchTab("chat");
     scrollChat(true);
@@ -2283,14 +2421,40 @@ function newChat() {
   $("chat-input").focus();
 }
 
+const tabLoaders = {
+  dash: () => { loadOverview(); loadBriefing(); loadTopics(); },
+  memory: () => { loadMemories(); loadContradictions(); },
+  goals: loadGoals,
+  proposals: () => { loadProposals(); loadPreferences(); },
+  reminders: loadReminders,
+  activity: loadActivity,
+  ops: loadOps,
+  tools: loadTools,
+  files: loadFiles,
+  dev: loadDev,
+  settings: () => { loadPersonality(); loadHealth(); },
+};
+const tabsLoaded = {};
 function switchTab(name) {
-  document.querySelectorAll("#tabs button").forEach((b) =>
-    b.classList.toggle("active", b.dataset.tab === name));
+  document.querySelectorAll("#tabs button").forEach((b) => {
+    const active = b.dataset.tab === name;
+    b.classList.toggle("active", active);
+    if (active) b.setAttribute("aria-current", "page");
+    else b.removeAttribute("aria-current");
+  });
   document.querySelectorAll("main > section").forEach((s) =>
     s.classList.toggle("hidden", s.id !== "tab-" + name));
-  document.querySelector(".shell").classList.remove("drawer-open");
-  if (name === "dash") loadOverview();
-  if (name === "files") loadFiles();
+  const shell = document.querySelector(".shell");
+  const wasDrawer = shell.classList.contains("drawer-open");
+  shell.classList.remove("drawer-open");
+  $("menu-btn").setAttribute("aria-expanded", "false");
+  if (wasDrawer) $("menu-btn").focus();
+  document.title = name === "chat" ? "NOVA" :
+    "NOVA — " + name.charAt(0).toUpperCase() + name.slice(1);
+  if (tabLoaders[name] && !tabsLoaded[name]) {
+    tabsLoaded[name] = true; tabLoaders[name]();
+  } else if (name === "dash") loadOverview();
+  else if (name === "files") loadFiles();
   if (name === "chat") scrollChat(false);
 }
 
@@ -2308,9 +2472,13 @@ function statLine(body, num, sub) {
   body.append(el("div", "stat-num", num), el("div", "stat-sub", sub));
 }
 
-async function loadOverview() {
+let overviewAt = 0;
+async function loadOverview(force) {
   const grid = $("overview-grid");
   if (!grid) return;
+  if (!force && overviewAt && Date.now() - overviewAt < 10000 &&
+      grid.firstChild) return; /* avoid re-render churn on tab hops */
+  overviewAt = Date.now();
   clear(grid);
   const [statusCard, statusBody] = overviewCard("Agent status");
   const [tasksCard, tasksBody] = overviewCard("Current tasks");
@@ -2481,16 +2649,24 @@ function setComposerBusy(busy) {
 /* ---- Sidebar / MobileNavigation wiring ---- */
 function wireRedesign() {
   const shell = document.querySelector(".shell");
-  $("menu-btn").addEventListener("click", () =>
-    shell.classList.toggle("drawer-open"));
-  $("scrim").addEventListener("click", () =>
-    shell.classList.remove("drawer-open"));
-  $("collapse-btn").addEventListener("click", () =>
-    shell.classList.toggle("collapsed"));
+  $("menu-btn").addEventListener("click", () => {
+    const open = shell.classList.toggle("drawer-open");
+    $("menu-btn").setAttribute("aria-expanded", String(open));
+    if (open) $("new-chat-btn").focus();
+  });
+  $("scrim").addEventListener("click", () => {
+    shell.classList.remove("drawer-open");
+    $("menu-btn").setAttribute("aria-expanded", "false");
+    $("menu-btn").focus();
+  });
+  $("collapse-btn").addEventListener("click", () => {
+    const collapsed = shell.classList.toggle("collapsed");
+    $("collapse-btn").setAttribute("aria-expanded", String(!collapsed));
+  });
   $("new-chat-btn").addEventListener("click", newChat);
   $("scroll-bottom-btn").addEventListener("click", () => scrollChat(true));
-  $("chat-log").addEventListener("scroll", updateScrollButton);
-  $("chat-input").addEventListener("input", autoExpand);
+  $("chat-log").addEventListener("scroll", rafThrottle(updateScrollButton), { passive: true });
+  $("chat-input").addEventListener("input", rafThrottle(autoExpand));
   $("stop-btn").addEventListener("click", () => {
     if (chatAbort) chatAbort.abort();
   });
@@ -2499,7 +2675,29 @@ function wireRedesign() {
     if (panel.open) loadActivityPanel();
   });
   document.addEventListener("keydown", (e) => {
-    if (e.key === "Escape") shell.classList.remove("drawer-open");
+    const stepupOpen = !$("stepup-overlay").classList.contains("hidden");
+    if (e.key === "Escape") {
+      if (stepupOpen) { cancelStepup(); return; }
+      if (shell.classList.contains("drawer-open")) {
+        shell.classList.remove("drawer-open");
+        $("menu-btn").setAttribute("aria-expanded", "false");
+        $("menu-btn").focus();
+      }
+      return;
+    }
+    if (e.key === "Tab" && stepupOpen) { trapTab($("stepup-overlay"), e); return; }
+    if (e.key === "Tab" && shell.classList.contains("drawer-open") &&
+        window.matchMedia("(max-width: 860px)").matches) {
+      trapTab($("sidebar"), e); return;
+    }
+    const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(
+      document.activeElement && document.activeElement.tagName || "");
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+      e.preventDefault(); newChat(); return;
+    }
+    if (e.key === "/" && !typing && !$("app-view").classList.contains("hidden")) {
+      e.preventDefault(); switchTab("chat"); $("chat-input").focus();
+    }
   });
 }
 wireRedesign();
@@ -2532,6 +2730,7 @@ function renderArtifactCard(a) {
   if (url) {
     const link = el("a", "button-like", "Download");
     link.href = url; link.setAttribute("download", "");
+    link.setAttribute("aria-label", "Download " + (a.name || a.path || "artifact"));
     card.appendChild(link);
   }
   log.appendChild(card); scrollChat(false);
@@ -2578,7 +2777,7 @@ async function loadFileTree(pid) {
   const tree = await api("/api/files/projects/" + pid + "/tree");
   const box = $("files-tree"); clear(box);
   if (!tree.entries.length) { box.appendChild(el("p", "muted", "Empty project.")); return; }
-  tree.entries.forEach((entry) => {
+  renderIncremental(box, tree.entries, (entry) => {
     const depth = entry.path.split("/").length - 1;
     const row = el("div", "row");
     row.style.paddingLeft = (depth * 18) + "px";
@@ -2586,6 +2785,7 @@ async function loadFileTree(pid) {
     if (entry.kind === "file") {
       row.appendChild(el("span", "muted", fmtBytes(entry.size_bytes)));
       const prev = el("button", "", "Preview");
+      prev.setAttribute("aria-label", "Preview " + entry.path);
       prev.onclick = async () => {
         try { const f = await api("/api/files/projects/" + pid + "/file?path=" + encodeURIComponent(entry.path));
           $("files-preview").textContent = f.binary ? "(binary file)" : f.content; }
@@ -2593,9 +2793,10 @@ async function loadFileTree(pid) {
       const dl = el("a", "button-like", "Download");
       dl.href = "/api/files/projects/" + pid + "/download?path=" + encodeURIComponent(entry.path);
       dl.setAttribute("download", "");
+      dl.setAttribute("aria-label", "Download " + entry.path);
       row.append(prev, dl);
     }
-    box.appendChild(row);
+    return row;
   });
 }
 async function uploadRaw(url, file) {
@@ -2633,14 +2834,19 @@ document.addEventListener("DOMContentLoaded", () => {
         encodeURIComponent(f.name.replace(/\.zip$/i, "")), f);
       filesStatus("Imported " + r.files.length + " files into " + r.project.name); loadFiles(); }
     catch (e) { filesStatus("Error: " + e.message, true); } });
-  on("files-search", "click", async () => {
+  const runFileSearch = async () => {
     if (!filesActiveProject) return;
     try { const r = await api("/api/files/projects/" + filesActiveProject +
         "/search?q=" + encodeURIComponent($("files-search-q").value));
       $("files-preview").textContent = r.results.map((x) => x.path +
         (x.matches.length ? " (lines " + x.matches.map((m) => m.line).join(",") + ")" : "")).join("\n")
         || "No matches."; }
-    catch (e) { filesStatus("Error: " + e.message, true); } });
+    catch (e) { filesStatus("Error: " + e.message, true); } };
+  on("files-search", "click", runFileSearch);
+  on("files-search-q", "input", debounce(runFileSearch, 350));
+  on("files-search-q", "keydown", (e) => {
+    if (e.key === "Enter") runFileSearch();
+  });
 });
 
 </script>
