@@ -376,6 +376,8 @@
       <span class="tagline">autonomous assistant</span></span>
     </div>
     <button id="new-chat-btn">＋&nbsp; New chat</button>
+    <label class="sr-only" for="conv-search">Search conversations</label>
+    <input id="conv-search" type="search" placeholder="Search chats…" style="margin-bottom:8px">
     <div class="side-label" id="conv-history-label">Recent conversations</div>
     <div id="conv-history" role="list" aria-labelledby="conv-history-label"></div>
     <div class="side-label">Workspace</div>
@@ -426,6 +428,12 @@
             <p class="muted">Ask a question, think something through, or
               describe a task. Goals and coding jobs execute from their
               sections — chat is where we talk.</p>
+            <div id="suggested-prompts" class="row" style="flex-wrap:wrap;justify-content:center">
+              <button class="ghost suggest">What can you do?</button>
+              <button class="ghost suggest">Create a FastAPI project called My API</button>
+              <button class="ghost suggest">Help me plan my day</button>
+              <button class="ghost suggest">Summarize what you remember about me</button>
+            </div>
           </div>
         </div>
         <button id="scroll-bottom-btn" class="hidden" aria-label="Scroll to latest message">↓ Latest</button>
@@ -448,7 +456,18 @@
             <span class="keys">Enter to send · Shift+Enter for a new line</span>
             <label><input type="checkbox" id="speak-replies">
               Speak replies aloud</label>
+            <label><input type="checkbox" id="incognito-toggle">
+              Incognito (not saved)</label>
+            <span id="context-pill" class="status-pill" title="Messages in model context window"></span>
           </div>
+        </div>
+        <div class="row" style="flex-wrap:wrap;margin-top:6px">
+          <button class="ghost" id="regen-btn">↻ Regenerate</button>
+          <button class="ghost" id="fork-btn">⑂ Fork chat</button>
+          <button class="ghost" id="rename-btn">Rename</button>
+          <button class="ghost" id="export-md-btn">Export .md</button>
+          <button class="ghost" id="export-json-btn">Export .json</button>
+          <label class="muted"><input type="checkbox" id="export-redact"> Redact PII on export</label>
         </div>
       </div>
     </section>
@@ -712,6 +731,17 @@
         </div>
       </div>
       <div class="card">
+        <h3>Custom instructions</h3>
+        <p class="muted">Standing rules applied to every chat (tone, format, constraints).</p>
+        <textarea id="custom-instructions" rows="4" maxlength="4000" style="width:100%"></textarea>
+        <p><button class="primary" id="custom-instructions-save">Save instructions</button></p>
+      </div>
+      <div class="card">
+        <h3>Observability</h3>
+        <div id="observability" class="muted">Loading…</div>
+        <p><button id="observability-refresh">Refresh</button></p>
+      </div>
+      <div class="card">
         <h3>Personality traits</h3>
         <div id="traits"></div>
       </div>
@@ -734,6 +764,9 @@
    textContent — no HTML interpolation anywhere (M4). */
 const $ = (id) => document.getElementById(id);
 let convId = null;
+let incognitoHistory = [];
+const drafts = {};       // in-memory only (no web storage policy)
+const scrollPositions = {};
 let eventsSource = null;
 let recognition = null;
 let listening = false;
@@ -915,6 +948,11 @@ function showApp() {
   loadDev();
   loadConvHistory();
   loadOverview();
+  api("/api/custom-instructions").then((d) => {
+    const t = $("custom-instructions");
+    if (t && d) t.value = d.custom_instructions || "";
+  }).catch(() => {});
+  loadObservability();
   setAgentStatus("busy", "Connecting…");
   restoreConversation();
   connectEvents();
@@ -976,44 +1014,96 @@ async function sendChat() {
   const input = $("chat-input");
   const text = input.value.trim();
   if (!text || agentBusy) return;
+  const incognito = $("incognito-toggle") && $("incognito-toggle").checked;
   input.value = "";
+  drafts[convId || "__new__"] = "";
   autoExpand();
   renderMessage("user", text);
   setComposerBusy(true);
   setAgentStatus("busy", "Thinking…");
-  showTyping();
   chatAbort = ("AbortController" in window) ? new AbortController() : null;
+  const body = { message: text, conversation_id: convId,
+                 incognito: !!incognito,
+                 ephemeral_history: incognito ? incognitoHistory : [] };
+  let bubble = null, acc = "", finalOut = null;
   try {
-    const out = await api("/api/chat", "POST",
-      { message: text, conversation_id: convId }, null,
-      chatAbort ? chatAbort.signal : undefined);
-    convId = out.conversation_id;
-    hideTyping();
-    renderMessage(out.crisis ? "crisis" : "assistant",
-      (out.reply && out.reply.trim()) ? out.reply
-        : "(empty reply — refresh to check saved history)");
+    const resp = await fetch("/api/chat/stream", {
+      method: "POST", credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+      signal: chatAbort ? chatAbort.signal : undefined });
+    if (resp.status === 401) { showLogin(); throw new Error("unauthorized"); }
+    if (!resp.ok || !resp.body) {
+      // Fallback: non-streaming endpoint.
+      const out = await api("/api/chat", "POST", body, null,
+        chatAbort ? chatAbort.signal : undefined);
+      finalOut = out;
+      renderMessage(out.crisis ? "crisis" : "assistant", out.reply, null,
+                    { id: out.message_id });
+    } else {
+      const reader = resp.body.getReader();
+      const decoder = new TextDecoder();
+      let buf = "";
+      for (;;) {
+        const chunk = await reader.read();
+        if (chunk.done) break;
+        buf += decoder.decode(chunk.value, { stream: true });
+        let idx;
+        while ((idx = buf.indexOf("\n\n")) >= 0) {
+          const frame = buf.slice(0, idx); buf = buf.slice(idx + 2);
+          const dataLine = frame.split("\n").find((l) => l.startsWith("data:"));
+          if (!dataLine) continue;
+          let ev; try { ev = JSON.parse(dataLine.slice(5).trim()); }
+          catch (e) { continue; }
+          if (ev.type === "status") setAgentStatus("busy", ev.status + "…");
+          if (ev.type === "delta" && ev.delta) {
+            acc += ev.delta;
+            if (!bubble) bubble = renderMessage("assistant", acc);
+            else {
+              const t = bubble.querySelector(".msg-text");
+              if (t) { clear(t); renderMarkdown(t, acc); }
+              scrollChat(false);
+            }
+          }
+          if (ev.type === "done") finalOut = ev;
+          if (ev.type === "error") throw new Error(ev.error || "stream error");
+        }
+      }
+      if (finalOut && !bubble) {
+        renderMessage("assistant", finalOut.reply, null,
+                      { id: finalOut.message_id });
+      } else if (finalOut && bubble && finalOut.message_id) {
+        // Re-render final with actions (pin/feedback) attached.
+        bubble.remove();
+        renderMessage(finalOut.crisis ? "crisis" : "assistant",
+                      finalOut.reply, null, { id: finalOut.message_id });
+      }
+    }
+    const out = finalOut || {};
+    if (!incognito && out.conversation_id) convId = out.conversation_id;
+    if (incognito) {
+      incognitoHistory.push({ role: "user", content: text },
+                            { role: "assistant", content: out.reply || acc });
+    }
     if (out.artifacts) out.artifacts.forEach(renderArtifactCard);
     if (out.goal_proposal) {
-      renderMessage("assistant",
-        "Goal proposal created: " + out.goal_proposal.title +
-        " — approve it in Goals to start execution.");
       toast("Goal proposal created — approve in Goals");
     }
+    if (out.context) updateContextPill(out.context);
     if (out.model) {
       const pill = $("status-model-name");
-      pill.textContent = out.model;
-      pill.classList.remove("hidden");
+      pill.textContent = out.model; pill.classList.remove("hidden");
     }
-    setAgentStatus("ready", "Ready");
+    setAgentStatus("ready", incognito ? "Ready (incognito)" : "Ready");
     loadConvHistory();
-    if ($("speak-replies").checked && "speechSynthesis" in window) {
+    if ($("speak-replies").checked && "speechSynthesis" in window && out.reply) {
       speechSynthesis.speak(new SpeechSynthesisUtterance(out.reply));
     }
   } catch (e) {
-    hideTyping();
     if (e.name === "AbortError") {
       renderMessage("assistant",
-        "Stopped waiting. The server may still finish and save the reply — refresh to check.");
+        "Stopped. " + (acc ? "Partial reply above may not be saved."
+          : "The server may still finish and save the reply — refresh to check."));
       setAgentStatus("ready", "Ready");
     } else {
       renderMessage("assistant", "Error: " + e.message);
@@ -2083,7 +2173,11 @@ function renderMarkdown(container, text) {
         codeLines.push(lines[i]); i += 1;
       }
       i += 1; // closing fence (or EOF)
-      const block = el("div", "code-block");
+      const block = el(codeLines.length > 18 ? "details" : "div", "code-block");
+      if (codeLines.length > 18) {
+        const sum = el("summary", "", "Code (" + codeLines.length + " lines) — expand");
+        block.appendChild(sum);
+      }
       if (fence[1]) block.appendChild(el("div", "code-lang", fence[1]));
       const pre = el("pre", "");
       pre.appendChild(el("code", "", codeLines.join("\n")));
@@ -2174,7 +2268,8 @@ function updateScrollButton() {
   if (log && btn) btn.classList.toggle("hidden", nearBottom(log));
 }
 
-function renderMessage(role, text, createdAt) {
+function renderMessage(role, text, createdAt, opts) {
+  opts = opts || {};
   const log = $("chat-log");
   const empty = $("chat-empty");
   if (empty) empty.classList.add("hidden");
@@ -2186,6 +2281,7 @@ function renderMessage(role, text, createdAt) {
     avatar.setAttribute("aria-hidden", "true");
     wrap.appendChild(avatar);
     head.appendChild(el("span", "msg-name", "NOVA"));
+    head.appendChild(el("span", "msg-time", "AI-generated"));
   } else {
     head.appendChild(el("span", "msg-name sr-only", "You"));
   }
@@ -2204,6 +2300,33 @@ function renderMessage(role, text, createdAt) {
   const copy = button("Copy", () => copyText(text));
   copy.setAttribute("aria-label", "Copy message");
   actions.appendChild(copy);
+  if (opts.id) {
+    const pin = button(opts.pinned ? "Unpin" : "Pin", async () => {
+      try {
+        await api("/api/messages/" + opts.id + "/pin", "POST",
+                  { pinned: !opts.pinned });
+        toast(opts.pinned ? "Unpinned" : "Pinned — stays in context");
+        if (convId) openConversation(convId);
+      } catch (e) { reportError(e); }
+    });
+    actions.appendChild(pin);
+    if (role !== "user") {
+      [1, -1].forEach((rating) => {
+        const b = button(rating > 0 ? "👍" : "👎", async () => {
+          const note = null;
+          try {
+            await api("/api/messages/" + opts.id + "/feedback", "POST",
+                      { rating: rating, note: note });
+            toast("Feedback saved");
+          } catch (e) { reportError(e); }
+        });
+        b.setAttribute("aria-label",
+          rating > 0 ? "Good response" : "Bad response");
+        if (opts.feedback === rating) b.classList.add("active");
+        actions.appendChild(b);
+      });
+    }
+  }
   body.appendChild(actions);
   wrap.appendChild(body);
   const stick = nearBottom(log);
@@ -2237,23 +2360,55 @@ async function loadConvHistory() {
   const root = $("conv-history");
   if (!root) return;
   try {
-    const convs = await api("/api/conversations?limit=30");
+    const q = ($("conv-search") && $("conv-search").value.trim()) || "";
+    const convs = await api("/api/conversations?limit=50" +
+      (q ? "&q=" + encodeURIComponent(q) : ""));
     clear(root);
     if (!Array.isArray(convs) || !convs.length) {
-      root.appendChild(el("p", "muted", "No conversations yet."));
+      root.appendChild(el("p", "muted", q ? "No matching chats." : "No conversations yet."));
       return;
     }
+    let group = null;
     convs.forEach((c) => {
-      const label = (c.last_message || c.summary || "Conversation").slice(0, 80);
+      if (c.group !== group) {
+        group = c.group;
+        root.appendChild(el("div", "side-label", group || "Chats"));
+      }
+      const label = c.title || c.preview || "Conversation";
       const b = button(label, () => openConversation(c.id), "conv-item" +
         (c.id === convId ? " active" : ""));
-      b.title = label + (c.turns ? " (" + c.turns + " messages)" : "");
+      b.title = (c.preview || label) +
+        (c.turns ? " (" + c.turns + " messages)" : "");
       root.appendChild(b);
     });
   } catch (e) { /* history is best-effort; chat still works */ }
 }
 
+function saveDraftAndScroll() {
+  const key = convId || "__new__";
+  drafts[key] = $("chat-input").value;
+  const log = $("chat-log");
+  if (log) scrollPositions[key] = log.scrollTop;
+}
+function restoreDraftAndScroll() {
+  const key = convId || "__new__";
+  $("chat-input").value = drafts[key] || "";
+  autoExpand();
+  const log = $("chat-log");
+  if (log && scrollPositions[key] !== undefined) {
+    log.scrollTop = scrollPositions[key];
+  } else scrollChat(true);
+}
+function updateContextPill(ctx) {
+  const pill = $("context-pill");
+  if (!pill || !ctx) return;
+  pill.textContent = "Context " + (ctx.in_context ?? ctx.total_messages) +
+    "/" + ctx.window + (ctx.truncated ? " · older truncated" : "") +
+    (ctx.pinned ? " · " + ctx.pinned + " pinned" : "");
+}
+
 async function openConversation(id) {
+  saveDraftAndScroll();
   try {
     const msgs = await api("/api/conversations/" + encodeURIComponent(id) +
       "/messages?limit=200");
@@ -2264,22 +2419,29 @@ async function openConversation(id) {
     if (empty) log.appendChild(empty);
     (msgs || []).forEach((m) =>
       renderMessage(m.role === "user" ? "user" : "assistant",
-                    m.content, m.created_at));
+                    m.content, m.created_at,
+                    { id: m.id, pinned: !!m.pinned,
+                      feedback: m.feedback_rating }));
     if (empty) empty.classList.toggle("hidden", !!(msgs && msgs.length));
     switchTab("chat");
-    scrollChat(true);
+    restoreDraftAndScroll();
+    api("/api/conversations/" + encodeURIComponent(id) + "/context")
+      .then(updateContextPill).catch(() => {});
     loadConvHistory();
   } catch (e) { reportError(e); }
 }
 
 function newChat() {
+  saveDraftAndScroll();
   convId = null;
+  incognitoHistory = [];
   const log = $("chat-log");
   clear(log);
   const empty = $("chat-empty");
   if (empty) { log.appendChild(empty); empty.classList.remove("hidden"); }
   switchTab("chat");
   loadConvHistory();
+  restoreDraftAndScroll();
   $("chat-input").focus();
 }
 
@@ -2478,6 +2640,22 @@ function setComposerBusy(busy) {
   $("mic-btn").disabled = busy;
 }
 
+async function loadObservability() {
+  const root = $("observability");
+  if (!root) return;
+  try {
+    const d = await api("/api/observability");
+    const mc = d.model_calls || {};
+    const states = (d.operations_by_state || [])
+      .map((o) => o.state + ": " + o.n).join(" · ") || "none";
+    const tools = (d.tools || []).slice(0, 8)
+      .map((t) => t.tool_name + "×" + t.n).join(", ") || "none";
+    root.textContent = "Model calls: " + (mc.calls || 0) +
+      " (ok " + (mc.ok || 0) + ", tokens " + (mc.tokens || 0) + ")" +
+      " | Operations: " + states + " | Top tools: " + tools;
+  } catch (e) { root.textContent = "Unavailable: " + e.message; }
+}
+
 /* ---- Sidebar / MobileNavigation wiring ---- */
 function wireRedesign() {
   const shell = document.querySelector(".shell");
@@ -2490,7 +2668,76 @@ function wireRedesign() {
   $("new-chat-btn").addEventListener("click", newChat);
   $("scroll-bottom-btn").addEventListener("click", () => scrollChat(true));
   $("chat-log").addEventListener("scroll", updateScrollButton);
-  $("chat-input").addEventListener("input", autoExpand);
+  $("chat-input").addEventListener("input", () => {
+    autoExpand();
+    drafts[convId || "__new__"] = $("chat-input").value;
+  });
+  let searchTimer = null;
+  const search = $("conv-search");
+  if (search) search.addEventListener("input", () => {
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(loadConvHistory, 250);
+  });
+  document.querySelectorAll(".suggest").forEach((b) =>
+    b.addEventListener("click", () => {
+      $("chat-input").value = b.textContent.trim(); sendChat();
+    }));
+  const regen = $("regen-btn");
+  if (regen) regen.addEventListener("click", async () => {
+    if (!convId || agentBusy) { toast("Nothing to regenerate yet"); return; }
+    setComposerBusy(true);
+    try {
+      const out = await api("/api/conversations/" +
+        encodeURIComponent(convId) + "/regenerate", "POST", {});
+      await openConversation(convId);
+      if (out.context) updateContextPill(out.context);
+      toast("Regenerated");
+    } catch (e) { reportError(e); }
+    finally { setComposerBusy(false); }
+  });
+  const fork = $("fork-btn");
+  if (fork) fork.addEventListener("click", async () => {
+    if (!convId) { toast("Open a chat first"); return; }
+    try {
+      const out = await api("/api/conversations/" +
+        encodeURIComponent(convId) + "/fork", "POST", {});
+      toast("Forked: " + out.title);
+      openConversation(out.id);
+    } catch (e) { reportError(e); }
+  });
+  const rename = $("rename-btn");
+  if (rename) rename.addEventListener("click", async () => {
+    if (!convId) { toast("Open a chat first"); return; }
+    const title = $("chat-input").value.trim();
+    if (!title) { toast("Type the new title in the composer, then Rename"); return; }
+    $("chat-input").value = "";
+    try {
+      await api("/api/conversations/" + encodeURIComponent(convId),
+                "PATCH", { title: title });
+      loadConvHistory(); toast("Renamed");
+    } catch (e) { reportError(e); }
+  });
+  [["export-md-btn", "md"], ["export-json-btn", "json"]].forEach(
+    ([id, fmt]) => {
+      const b = $(id);
+      if (b) b.addEventListener("click", () => {
+        if (!convId) { toast("Open a chat first"); return; }
+        const redact = $("export-redact") && $("export-redact").checked;
+        window.location.href = "/api/conversations/" +
+          encodeURIComponent(convId) + "/export?format=" + fmt +
+          "&redact_pii=" + (redact ? "true" : "false");
+      });
+    });
+  const ciSave = $("custom-instructions-save");
+  if (ciSave) ciSave.addEventListener("click", async () => {
+    try {
+      await api("/api/custom-instructions", "PUT",
+        { custom_instructions: $("custom-instructions").value });
+      toast("Custom instructions saved");
+    } catch (e) { reportError(e); }
+  });
+  const obsBtn = $("observability-refresh");
+  if (obsBtn) obsBtn.addEventListener("click", loadObservability);
   $("stop-btn").addEventListener("click", () => {
     if (chatAbort) chatAbort.abort();
   });

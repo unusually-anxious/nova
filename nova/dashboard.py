@@ -823,6 +823,34 @@ class ChatBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
     message: str = Field(min_length=1, max_length=20_000)
     conversation_id: str | None = Field(default=None, max_length=200)
+    incognito: bool = False
+    ephemeral_history: list[dict] = Field(default_factory=list, max_length=100)
+
+
+class RenameBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    title: str = Field(min_length=1, max_length=120)
+
+
+class PinBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    pinned: bool
+
+
+class FeedbackBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    rating: int = Field(ge=-1, le=1)
+    note: str | None = Field(default=None, max_length=500)
+
+
+class ForkBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    upto_message_id: int | None = None
+
+
+class CustomInstructionsBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    custom_instructions: str = Field(default="", max_length=4000)
 
 
 class MemoryBody(BaseModel):
@@ -1168,9 +1196,11 @@ def create_app() -> FastAPI:
                 _require_not_emergency(core, "chat (model spend)")
         try:
             result = await core.conversation.handle_user_message(
-                body.message, body.conversation_id)
+                body.message, body.conversation_id,
+                incognito=body.incognito,
+                ephemeral_history=body.ephemeral_history)
             generated = None
-            if not result.get("artifacts"):
+            if not body.incognito and not result.get("artifacts"):
                 from nova.file_dashboard import maybe_generate_from_chat
                 generated = maybe_generate_from_chat(core, body.message)
             if generated is not None:
@@ -1183,9 +1213,11 @@ def create_app() -> FastAPI:
     @app.get("/api/conversations")
     async def conversations(limit: int = Query(default=100, ge=1, le=500),
                             offset: int = Query(default=0, ge=0),
+                            q: str | None = Query(default=None, max_length=200),
                             actor: dict = Depends(get_actor),
                             core: AgentCore = Depends(get_core)):
-        return core.conversation.list_conversations(limit=limit, offset=offset)
+        return core.conversation.list_conversations(
+            limit=limit, offset=offset, query=q)
 
     @app.get("/api/conversations/{conversation_id}/messages")
     async def messages(conversation_id: str,
@@ -1203,6 +1235,151 @@ def create_app() -> FastAPI:
         auth.check("POST", f"conversations/{conversation_id}/summarize", actor)
         _require_not_emergency(core, "summarization (model spend)")
         return {"summary": await core.conversation.summarize(conversation_id)}
+
+    @app.post("/api/chat/stream")
+    async def chat_stream(body: ChatBody, actor: dict = Depends(get_actor),
+                          core: AgentCore = Depends(get_core),
+                          auth: AuthorizationService = Depends(get_auth)):
+        auth.check("POST", "chat/stream", actor)
+        if _emergency_active(core):
+            from nova.core.conversation import is_crisis
+            if not is_crisis(body.message):
+                _require_not_emergency(core, "chat (model spend)")
+        import json as _json
+        async def gen():
+            try:
+                async for event in core.conversation.stream_user_message(
+                        body.message, body.conversation_id,
+                        incognito=body.incognito,
+                        ephemeral_history=body.ephemeral_history):
+                    yield {"event": event.get("type", "message"),
+                           "data": _json.dumps(event, default=str)}
+            except Exception as exc:  # noqa: BLE001
+                yield {"event": "error",
+                       "data": _json.dumps({"type": "error",
+                                            "error": str(exc)})}
+        return EventSourceResponse(gen(), ping=15)
+
+    @app.patch("/api/conversations/{conversation_id}")
+    async def rename_conversation(conversation_id: str, body: RenameBody,
+                                  actor: dict = Depends(get_actor),
+                                  core: AgentCore = Depends(get_core),
+                                  auth: AuthorizationService = Depends(get_auth)):
+        auth.check("PATCH", f"conversations/{conversation_id}", actor)
+        try:
+            return core.conversation.rename_conversation(
+                conversation_id, body.title)
+        except ValueError as exc:
+            raise HTTPException(404, str(exc)) from exc
+
+    @app.post("/api/conversations/{conversation_id}/fork")
+    async def fork_conversation(conversation_id: str, body: ForkBody,
+                                actor: dict = Depends(get_actor),
+                                core: AgentCore = Depends(get_core),
+                                auth: AuthorizationService = Depends(get_auth)):
+        auth.check("POST", f"conversations/{conversation_id}/fork", actor)
+        try:
+            return core.conversation.fork_conversation(
+                conversation_id, body.upto_message_id)
+        except ValueError as exc:
+            raise HTTPException(404, str(exc)) from exc
+
+    @app.post("/api/conversations/{conversation_id}/regenerate")
+    async def regenerate(conversation_id: str,
+                         actor: dict = Depends(get_actor),
+                         core: AgentCore = Depends(get_core),
+                         auth: AuthorizationService = Depends(get_auth)):
+        auth.check("POST", f"conversations/{conversation_id}/regenerate",
+                   actor)
+        _require_not_emergency(core, "regenerate (model spend)")
+        try:
+            return await core.conversation.regenerate_last(conversation_id)
+        except ValueError as exc:
+            raise HTTPException(404, str(exc)) from exc
+
+    @app.get("/api/conversations/{conversation_id}/context")
+    async def context_status(conversation_id: str,
+                             actor: dict = Depends(get_actor),
+                             core: AgentCore = Depends(get_core)):
+        return core.conversation.context_status(conversation_id)
+
+    @app.get("/api/conversations/{conversation_id}/export")
+    async def export_conversation(
+            conversation_id: str,
+            format: str = Query(default="md", pattern="^(md|json)$"),
+            redact_pii: bool = Query(default=False),
+            actor: dict = Depends(get_actor),
+            core: AgentCore = Depends(get_core)):
+        try:
+            out = core.conversation.export_conversation(
+                conversation_id, format, redact_pii=redact_pii)
+        except ValueError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        from fastapi.responses import Response as _Response
+        media = "application/json" if format == "json" else "text/markdown"
+        return _Response(
+            out["content"], media_type=media,
+            headers={"Content-Disposition":
+                     f'attachment; filename="{out["filename"]}"'})
+
+    @app.post("/api/messages/{message_id}/pin")
+    async def pin_message(message_id: int, body: PinBody,
+                          actor: dict = Depends(get_actor),
+                          core: AgentCore = Depends(get_core),
+                          auth: AuthorizationService = Depends(get_auth)):
+        auth.check("POST", f"messages/{message_id}/pin", actor)
+        try:
+            return core.conversation.set_pinned(message_id, body.pinned)
+        except ValueError as exc:
+            raise HTTPException(404, str(exc)) from exc
+
+    @app.post("/api/messages/{message_id}/feedback")
+    async def feedback_message(message_id: int, body: FeedbackBody,
+                               actor: dict = Depends(get_actor),
+                               core: AgentCore = Depends(get_core),
+                               auth: AuthorizationService = Depends(get_auth)):
+        auth.check("POST", f"messages/{message_id}/feedback", actor)
+        if body.rating == 0:
+            raise HTTPException(422, "rating must be -1 or 1")
+        try:
+            return core.conversation.set_feedback(
+                message_id, body.rating, body.note)
+        except ValueError as exc:
+            raise HTTPException(404, str(exc)) from exc
+
+    @app.get("/api/custom-instructions")
+    async def get_custom_instructions(
+            actor: dict = Depends(get_actor),
+            core: AgentCore = Depends(get_core)):
+        return {"custom_instructions":
+                core.conversation.get_custom_instructions()}
+
+    @app.put("/api/custom-instructions")
+    async def put_custom_instructions(
+            body: CustomInstructionsBody,
+            actor: dict = Depends(get_actor),
+            core: AgentCore = Depends(get_core),
+            auth: AuthorizationService = Depends(get_auth)):
+        auth.check("PUT", "custom-instructions", actor)
+        return core.conversation.set_custom_instructions(
+            body.custom_instructions)
+
+    @app.get("/api/observability")
+    async def observability(actor: dict = Depends(get_actor),
+                            core: AgentCore = Depends(get_core)):
+        usage = core.db.query(
+            "SELECT COUNT(*) AS calls, COALESCE(SUM(ok),0) AS ok, "
+            "COALESCE(SUM(total_tokens),0) AS tokens FROM usage_log")
+        ops = core.db.query(
+            "SELECT state, COUNT(*) AS n FROM operations GROUP BY state")
+        tools = core.db.query(
+            "SELECT tool_name, COUNT(*) AS n FROM operations "
+            "GROUP BY tool_name ORDER BY n DESC LIMIT 20")
+        return {"model_calls": usage[0] if usage else {},
+                "operations_by_state": ops, "tools": tools,
+                "usage_summary": (core.model.usage_summary()
+                                  if hasattr(core.model, "usage_summary")
+                                  else {})}
 
     # -- memory -----------------------------------------------------------------
     # Literal routes (contradictions, export) precede /{memory_id} routes.
