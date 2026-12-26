@@ -2,21 +2,22 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
 <meta name="color-scheme" content="dark">
 <title>NOVA</title>
 <style>
-  /* NOVA design system — premium dark, own identity.
-     Palette per Kai's spec; no gradients/glow, minimal borders. */
+  /* NOVA design system — premium dark agent console, own identity.
+     Palette per Kai's spec (pinned by tests). One soft blue radial
+     glow behind the chat panel is the only gradient/glow allowed. */
   :root {
     --bg: #090D16; --sidebar: #111827; --surface: #151C2C;
     --elevated: #1C2638; --accent: #6EA8FE; --accent-ink: #0A1428;
     --text: #F1F5F9; --dim: #94A3B8; --line: #263247;
     --ok: #34D399; --warn: #FBBF24; --bad: #F87171;
     --line-strong: #526C96; /* >=3:1 on bg/surface for control boundaries */
-    --radius: 14px; --radius-sm: 10px;
+    --radius: 16px; --radius-sm: 10px;
     --shadow: 0 8px 28px rgba(0,0,0,.38);
-    --font: "Inter", system-ui, -apple-system, "Segoe UI", Roboto,
+    --font: system-ui, -apple-system, "Segoe UI", Roboto,
             "Helvetica Neue", Arial, sans-serif;
     --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
   }
@@ -394,6 +395,159 @@
       animation-iteration-count: 1 !important; transition-duration: .01ms !important;
       scroll-behavior: auto !important; }
   }
+
+  /* ---------- redesign 2: agent console (desktop + mobile) ---------- */
+  .icon { flex: 0 0 auto; vertical-align: -3px; }
+  .icon-only { width: 42px; height: 42px; padding: 0; display: grid;
+               place-items: center; border-radius: 50%; }
+  .star-avatar { color: var(--accent); }
+  .shell { gap: 14px; padding: 14px; height: 100dvh; }
+  #sidebar { border: 1px solid var(--line); border-radius: 16px;
+             width: 252px; flex-basis: 252px; }
+  .shell.collapsed #sidebar { margin-left: -266px; }
+  .nav-group { padding-top: 16px; }
+  nav#tabs .nav-icon { width: 20px; flex-basis: 20px; display: grid;
+                       place-items: center; color: var(--dim); }
+  nav#tabs button.active .nav-icon { color: var(--accent); }
+  .main-col { position: relative; border: 1px solid var(--line);
+              border-radius: 16px; background: var(--bg);
+              overflow: hidden; min-width: 0; }
+  /* The one allowed glow: soft blue radial behind the chat panel. */
+  #tab-chat { position: relative; isolation: isolate; }
+  #tab-chat::before { content: ""; position: absolute; inset: 0;
+       z-index: -1; pointer-events: none;
+       background: radial-gradient(720px 460px at 50% 0%,
+                   rgba(110,168,254,.14), rgba(110,168,254,0) 62%); }
+  header.topbar { background: transparent; padding: 12px 18px; }
+  #chats-btn { display: none; }
+  .chat-menu-wrap { position: relative; }
+  .chat-actions[hidden] { display: none !important; }
+  .chat-actions { position: absolute; right: 0; top: calc(100% + 8px);
+       z-index: 60; flex-direction: column; flex-wrap: nowrap;
+       align-items: stretch; min-width: 220px; padding: 8px;
+       background: var(--elevated); border: 1px solid var(--line);
+       border-radius: 16px; box-shadow: var(--shadow); }
+  .chat-actions button { text-align: left; border-radius: 10px;
+       min-height: 42px; padding: 8px 12px; font-size: 14px; }
+  .chat-actions label { padding: 6px 12px; min-height: 42px; }
+  #chats-panel { width: 300px; flex: 0 0 300px; display: flex;
+       flex-direction: column; gap: 10px; padding: 16px 12px;
+       padding-bottom: calc(16px + env(safe-area-inset-bottom));
+       background: var(--sidebar); border: 1px solid var(--line);
+       border-radius: 16px; z-index: 40; min-height: 0; }
+  #chats-panel.hidden-panel { display: none; }
+  .chats-head { display: flex; align-items: center; gap: 8px;
+                padding: 2px 8px; }
+  .chats-head h2 { font-size: 15px; margin: 0; flex: 1; }
+  #chats-close-btn { display: none; }
+  #new-chat-btn { display: flex; align-items: center; gap: 8px;
+                  margin-bottom: 0; }
+  .chats-scroll { flex: 1; min-height: 0; overflow-y: auto;
+       scrollbar-width: thin; scrollbar-color: var(--line) transparent; }
+  .chats-scroll::-webkit-scrollbar { width: 4px; }
+  .chats-scroll::-webkit-scrollbar-thumb { background: var(--line);
+       border-radius: 99px; }
+  .chat-wrap { max-width: 860px; padding: 0 24px; }
+  .chat-wrap.chat-is-empty { justify-content: center; }
+  .chat-wrap.chat-is-empty #chat-log { flex: 0 1 auto; }
+  .chat-wrap.chat-is-empty .composer-zone { width: min(680px, 100%);
+       margin: 0 auto; }
+  #chat-empty { padding: 24px 16px 8px; }
+  .empty-star { color: var(--accent); margin: 0 auto 10px; width: 84px;
+       height: 84px; display: grid; place-items: center; border-radius: 50%;
+       background: radial-gradient(circle, rgba(110,168,254,.22),
+                   rgba(110,168,254,0) 68%); }
+  .empty-greeting { color: var(--dim); margin: 0 0 2px; font-size: 15px; }
+  #chat-empty h2 { font-size: 26px; margin-bottom: 8px; }
+  #suggested-prompts { display: flex; flex-wrap: wrap; gap: 8px;
+       justify-content: center; margin-top: 16px; }
+  #suggested-prompts .suggest { border: 1px solid var(--line);
+       background: var(--surface); border-radius: 99px; min-height: 42px;
+       padding: 8px 16px; color: var(--text); }
+  .msg.assistant .msg-body, .msg.crisis .msg-body {
+       background: var(--surface); border: 1px solid var(--line);
+       border-radius: 16px; padding: 12px 16px; }
+  .msg .avatar { color: var(--accent); }
+  .msg-actions button { width: 42px; height: 42px; min-height: 42px;
+       padding: 0; display: grid; place-items: center; border-radius: 50%; }
+  .msg-actions button.active { color: var(--accent);
+       background: var(--elevated); }
+  .msg-text table { display: block; overflow-x: auto; max-width: 100%;
+       border-collapse: collapse; }
+  .msg-text th, .msg-text td { border: 1px solid var(--line);
+       padding: 6px 10px; text-align: left; }
+  .composer { flex-direction: column; align-items: stretch; gap: 4px;
+       border-radius: 16px; padding: 10px 12px; }
+  #chat-input { width: 100%; padding: 6px 4px; max-height: 132px; }
+  .composer-controls { display: flex; align-items: center; gap: 8px;
+       flex-wrap: wrap; min-height: 44px; }
+  .composer-spacer { flex: 1; }
+  .chip-toggle { display: inline-flex; align-items: center; gap: 7px;
+       min-height: 42px; padding: 6px 12px; border: 1px solid var(--line);
+       border-radius: 99px; background: var(--elevated); cursor: pointer;
+       font-size: 13px; color: var(--dim); }
+  .chip-toggle:has(input:checked) { color: var(--accent-ink);
+       background: var(--accent); border-color: var(--accent);
+       font-weight: 600; }
+  .chip-toggle input { width: 16px; height: 16px; }
+  .card { border-radius: 16px; padding: 20px; }
+  .page { padding: 26px 24px 44px; }
+
+  /* Chats becomes a right drawer under desktop width. */
+  @media (max-width: 1199px) {
+    #chats-btn { display: grid; }
+    #chats-close-btn { display: grid; }
+    #chats-panel { position: fixed; top: 0; right: 0; bottom: 0;
+         width: min(85vw, 320px); flex-basis: auto; border-radius: 0;
+         border-right: none; transform: translateX(105%);
+         transition: transform .24s ease; box-shadow: var(--shadow);
+         padding-top: calc(16px + env(safe-area-inset-top)); }
+    .shell.chats-open #chats-panel { transform: translateX(0); }
+    .scrim { display: block; position: fixed; inset: 0; z-index: 35;
+         background: rgba(4,7,13,.6); opacity: 0; pointer-events: none;
+         transition: opacity .24s; }
+    .shell.chats-open .scrim, .shell.drawer-open .scrim {
+         opacity: 1; pointer-events: auto; }
+  }
+  /* Phone: sidebar left drawer, slim top bar, bottom-sheet menu. */
+  @media (max-width: 860px) {
+    .shell { gap: 0; padding: 0; }
+    #sidebar { width: min(85vw, 320px); flex-basis: min(85vw, 320px);
+         border-radius: 0; border-left: none;
+         padding-top: calc(16px + env(safe-area-inset-top)); }
+    .main-col { border: none; border-radius: 0; }
+    header.topbar { padding: 8px 10px;
+         padding-top: calc(8px + env(safe-area-inset-top)); gap: 8px; }
+    header.topbar .avatar { display: none; }
+    #status-model-name { display: none !important; }
+    .agent-name { font-size: 15px; }
+    .chat-wrap { padding: 0 12px; }
+    #chat-log { gap: 16px; padding-top: 14px; }
+    .msg { gap: 0; }
+    .msg.assistant .msg-body { padding: 10px 14px; }
+    .msg.user .msg-body { max-width: 88%; }
+    .msg-actions { opacity: 1; }
+    #suggested-prompts { display: grid; grid-template-columns: 1fr 1fr;
+         gap: 8px; }
+    #suggested-prompts .suggest { width: 100%; }
+    .empty-star { width: 68px; height: 68px; }
+    .chat-actions { position: fixed; left: 10px; right: 10px; top: auto;
+         bottom: calc(10px + env(safe-area-inset-bottom));
+         border-radius: 16px; padding: 10px; z-index: 70; }
+    .composer-zone { padding-bottom: calc(10px + env(safe-area-inset-bottom)); }
+    .composer-hint { display: none; }
+    .composer-controls { gap: 6px; }
+    .chip-toggle { padding: 6px 10px; }
+    #context-pill { order: 5; }
+    .page { padding: 16px 14px calc(36px + env(safe-area-inset-bottom)); }
+    .page button.primary { width: 100%; }
+    .card { padding: 16px; }
+    input, textarea, select { font-size: 16px; }
+    button, .chip-toggle, label.button-like { min-height: 42px; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    #chats-panel, #sidebar, .scrim { transition: none; }
+  }
 </style>
 </head>
 <body>
@@ -402,7 +556,7 @@
 <!-- Login: session arrives only as an HttpOnly cookie; no token in JS (M3). -->
 <main id="login-view" class="login-wrap" aria-label="Sign in to NOVA">
   <div class="login-brand">
-    <div class="avatar" aria-hidden="true">N</div>
+    <div class="avatar star-avatar login-star" aria-hidden="true"><svg class="icon" width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M12 2.5 14.6 9.4 21.5 12 14.6 14.6 12 21.5 9.4 14.6 2.5 12 9.4 9.4Z" fill="currentColor" stroke="none"/></svg></div>
     <h1>NOVA</h1>
     <p>Neural Operations &amp; Virtual Assistant</p>
   </div>
@@ -448,26 +602,24 @@
       <span><span class="wordmark">NOVA</span><br>
       <span class="tagline">autonomous assistant</span></span>
     </div>
-    <button id="new-chat-btn">＋&nbsp; New chat</button>
-    <label class="sr-only" for="conv-search">Search conversations</label>
-    <input id="conv-search" type="search" placeholder="Search chats…" style="margin-bottom:8px">
     <div class="sidebar-scroll">
-    <div class="side-label" id="conv-history-label">Recent conversations</div>
-    <div id="conv-history" role="list" aria-labelledby="conv-history-label"></div>
-    <div class="side-label">Workspace</div>
     <nav id="tabs" aria-label="Sections">
-        <button data-tab="chat" class="active"><span class="nav-icon" aria-hidden="true">✦</span>Chat</button>
-        <button data-tab="dash"><span class="nav-icon" aria-hidden="true">▦</span>Dashboard</button>
-        <button data-tab="memory"><span class="nav-icon" aria-hidden="true">◉</span>Memory</button>
-        <button data-tab="goals"><span class="nav-icon" aria-hidden="true">◎</span>Goals</button>
-        <button data-tab="proposals"><span class="nav-icon" aria-hidden="true">✧</span>Proposals</button>
-        <button data-tab="reminders"><span class="nav-icon" aria-hidden="true">◷</span>Reminders</button>
-        <button data-tab="activity"><span class="nav-icon" aria-hidden="true">≡</span>Activity</button>
-        <button data-tab="ops"><span class="nav-icon" aria-hidden="true">✓</span>Reviews</button>
-        <button data-tab="tools"><span class="nav-icon" aria-hidden="true">⚒</span>Extensions</button>
-        <button data-tab="files"><span class="nav-icon" aria-hidden="true">▤</span>Files</button>
-        <button data-tab="dev"><span class="nav-icon" aria-hidden="true">⌘</span>Dev</button>
-        <button data-tab="settings"><span class="nav-icon" aria-hidden="true">◐</span>Settings</button>
+        <div class="side-label nav-group">Talk</div>
+        <button data-tab="chat" class="active"><span class="nav-icon" aria-hidden="true"><svg class="icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M4 5.5A1.5 1.5 0 0 1 5.5 4h13A1.5 1.5 0 0 1 20 5.5v9a1.5 1.5 0 0 1-1.5 1.5H9l-5 4Z"/></svg></span>Chat</button>
+        <button data-tab="dash"><span class="nav-icon" aria-hidden="true"><svg class="icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><rect x="4" y="4" width="7" height="7" rx="1.5"/><rect x="13" y="4" width="7" height="7" rx="1.5"/><rect x="4" y="13" width="7" height="7" rx="1.5"/><rect x="13" y="13" width="7" height="7" rx="1.5"/></svg></span>Dashboard</button>
+        <div class="side-label nav-group">Mind</div>
+        <button data-tab="memory"><span class="nav-icon" aria-hidden="true"><svg class="icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="2.5"/></svg></span>Memory</button>
+        <button data-tab="goals"><span class="nav-icon" aria-hidden="true"><svg class="icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><circle cx="12" cy="12" r="1" fill="currentColor"/></svg></span>Goals</button>
+        <button data-tab="proposals"><span class="nav-icon" aria-hidden="true"><svg class="icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M12 2.5 14.6 9.4 21.5 12 14.6 14.6 12 21.5 9.4 14.6 2.5 12 9.4 9.4Z" fill="currentColor" stroke="none"/></svg></span>Proposals</button>
+        <button data-tab="reminders"><span class="nav-icon" aria-hidden="true"><svg class="icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3.5 2"/></svg></span>Reminders</button>
+        <div class="side-label nav-group">Work</div>
+        <button data-tab="files"><span class="nav-icon" aria-hidden="true"><svg class="icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M3.5 7A1.5 1.5 0 0 1 5 5.5h4l2 2.5h8A1.5 1.5 0 0 1 20.5 9.5v8A1.5 1.5 0 0 1 19 19H5a1.5 1.5 0 0 1-1.5-1.5Z"/></svg></span>Files</button>
+        <button data-tab="dev"><span class="nav-icon" aria-hidden="true"><svg class="icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="m8 8-4.5 4L8 16M16 8l4.5 4L16 16"/></svg></span>Dev</button>
+        <button data-tab="tools"><span class="nav-icon" aria-hidden="true"><svg class="icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M5 7h9M18 7h1M5 17h3M12 17h7"/><circle cx="16" cy="7" r="2"/><circle cx="10" cy="17" r="2"/></svg></span>Extensions</button>
+        <button data-tab="ops"><span class="nav-icon" aria-hidden="true"><svg class="icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="9"/><path d="m8.5 12.5 2.5 2.5 5-5.5"/></svg></span>Reviews</button>
+        <div class="side-label nav-group">System</div>
+        <button data-tab="activity"><span class="nav-icon" aria-hidden="true"><svg class="icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M8 6h12M8 12h12M8 18h12"/><circle cx="4" cy="6" r="1" fill="currentColor"/><circle cx="4" cy="12" r="1" fill="currentColor"/><circle cx="4" cy="18" r="1" fill="currentColor"/></svg></span>Activity</button>
+        <button data-tab="settings"><span class="nav-icon" aria-hidden="true"><svg class="icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="3"/><path d="M12 3v3M12 18v3M3 12h3M18 12h3M5.6 5.6l2.1 2.1M16.3 16.3l2.1 2.1M18.4 5.6l-2.1 2.1M7.7 16.3l-2.1 2.1"/></svg></span>Settings</button>
     </nav>
     </div>
     <div class="sidebar-foot">
@@ -483,22 +635,35 @@
 
   <div class="main-col">
     <header class="topbar">
-      <button id="menu-btn" class="ghost" aria-label="Open navigation" aria-controls="sidebar" aria-expanded="false">☰</button>
-      <button id="collapse-btn" class="ghost" aria-label="Toggle sidebar" aria-controls="sidebar" aria-expanded="true">☰</button>
-      <div class="avatar" aria-hidden="true">N</div>
+      <button id="menu-btn" class="ghost icon-only" aria-label="Open navigation" aria-controls="sidebar" aria-expanded="false"><svg class="icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
+      <button id="collapse-btn" class="ghost icon-only" aria-label="Toggle sidebar" aria-controls="sidebar" aria-expanded="true"><svg class="icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
+      <div class="avatar star-avatar" aria-hidden="true"><svg class="icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M12 2.5 14.6 9.4 21.5 12 14.6 14.6 12 21.5 9.4 14.6 2.5 12 9.4 9.4Z" fill="currentColor" stroke="none"/></svg></div>
       <div class="agent-id">
         <div class="agent-name">NOVA</div>
         <div id="agent-status" role="status" aria-live="polite" aria-atomic="true"><span class="dot off"></span>Connecting…</div>
       </div>
       <span class="spacer"></span>
       <span id="status-model-name" class="status-pill hidden"></span>
+      <button id="chats-btn" class="ghost icon-only" aria-label="Open chats" aria-controls="chats-panel" aria-expanded="false"><svg class="icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M4 5.5A1.5 1.5 0 0 1 5.5 4h13A1.5 1.5 0 0 1 20 5.5v9a1.5 1.5 0 0 1-1.5 1.5H9l-5 4Z"/><path d="M8 9h8M8 12.5h5"/></svg></button>
+      <div class="chat-menu-wrap">
+        <button id="overflow-btn" class="ghost icon-only" aria-label="Conversation menu" aria-haspopup="menu" aria-controls="chat-actions" aria-expanded="false"><svg class="icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><circle cx="12" cy="5" r="1.4" fill="currentColor"/><circle cx="12" cy="12" r="1.4" fill="currentColor"/><circle cx="12" cy="19" r="1.4" fill="currentColor"/></svg></button>
+        <div class="chat-actions" id="chat-actions" hidden role="menu" aria-label="Conversation actions">
+          <button class="ghost" id="regen-btn" role="menuitem">Regenerate</button>
+          <button class="ghost" id="fork-btn" role="menuitem">Fork chat</button>
+          <button class="ghost" id="rename-btn" role="menuitem">Rename</button>
+          <button class="ghost" id="export-md-btn" role="menuitem">Export .md</button>
+          <button class="ghost" id="export-json-btn" role="menuitem">Export .json</button>
+          <label><input type="checkbox" id="export-redact"> Redact PII on export</label>
+        </div>
+      </div>
     </header>
     <main id="main-scroll" tabindex="-1" aria-label="NOVA workspace">
     <section id="tab-chat" aria-label="Chat with NOVA">
       <div class="chat-wrap">
         <div id="chat-log" role="log" aria-live="polite" aria-relevant="additions" aria-atomic="false" aria-label="Conversation">
           <div id="chat-empty">
-            <div class="avatar" aria-hidden="true">N</div>
+            <div class="empty-star" aria-hidden="true"><svg class="icon" width="64" height="64" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M12 2.5 14.6 9.4 21.5 12 14.6 14.6 12 21.5 9.4 14.6 2.5 12 9.4 9.4Z" fill="currentColor" stroke="none"/></svg></div>
+            <p class="empty-greeting" id="empty-greeting">Hello</p>
             <h2>How can I help?</h2>
             <p class="muted">Ask a question, think something through, or
               describe a task. Goals and coding jobs execute from their
@@ -511,7 +676,7 @@
             </div>
           </div>
         </div>
-        <button id="scroll-bottom-btn" class="hidden" aria-label="Scroll to latest message">↓ Latest</button>
+        <button id="scroll-bottom-btn" class="hidden" aria-label="Scroll to latest message"><svg class="icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M12 5v14M6 13l6 6 6-6"/></svg><span>Latest</span></button>
         <details class="activity-panel hidden" id="activity-panel">
           <summary id="activity-panel-summary">Agent activity</summary>
           <div id="activity-panel-body" style="margin-top:10px"></div>
@@ -520,29 +685,17 @@
           <div class="composer">
             <label class="sr-only" for="chat-input">Message NOVA</label>
             <textarea id="chat-input" rows="1" placeholder="Message NOVA…" aria-describedby="composer-keys" enterkeyhint="send" autocomplete="off"></textarea>
-            <button class="icon-btn ghost" id="mic-btn" title="Voice input"
-                    aria-label="Voice input" aria-pressed="false">&#127908;</button>
-            <button class="icon-btn hidden" id="stop-btn" title="Stop waiting for this reply (the server may still finish and save it)"
-                    aria-label="Stop waiting for reply">■</button>
-            <button class="icon-btn" id="send-btn" title="Send message"
-                    aria-label="Send message" aria-keyshortcuts="Enter">↑</button>
+            <div class="composer-controls">
+              <label class="chip-toggle"><input type="checkbox" id="incognito-toggle"><span>Incognito</span></label>
+              <label class="chip-toggle"><input type="checkbox" id="speak-replies"><span>Speak replies</span></label>
+              <span id="context-pill" class="status-pill" title="Messages in model context window"></span>
+              <span class="composer-spacer"></span>
+              <button class="icon-btn ghost" id="mic-btn" title="Voice input" aria-label="Voice input" aria-pressed="false"><svg class="icon" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3"/></svg></button>
+              <button class="icon-btn hidden" id="stop-btn" title="Stop waiting for this reply (the server may still finish and save it)" aria-label="Stop waiting for reply"><svg class="icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><rect x="7" y="7" width="10" height="10" rx="2" fill="currentColor" stroke="none"/></svg></button>
+              <button class="icon-btn" id="send-btn" title="Send message" aria-label="Send message" aria-keyshortcuts="Enter"><svg class="icon" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M12 19V5M6 11l6-6 6 6"/></svg></button>
+            </div>
           </div>
-          <div class="composer-hint">
-            <span class="keys" id="composer-keys">Enter to send · Shift+Enter new line · / focus · Ctrl/⌘+K new chat</span>
-            <label><input type="checkbox" id="speak-replies">
-              Speak replies aloud</label>
-            <label><input type="checkbox" id="incognito-toggle">
-              Incognito (not saved)</label>
-            <span id="context-pill" class="status-pill" title="Messages in model context window"></span>
-          </div>
-        </div>
-        <div class="chat-actions" aria-label="Conversation actions">
-          <button class="ghost" id="regen-btn">↻ Regenerate</button>
-          <button class="ghost" id="fork-btn">⑂ Fork</button>
-          <button class="ghost" id="rename-btn">Rename</button>
-          <button class="ghost" id="export-md-btn">Export .md</button>
-          <button class="ghost" id="export-json-btn">.json</button>
-          <label><input type="checkbox" id="export-redact"> Redact PII</label>
+          <div class="composer-hint"><span class="keys" id="composer-keys">Enter to send · Shift+Enter new line · / focus · Ctrl/⌘+K new chat</span></div>
         </div>
       </div>
     </section>
@@ -883,6 +1036,17 @@
     </section>
     </main>
   </div>
+  <aside id="chats-panel" aria-label="Chats">
+    <div class="chats-head"><h2>Chats</h2>
+      <button id="chats-close-btn" class="ghost icon-only" aria-label="Close chats"><svg class="icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M6 6l12 12M18 6L6 18"/></svg></button></div>
+    <button id="new-chat-btn"><svg class="icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M12 5v14M5 12h14"/></svg><span>New chat</span></button>
+    <label class="sr-only" for="conv-search">Search conversations</label>
+    <input id="conv-search" type="search" placeholder="Search chats…">
+    <div class="chats-scroll">
+      <div class="side-label" id="conv-history-label">Recent conversations</div>
+      <div id="conv-history" role="list" aria-labelledby="conv-history-label"></div>
+    </div>
+  </aside>
  </div>
 </div>
 
@@ -980,6 +1144,55 @@ async function withLoading(btn, fn) {
   try { return await fn(); }
   finally { if (btn) { btn.disabled = false;
     btn.classList.remove("is-loading"); btn.removeAttribute("aria-busy"); } }
+}
+
+/* Consistent inline SVG line icons, built with createElementNS. */
+const ICON_PATHS = {
+  star: "M12 2.5 14.6 9.4 21.5 12 14.6 14.6 12 21.5 9.4 14.6 2.5 12 9.4 9.4Z",
+  copy: "M9 9h10v11H9z M5 15H4V4h11v1",
+  pin: "M9 4h6l-1 7 3 3v2H7v-2l3-3z M12 16v5",
+  good: "M7 11v9H4v-9z M7 11l4-7c1.5 0 2.5 1 2.5 2.5L13 10h6.5a1.5 1.5 0 0 1 1.5 1.8l-1 6A2 2 0 0 1 18 19.5H7",
+  bad: "M17 13V4h3v9z M17 13l-4 7c-1.5 0-2.5-1-2.5-2.5L11 14H4.5A1.5 1.5 0 0 1 3 12.2l1-6A2 2 0 0 1 6 4.5h11",
+};
+function svgIcon(name, size) {
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("class", "icon");
+  svg.setAttribute("width", String(size || 18));
+  svg.setAttribute("height", String(size || 18));
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("fill", name === "star" ? "currentColor" : "none");
+  svg.setAttribute("stroke", "currentColor");
+  svg.setAttribute("stroke-width", "1.8");
+  svg.setAttribute("stroke-linecap", "round");
+  svg.setAttribute("stroke-linejoin", "round");
+  svg.setAttribute("aria-hidden", "true");
+  svg.setAttribute("focusable", "false");
+  const path = document.createElementNS(ns, "path");
+  path.setAttribute("d", ICON_PATHS[name] || ICON_PATHS.star);
+  if (name === "star") path.setAttribute("stroke", "none");
+  svg.appendChild(path);
+  return svg;
+}
+function starAvatar() {
+  const avatar = el("div", "avatar");
+  avatar.setAttribute("aria-hidden", "true");
+  avatar.appendChild(svgIcon("star", 16));
+  return avatar;
+}
+function syncEmptyState() {
+  const empty = $("chat-empty");
+  const wrap = document.querySelector(".chat-wrap");
+  if (!empty || !wrap) return;
+  wrap.classList.toggle("chat-is-empty",
+                        !empty.classList.contains("hidden"));
+}
+function setGreeting() {
+  const g = $("empty-greeting");
+  if (!g) return;
+  const hour = new Date().getHours();
+  g.textContent = hour < 5 ? "Up late" : hour < 12 ? "Good morning" :
+    hour < 18 ? "Good afternoon" : "Good evening";
 }
 function trapTab(container, e) {
   const focusables = container.querySelectorAll(
@@ -1202,8 +1415,8 @@ async function restoreConversation() {
     if (!convId) return;
     const msgs = await api("/api/conversations/" + encodeURIComponent(convId) + "/messages?limit=200");
     if (!Array.isArray(msgs) || !msgs.length) return;
-    const log = $("chat-log"); clear(log);
-    const empty = $("chat-empty");
+    const log = $("chat-log");
+    const empty = $("chat-empty"); clear(log);
     if (empty) log.appendChild(empty);
     const frag = document.createDocumentFragment();
     for (const m of msgs) {
@@ -2715,13 +2928,12 @@ function renderMessage(role, text, createdAt, opts, parent) {
   const log = $("chat-log");
   const empty = $("chat-empty");
   if (empty) empty.classList.add("hidden");
+  syncEmptyState();
   const wrap = el("article", "msg " + role);
   const body = el("div", "msg-body");
   const head = el("div", "msg-head");
   if (role !== "user") {
-    const avatar = el("div", "avatar", "N");
-    avatar.setAttribute("aria-hidden", "true");
-    wrap.appendChild(avatar);
+    wrap.appendChild(starAvatar());
     head.appendChild(el("span", "msg-name", "NOVA"));
     head.appendChild(el("span", "msg-time", "AI-generated"));
   } else {
@@ -2741,11 +2953,13 @@ function renderMessage(role, text, createdAt, opts, parent) {
   }
   body.appendChild(content);
   const actions = el("div", "msg-actions");
-  const copy = button("Copy", () => copyText(text));
+  const copy = button("", () => copyText(text));
+  copy.appendChild(svgIcon("copy"));
+  copy.title = "Copy";
   copy.setAttribute("aria-label", "Copy message");
   actions.appendChild(copy);
   if (opts.id) {
-    const pin = button(opts.pinned ? "Unpin" : "Pin", async () => {
+    const pin = button("", async () => {
       try {
         await api("/api/messages/" + opts.id + "/pin", "POST",
                   { pinned: !opts.pinned });
@@ -2753,10 +2967,14 @@ function renderMessage(role, text, createdAt, opts, parent) {
         if (convId) openConversation(convId);
       } catch (e) { reportError(e); }
     });
+    pin.appendChild(svgIcon("pin"));
+    pin.title = opts.pinned ? "Unpin" : "Pin";
+    pin.setAttribute("aria-label", opts.pinned ? "Unpin message" : "Pin message");
+    if (opts.pinned) pin.classList.add("active");
     actions.appendChild(pin);
     if (role !== "user") {
       [1, -1].forEach((rating) => {
-        const b = button(rating > 0 ? "👍" : "👎", async () => {
+        const b = button("", async () => {
           const note = null;
           try {
             await api("/api/messages/" + opts.id + "/feedback", "POST",
@@ -2764,6 +2982,8 @@ function renderMessage(role, text, createdAt, opts, parent) {
             toast("Feedback saved");
           } catch (e) { reportError(e); }
         });
+        b.appendChild(svgIcon(rating > 0 ? "good" : "bad"));
+        b.title = rating > 0 ? "Good response" : "Bad response";
         b.setAttribute("aria-label",
           rating > 0 ? "Good response" : "Bad response");
         if (opts.feedback === rating) b.classList.add("active");
@@ -2785,8 +3005,7 @@ function showTyping() {
   const log = $("chat-log");
   typingNode = el("div", "msg assistant");
   typingNode.setAttribute("aria-label", "NOVA is thinking");
-  const avatar = el("div", "avatar", "N");
-  avatar.setAttribute("aria-hidden", "true");
+  const avatar = starAvatar();
   const body = el("div", "msg-body");
   const dots = el("div", "typing");
   dots.setAttribute("aria-hidden", "true");
@@ -2865,8 +3084,8 @@ async function openConversation(id) {
       "/messages?limit=200");
     convId = id;
     const log = $("chat-log");
-    clear(log);
     const empty = $("chat-empty");
+    clear(log);
     if (empty) log.appendChild(empty);
     const frag = document.createDocumentFragment();
     (msgs || []).forEach((m) =>
@@ -2876,6 +3095,7 @@ async function openConversation(id) {
                       feedback: m.feedback_rating }, frag));
     log.appendChild(frag);
     if (empty) empty.classList.toggle("hidden", !!(msgs && msgs.length));
+    syncEmptyState();
     switchTab("chat");
     restoreDraftAndScroll();
     api("/api/conversations/" + encodeURIComponent(id) + "/context")
@@ -2889,9 +3109,11 @@ function newChat() {
   convId = null;
   incognitoHistory = [];
   const log = $("chat-log");
-  clear(log);
   const empty = $("chat-empty");
+  clear(log);
   if (empty) { log.appendChild(empty); empty.classList.remove("hidden"); }
+  setGreeting();
+  syncEmptyState();
   switchTab("chat");
   loadConvHistory();
   restoreDraftAndScroll();
@@ -2927,9 +3149,13 @@ function switchTab(name) {
     s.classList.toggle("hidden", s.id !== "tab-" + name));
   const shell = document.querySelector(".shell");
   const wasDrawer = shell.classList.contains("drawer-open");
-  shell.classList.remove("drawer-open");
-  $("menu-btn").setAttribute("aria-expanded", "false");
+  closeDrawers(false);
   if (wasDrawer) $("menu-btn").focus();
+  const panel = $("chats-panel");
+  if (panel) panel.classList.toggle("hidden-panel", name !== "chat");
+  const overflow = $("overflow-btn");
+  if (overflow) overflow.classList.toggle("hidden", name !== "chat");
+  closeChatMenu(false);
   document.title = name === "chat" ? "NOVA" :
     "NOVA — " + name.charAt(0).toUpperCase() + name.slice(1);
   if (tabLoaders[name] && !tabsLoaded[name]) {
@@ -3121,7 +3347,7 @@ let chatAbort = null;
 function autoExpand() {
   const input = $("chat-input");
   input.style.height = "auto";
-  input.style.height = Math.min(180, input.scrollHeight) + "px";
+  input.style.height = Math.min(132, input.scrollHeight) + "px";
 }
 function setComposerBusy(busy) {
   agentBusy = busy;
@@ -3147,18 +3373,88 @@ async function loadObservability() {
 }
 
 /* ---- Sidebar / MobileNavigation wiring ---- */
+
+/* ---- Drawers + conversation menu (one drawer at a time) ---- */
+let drawerHistoryPushed = false;
+let drawerReturnFocus = null;
+function anyDrawerOpen() {
+  const shell = document.querySelector(".shell");
+  return shell.classList.contains("drawer-open") ||
+         shell.classList.contains("chats-open");
+}
+function closeDrawers(restoreFocus) {
+  const shell = document.querySelector(".shell");
+  const wasOpen = anyDrawerOpen();
+  shell.classList.remove("drawer-open", "chats-open");
+  $("menu-btn").setAttribute("aria-expanded", "false");
+  const chatsBtn = $("chats-btn");
+  if (chatsBtn) chatsBtn.setAttribute("aria-expanded", "false");
+  if (wasOpen && drawerHistoryPushed) {
+    drawerHistoryPushed = false;
+    history.back();
+  }
+  if (wasOpen && restoreFocus && drawerReturnFocus) {
+    drawerReturnFocus.focus();
+  }
+  drawerReturnFocus = null;
+}
+function openDrawer(kind) {
+  const shell = document.querySelector(".shell");
+  const cls = kind === "chats" ? "chats-open" : "drawer-open";
+  if (shell.classList.contains(cls)) { closeDrawers(true); return; }
+  shell.classList.remove("drawer-open", "chats-open");
+  shell.classList.add(cls);
+  drawerReturnFocus = kind === "chats" ? $("chats-btn") : $("menu-btn");
+  $("menu-btn").setAttribute("aria-expanded",
+                             String(kind === "nav"));
+  $("chats-btn").setAttribute("aria-expanded",
+                              String(kind === "chats"));
+  if (!drawerHistoryPushed) {
+    history.pushState({ novaDrawer: kind }, "");
+    drawerHistoryPushed = true;
+  }
+  const target = kind === "chats" ? $("new-chat-btn")
+                                  : document.querySelector("#tabs button.active");
+  if (target) target.focus();
+}
+function closeChatMenu(restoreFocus) {
+  const menu = $("chat-actions");
+  if (!menu || menu.hidden) return;
+  menu.hidden = true;
+  $("overflow-btn").setAttribute("aria-expanded", "false");
+  if (restoreFocus) $("overflow-btn").focus();
+}
+function toggleChatMenu() {
+  const menu = $("chat-actions");
+  const opening = menu.hidden;
+  menu.hidden = !opening;
+  $("overflow-btn").setAttribute("aria-expanded", String(opening));
+  if (opening) {
+    const first = menu.querySelector("button");
+    if (first) first.focus();
+  }
+}
+window.addEventListener("popstate", () => {
+  if (!anyDrawerOpen()) return;
+  drawerHistoryPushed = false;
+  closeDrawers(true);
+});
 function wireRedesign() {
   const shell = document.querySelector(".shell");
-  $("menu-btn").addEventListener("click", () => {
-    const open = shell.classList.toggle("drawer-open");
-    $("menu-btn").setAttribute("aria-expanded", String(open));
-    if (open) $("new-chat-btn").focus();
+  $("menu-btn").addEventListener("click", () => openDrawer("nav"));
+  $("chats-btn").addEventListener("click", () => openDrawer("chats"));
+  $("chats-close-btn").addEventListener("click",
+                                         () => closeDrawers(true));
+  $("overflow-btn").addEventListener("click", toggleChatMenu);
+  document.addEventListener("click", (e) => {
+    const menu = $("chat-actions");
+    if (!menu.hidden &&
+        !e.target.closest(".chat-menu-wrap")) closeChatMenu(false);
   });
-  $("scrim").addEventListener("click", () => {
-    shell.classList.remove("drawer-open");
-    $("menu-btn").setAttribute("aria-expanded", "false");
-    $("menu-btn").focus();
+  $("chat-actions").addEventListener("click", (e) => {
+    if (e.target.closest("button")) closeChatMenu(false);
   });
+  $("scrim").addEventListener("click", () => closeDrawers(true));
   $("collapse-btn").addEventListener("click", () => {
     const collapsed = shell.classList.toggle("collapsed");
     $("collapse-btn").setAttribute("aria-expanded", String(!collapsed));
@@ -3247,17 +3543,23 @@ function wireRedesign() {
     const stepupOpen = !$("stepup-overlay").classList.contains("hidden");
     if (e.key === "Escape") {
       if (stepupOpen) { cancelStepup(); return; }
-      if (shell.classList.contains("drawer-open")) {
-        shell.classList.remove("drawer-open");
-        $("menu-btn").setAttribute("aria-expanded", "false");
-        $("menu-btn").focus();
+      if (!$("chat-actions").hidden) {
+        closeChatMenu(true); return;
       }
+      if (anyDrawerOpen()) closeDrawers(true);
       return;
     }
     if (e.key === "Tab" && stepupOpen) { trapTab($("stepup-overlay"), e); return; }
     if (e.key === "Tab" && shell.classList.contains("drawer-open") &&
         window.matchMedia("(max-width: 860px)").matches) {
       trapTab($("sidebar"), e); return;
+    }
+    if (e.key === "Tab" && shell.classList.contains("chats-open") &&
+        window.matchMedia("(max-width: 1199px)").matches) {
+      trapTab($("chats-panel"), e); return;
+    }
+    if (e.key === "Tab" && !$("chat-actions").hidden) {
+      trapTab($("chat-actions"), e); return;
     }
     const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(
       document.activeElement && document.activeElement.tagName || "");
@@ -3269,6 +3571,8 @@ function wireRedesign() {
     }
   });
 }
+setGreeting();
+syncEmptyState();
 wireRedesign();
 
 /* Resume an existing cookie session if one is still valid. */
@@ -3350,7 +3654,7 @@ async function loadFileTree(pid) {
     const depth = entry.path.split("/").length - 1;
     const row = el("div", "row");
     row.style.paddingLeft = (depth * 18) + "px";
-    row.appendChild(el("span", "", (entry.kind === "directory" ? "▸ " : "") + entry.name));
+    row.appendChild(el("span", "", (entry.kind === "directory" ? "Folder · " : "") + entry.name));
     if (entry.kind === "file") {
       row.appendChild(el("span", "muted", fmtBytes(entry.size_bytes)));
       const prev = el("button", "", "Preview");
