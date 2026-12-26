@@ -107,14 +107,21 @@
   .side-label { font-size: 11px; font-weight: 600; letter-spacing: 1.2px;
                 text-transform: uppercase; color: var(--dim);
                 padding: 10px 8px 6px; }
-  #conv-history { overflow-y: auto; max-height: 30vh; margin-bottom: 6px; }
+  .sidebar-scroll { flex: 1; min-height: 0; overflow-y: auto;
+                    scrollbar-width: thin;
+                    scrollbar-color: var(--line) transparent; }
+  .sidebar-scroll::-webkit-scrollbar { width: 4px; }
+  .sidebar-scroll::-webkit-scrollbar-thumb { background: var(--line);
+                    border-radius: 99px; }
+  .sidebar-scroll::-webkit-scrollbar-track { background: transparent; }
+  #conv-history { margin-bottom: 6px; }
   .conv-item { display: block; width: 100%; text-align: left; border: none;
                background: transparent; color: var(--dim); padding: 8px 10px;
                border-radius: 8px; font-size: 13.5px; min-height: 42px;
                white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .conv-item:hover { background: var(--elevated); color: var(--text); }
   .conv-item.active { background: var(--elevated); color: var(--text); }
-  nav#tabs { display: flex; flex-direction: column; gap: 2px; overflow-y: auto; }
+  nav#tabs { display: flex; flex-direction: column; gap: 2px; }
   nav#tabs button { display: flex; align-items: center; gap: 10px; border: none;
                     background: transparent; color: var(--dim); text-align: left;
                     padding: 9px 10px; border-radius: 8px; font-size: 14px;
@@ -124,7 +131,7 @@
                            font-weight: 600; }
   nav#tabs .nav-icon { width: 18px; text-align: center; flex: 0 0 18px;
                        font-size: 14px; }
-  .sidebar-foot { margin-top: auto; padding-top: 12px;
+  .sidebar-foot { flex: 0 0 auto; padding-top: 12px;
                   border-top: 1px solid var(--line); display: flex;
                   flex-direction: column; gap: 8px; }
   .status-row { display: flex; flex-wrap: wrap; gap: 6px; padding: 0 4px; }
@@ -200,6 +207,7 @@
   /* ---------- chat ---------- */
   #tab-chat { height: 100%; }
   .chat-wrap { height: 100%; display: flex; flex-direction: column;
+               position: relative;
                max-width: 820px; margin: 0 auto; padding: 0 20px;
                width: 100%; }
   #chat-log { flex: 1; overflow-y: auto; overflow-x: hidden; padding: 24px 2px 12px;
@@ -255,8 +263,11 @@
   #chat-empty .avatar { width: 56px; height: 56px; flex-basis: 56px;
        font-size: 24px; margin: 0 auto 14px; }
   #chat-empty h2 { margin: 0 0 6px; font-size: 22px; }
-  #scroll-bottom-btn { position: sticky; bottom: 8px; align-self: center;
-       border-radius: 99px; box-shadow: var(--shadow); z-index: 3; }
+  #scroll-bottom-btn { position: absolute; left: 50%;
+       transform: translateX(-50%); bottom: 150px;
+       border-radius: 99px; box-shadow: var(--shadow); z-index: 3;
+       min-height: 36px; padding: 4px 14px; font-size: 13px;
+       background: var(--elevated); }
   details.activity-panel { border: 1px solid var(--line); border-radius: var(--radius);
        background: var(--surface); margin: 0 0 10px; padding: 10px 16px; }
   details.activity-panel summary { cursor: pointer; font-weight: 600;
@@ -282,7 +293,18 @@
   .composer-hint { display: flex; justify-content: space-between; gap: 12px;
        padding: 7px 6px 0; font-size: 12px; color: var(--dim); flex-wrap: wrap; }
   .composer-hint label { display: flex; gap: 6px; align-items: center;
+       cursor: pointer; min-height: 36px; }
+  .chat-actions { display: flex; flex-wrap: wrap; gap: 6px;
+       align-items: center; padding: 0 2px calc(10px + env(safe-area-inset-bottom)); }
+  .chat-actions button { min-height: 38px; padding: 5px 12px;
+       font-size: 13px; border-radius: 99px; flex: 0 0 auto; }
+  .chat-actions label { display: flex; gap: 6px; align-items: center;
+       font-size: 12.5px; color: var(--dim); min-height: 38px;
        cursor: pointer; }
+  .chat-actions input[type="checkbox"] { width: auto; }
+  #context-pill:empty { display: none; }
+  .ext-form { display: flex; flex-direction: column; gap: 8px; }
+  .ext-form .row { flex-wrap: wrap; }
   .composer-hint input[type="checkbox"] { width: auto; }
 
   /* login + dialog + toast */
@@ -347,10 +369,25 @@
     .msg .avatar { display: none; }
     .msg.user .msg-body { max-width: 92%; }
     .row { flex-direction: column; align-items: stretch; }
+    .chat-actions { flex-direction: row; }
+    #sidebar { width: min(84vw, 300px); flex-basis: min(84vw, 300px); }
+    .composer-hint { justify-content: flex-start; gap: 4px 14px; }
+    #scroll-bottom-btn { bottom: 168px; }
     .composer-hint .keys { display: none; }
     button { min-height: 42px; }
     input, textarea, select { font-size: 16px; } /* prevent iOS zoom */
     #chat-input { font-size: 16px; }
+  }
+  /* Desktop layout preserved exactly (Kai screenshot approved):
+     mobile adaptations above apply only under the 860px breakpoint. */
+  @media (min-width: 861px) {
+    .chat-actions { padding: 6px 2px 14px; }
+    .chat-actions button { min-height: 42px; padding: 8px 14px;
+                           font-size: 14px; border-radius: var(--radius-sm); }
+    #scroll-bottom-btn { position: sticky; left: auto; transform: none;
+                         bottom: 8px; align-self: center;
+                         min-height: 42px; padding: 8px 14px; font-size: 14px; }
+    .composer-hint label { min-height: 0; }
   }
   @media (prefers-reduced-motion: reduce) {
     *, *::before, *::after { animation-duration: .01ms !important;
@@ -414,6 +451,7 @@
     <button id="new-chat-btn">＋&nbsp; New chat</button>
     <label class="sr-only" for="conv-search">Search conversations</label>
     <input id="conv-search" type="search" placeholder="Search chats…" style="margin-bottom:8px">
+    <div class="sidebar-scroll">
     <div class="side-label" id="conv-history-label">Recent conversations</div>
     <div id="conv-history" role="list" aria-labelledby="conv-history-label"></div>
     <div class="side-label">Workspace</div>
@@ -426,11 +464,12 @@
         <button data-tab="reminders"><span class="nav-icon" aria-hidden="true">◷</span>Reminders</button>
         <button data-tab="activity"><span class="nav-icon" aria-hidden="true">≡</span>Activity</button>
         <button data-tab="ops"><span class="nav-icon" aria-hidden="true">✓</span>Reviews</button>
-        <button data-tab="tools"><span class="nav-icon" aria-hidden="true">⚒</span>Tools</button>
+        <button data-tab="tools"><span class="nav-icon" aria-hidden="true">⚒</span>Extensions</button>
         <button data-tab="files"><span class="nav-icon" aria-hidden="true">▤</span>Files</button>
         <button data-tab="dev"><span class="nav-icon" aria-hidden="true">⌘</span>Dev</button>
         <button data-tab="settings"><span class="nav-icon" aria-hidden="true">◐</span>Settings</button>
     </nav>
+    </div>
     <div class="sidebar-foot">
       <div class="status-row">
         <span id="status-autonomy" class="status-pill"></span>
@@ -473,7 +512,7 @@
           </div>
         </div>
         <button id="scroll-bottom-btn" class="hidden" aria-label="Scroll to latest message">↓ Latest</button>
-        <details class="activity-panel" id="activity-panel">
+        <details class="activity-panel hidden" id="activity-panel">
           <summary id="activity-panel-summary">Agent activity</summary>
           <div id="activity-panel-body" style="margin-top:10px"></div>
         </details>
@@ -497,13 +536,13 @@
             <span id="context-pill" class="status-pill" title="Messages in model context window"></span>
           </div>
         </div>
-        <div class="row" style="flex-wrap:wrap;margin-top:6px">
+        <div class="chat-actions" aria-label="Conversation actions">
           <button class="ghost" id="regen-btn">↻ Regenerate</button>
-          <button class="ghost" id="fork-btn">⑂ Fork chat</button>
+          <button class="ghost" id="fork-btn">⑂ Fork</button>
           <button class="ghost" id="rename-btn">Rename</button>
           <button class="ghost" id="export-md-btn">Export .md</button>
-          <button class="ghost" id="export-json-btn">Export .json</button>
-          <label class="muted"><input type="checkbox" id="export-redact"> Redact PII on export</label>
+          <button class="ghost" id="export-json-btn">.json</button>
+          <label><input type="checkbox" id="export-redact"> Redact PII</label>
         </div>
       </div>
     </section>
@@ -645,12 +684,60 @@
       </div>
     </section>
 
-    <section id="tab-tools" class="hidden page" aria-label="Tools">
-      <h2>Tools</h2><p class="lede">Tool permissions and risk classes.</p>
-      <div class="card"><h3>Tool permissions</h3>
-        <p class="muted">Changing tool permissions is a sensitive action and asks for
-          fresh re-authentication.</p>
+    <section id="tab-tools" class="hidden page" aria-label="Extensions: tools, skills and MCP servers">
+      <h2>Extensions</h2><p class="lede">Tools NOVA can call, skills that shape
+        how she works, and MCP servers. Everything here is off until you
+        enable it; sensitive actions ask for confirmation.</p>
+      <div class="card"><h3>Tools</h3>
+        <p class="muted">Built-in, custom and MCP tools with risk classes.
+          Toggling permission is a sensitive action.</p>
         <div id="tools-list"></div></div>
+      <div class="card"><h3>Add a custom tool</h3>
+        <p class="muted">Declarative only — no arbitrary code by default.
+          <b>Template</b> renders text (low risk). <b>Webhook</b> POSTs JSON
+          to a fixed https URL you choose (sensitive, approval each run).
+          <b>Command</b> runs a fixed argv you declare, no shell (sensitive,
+          approval each run). New tools start disabled.</p>
+        <div class="ext-form">
+          <input id="ext-tool-name" aria-label="Tool name" placeholder="name, e.g. greet">
+          <input id="ext-tool-desc" aria-label="Tool description" placeholder="description for NOVA">
+          <select id="ext-tool-type" aria-label="Tool type">
+            <option value="template">Template (text)</option>
+            <option value="webhook">Webhook (https POST)</option>
+            <option value="command">Command (fixed argv)</option>
+          </select>
+          <textarea id="ext-tool-body" rows="3" aria-label="Template, URL, or argv JSON"
+            placeholder="Template: Hello {name}!  ·  Webhook: https://example.com/hook  ·  Command: [&quot;python3&quot;,&quot;-c&quot;,&quot;...&quot;] as JSON array"></textarea>
+          <textarea id="ext-tool-schema" rows="2" aria-label="Input schema JSON (optional)"
+            placeholder='Input schema JSON (optional), e.g. {"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}'></textarea>
+          <button class="primary" id="ext-tool-add">Add tool (starts disabled)</button>
+        </div>
+        <div id="custom-tools-list" style="margin-top:10px"></div></div>
+      <div class="card"><h3>Skills</h3>
+        <p class="muted">Instruction packs applied to chat while enabled.
+          Skills shape behaviour; they cannot grant permissions.</p>
+        <div class="ext-form">
+          <input id="ext-skill-name" aria-label="Skill name" placeholder="skill name, e.g. Code reviewer">
+          <input id="ext-skill-desc" aria-label="Skill description" placeholder="short description">
+          <textarea id="ext-skill-instructions" rows="3" aria-label="Skill instructions"
+            placeholder="Instructions NOVA should follow while this skill is enabled"></textarea>
+          <button class="primary" id="ext-skill-add">Add skill (starts disabled)</button>
+        </div>
+        <div id="skills-list" style="margin-top:10px"></div></div>
+      <div class="card"><h3>MCP servers</h3>
+        <p class="muted">Adding a server only saves config — nothing runs
+          until you press Test or Enable. Environment values are never
+          shown; list variable <i>names</i> and NOVA passes them from her
+          own environment when connecting. MCP tools start denied and
+          sensitive.</p>
+        <div class="ext-form">
+          <input id="ext-mcp-name" aria-label="Server name" placeholder="server name, e.g. filesystem">
+          <input id="ext-mcp-command" aria-label="Server command" placeholder="command, e.g. npx or python3">
+          <input id="ext-mcp-args" aria-label="Server arguments" placeholder="args, space-separated (quote with &quot; if needed)">
+          <input id="ext-mcp-env" aria-label="Environment variable names" placeholder="env var names, comma-separated (values never entered here)">
+          <button class="primary" id="ext-mcp-add">Add server (does not run it)</button>
+        </div>
+        <div id="mcp-servers-list" style="margin-top:10px"></div></div>
     </section>
 
     <section id="tab-files" class="hidden page" aria-label="Files and projects">
@@ -1057,9 +1144,10 @@ function showApp() {
   $("app-view").classList.remove("hidden");
   /* Lazy sections: load a tab's data on first visit (switchTab), not
      15 endpoints up front — faster first paint on phones. */
-  loadHealth();
-  loadConvHistory();
   setAgentStatus("busy", "Connecting…");
+  loadHealth();
+  if (!healthTimer) healthTimer = setInterval(loadHealth, 20000);
+  loadConvHistory();
   restoreConversation();
   connectEvents();
 }
@@ -1069,9 +1157,20 @@ document.querySelectorAll("#tabs button").forEach((btn) => {
 });
 
 /* ---- health & status ---- */
+let healthTimer = null;
 async function loadHealth() {
-  const h = await api("/api/health");
-  if (!h.initialized) return;
+  let h;
+  try { h = await api("/api/health"); }
+  catch (e) {
+    if (!agentBusy) setAgentStatus("error", "Connection problem — retrying");
+    return;
+  }
+  if (!h.initialized) {
+    /* Server up but no session detail yet: resolve status anyway
+       instead of sitting on "Connecting…" forever (mobile bug). */
+    if (!agentBusy) setAgentStatus("ready", "Ready");
+    return;
+  }
   $("status-autonomy").textContent = "Autonomy L" + h.autonomy_level;
   $("status-model").textContent = h.model_configured ? "Model ready" : "No API key";
   $("status-model").style.color = h.model_configured ? "var(--ok)" : "var(--warn)";
@@ -1700,12 +1799,22 @@ async function resolveOp(id, resolution) {
   } catch (e) { reportError(e); }
 }
 
-/* ---- tools (names rendered as text, never interpolated into handlers, M4) ---- */
-async function loadTools() {
-  skeletonInto($("tools-list"), "Loading tools…");
-  const rows = await api("/api/tools");
+/* ---- extensions: tools, custom tools, skills, MCP servers ---- */
+async function loadTools() { return loadExtensions(); }
+async function loadExtensions() {
+  skeletonInto($("tools-list"), "Loading extensions…");
+  let data;
+  try { data = await api("/api/extensions"); }
+  catch (e) { reportError(e); return; }
+  renderToolRows(data.tools || []);
+  renderCustomTools(data.custom_tools || []);
+  renderSkills(data.skills || []);
+  renderMcpServers(data.mcp_servers || []);
+}
+function renderToolRows(rows) {
   const root = $("tools-list");
   clear(root);
+  if (!rows.length) { emptyNote(root, "No tools registered."); return; }
   rows.forEach((t) => {
     const d = item();
     d.append(el("b", "", t.name),
@@ -1718,6 +1827,7 @@ async function loadTools() {
     checkbox.checked = !!t.allowed;
     checkbox.style.width = "auto";
     checkbox.dataset.toolName = t.name;
+    checkbox.setAttribute("aria-label", "Allow tool " + t.name);
     checkbox.addEventListener("change", () => setTool(t.name, checkbox.checked));
     label.append(checkbox, document.createTextNode(" allowed"));
     d.appendChild(label);
@@ -1730,8 +1840,166 @@ async function setTool(name, allowed) {
       { allowed: allowed });
     toast("Tool permission updated");
   } catch (e) { reportError(e); }
-  loadTools();
+  loadExtensions();
 }
+function renderCustomTools(rows) {
+  const root = $("custom-tools-list");
+  clear(root);
+  if (!rows.length) {
+    emptyNote(root, "No custom tools yet. Add one above — it starts disabled.");
+    return;
+  }
+  rows.forEach((t) => {
+    const d = item();
+    d.append(el("b", "", t.name), tag(t.type), tag(t.risk_class,
+             t.risk_class === "sensitive" ? "bad" : "warn"),
+             tag(t.allowed ? "enabled" : "disabled",
+                 t.allowed ? "ok" : "warn"),
+             el("div", "muted", t.description || ""));
+    d.appendChild(button("Remove", async () => {
+      try {
+        await sensitiveApi("/api/extensions/custom-tools/" +
+          encodeURIComponent(t.name), "DELETE");
+        toast("Custom tool removed"); loadExtensions();
+      } catch (e) { reportError(e); }
+    }));
+    root.appendChild(d);
+  });
+}
+function renderSkills(rows) {
+  const root = $("skills-list");
+  clear(root);
+  if (!rows.length) {
+    emptyNote(root, "No skills yet. Add an instruction pack above.");
+    return;
+  }
+  rows.forEach((sk) => {
+    const d = item();
+    d.append(el("b", "", sk.name),
+             tag(sk.enabled ? "enabled" : "disabled",
+                 sk.enabled ? "ok" : "warn"),
+             el("div", "muted", sk.description || ""),
+             el("div", "muted", sk.instructions || ""));
+    const label = el("label", "");
+    const checkbox = document.createElement("input");
+    checkbox.type = "checkbox";
+    checkbox.checked = !!sk.enabled;
+    checkbox.style.width = "auto";
+    checkbox.setAttribute("aria-label", "Enable skill " + sk.name);
+    checkbox.addEventListener("change", async () => {
+      try {
+        await sensitiveApi("/api/extensions/skills/" +
+          encodeURIComponent(sk.id), "PATCH", { enabled: checkbox.checked });
+        toast("Skill " + (checkbox.checked ? "enabled" : "disabled"));
+      } catch (e) { reportError(e); }
+      loadExtensions();
+    });
+    label.append(checkbox, document.createTextNode(" enabled"));
+    d.append(label, button("Remove", async () => {
+      try {
+        await sensitiveApi("/api/extensions/skills/" +
+          encodeURIComponent(sk.id), "DELETE");
+        toast("Skill removed"); loadExtensions();
+      } catch (e) { reportError(e); }
+    }));
+    root.appendChild(d);
+  });
+}
+function renderMcpServers(rows) {
+  const root = $("mcp-servers-list");
+  clear(root);
+  if (!rows.length) {
+    emptyNote(root, "No MCP servers configured.");
+    return;
+  }
+  rows.forEach((srv) => {
+    const d = item();
+    d.append(el("b", "", srv.name),
+             tag(srv.connected ? "connected" : "not connected",
+                 srv.connected ? "ok" : "warn"),
+             tag(srv.enabled ? "enabled" : "disabled"),
+             el("div", "muted",
+                srv.command + " " + (srv.args || []).join(" ")),
+             el("div", "muted", "env: " +
+                ((srv.env_names || []).join(", ") || "none")));
+    const act = (label, path, method) => button(label, async () => {
+      try {
+        const out = await sensitiveApi(path, method || "POST");
+        if (out && out.tools) toast(srv.name + ": " + out.tools.length +
+          " tool(s) — enable them in the Tools list above");
+        else toast(label + " done");
+      } catch (e) { reportError(e); }
+      loadExtensions();
+    });
+    const base = "/api/extensions/mcp-servers/" + encodeURIComponent(srv.name);
+    d.append(act("Test connection", base + "/test"),
+             act("Enable", base + "/enable"),
+             act("Disable", base + "/disable"),
+             act("Remove", base, "DELETE"));
+    root.appendChild(d);
+  });
+}
+function splitArgs(text) {
+  const out = []; let cur = ""; let quoted = false;
+  for (const ch of String(text || "")) {
+    if (ch === '"') { quoted = !quoted; continue; }
+    if (!quoted && /\s/.test(ch)) {
+      if (cur) { out.push(cur); cur = ""; }
+    } else cur += ch;
+  }
+  if (cur) out.push(cur);
+  return out;
+}
+function wireExtensions() {
+  const addTool = $("ext-tool-add");
+  if (!addTool) return;
+  addTool.addEventListener("click", async () => {
+    const type = $("ext-tool-type").value;
+    const bodyText = $("ext-tool-body").value.trim();
+    const payload = { name: $("ext-tool-name").value.trim(), type: type,
+      description: $("ext-tool-desc").value.trim() };
+    if (type === "template") payload.template = bodyText;
+    else if (type === "webhook") payload.url = bodyText;
+    else {
+      try { payload.argv = JSON.parse(bodyText); }
+      catch (e) { toast("Command must be a JSON array of strings"); return; }
+    }
+    const schemaText = $("ext-tool-schema").value.trim();
+    if (schemaText) {
+      try { payload.input_schema = JSON.parse(schemaText); }
+      catch (e) { toast("Input schema must be valid JSON"); return; }
+    }
+    try {
+      await sensitiveApi("/api/extensions/custom-tools", "POST", payload);
+      toast("Custom tool added — enable it in the Tools list");
+      loadExtensions();
+    } catch (e) { reportError(e); }
+  });
+  $("ext-skill-add").addEventListener("click", async () => {
+    try {
+      await sensitiveApi("/api/extensions/skills", "POST", {
+        name: $("ext-skill-name").value.trim(),
+        description: $("ext-skill-desc").value.trim(),
+        instructions: $("ext-skill-instructions").value.trim() });
+      toast("Skill added — enable it below");
+      loadExtensions();
+    } catch (e) { reportError(e); }
+  });
+  $("ext-mcp-add").addEventListener("click", async () => {
+    try {
+      await sensitiveApi("/api/extensions/mcp-servers", "POST", {
+        name: $("ext-mcp-name").value.trim(),
+        command: $("ext-mcp-command").value.trim(),
+        args: splitArgs($("ext-mcp-args").value),
+        env_names: $("ext-mcp-env").value.split(",")
+          .map((v) => v.trim()).filter(Boolean),
+        enabled: false });
+      toast("MCP server saved — press Test connection to run it");
+      loadExtensions();
+    } catch (e) { reportError(e); }
+  });
+}
+wireExtensions();
 
 /* ---- settings ---- */
 async function setAutonomy() {
@@ -2668,6 +2936,7 @@ function switchTab(name) {
     tabsLoaded[name] = true; tabLoaders[name]();
   } else if (name === "dash") loadOverview();
   else if (name === "files") loadFiles();
+  else if (name === "tools") loadExtensions();
   if (name === "chat") scrollChat(false);
 }
 
@@ -2836,6 +3105,8 @@ async function loadActivityPanel() {
       if (j.verdict) d.appendChild(tag("verdict: " + j.verdict));
       root.appendChild(d); shown += 1;
     });
+    const panel = $("activity-panel");
+    if (panel) panel.classList.toggle("hidden", !shown);
     if (!shown) {
       emptyNote(root, "No tool activity, approvals, or coding jobs right now.");
     }

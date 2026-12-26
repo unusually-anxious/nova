@@ -574,6 +574,9 @@ class McpBridge:
         finally:
             self._connecting.discard(server_name)
 
+    def connected_servers(self) -> list[str]:
+        return sorted(self._clients.keys())
+
     def disconnect(self, server_name: str) -> None:
         """Remove the server's tools and close it; works with or without a
         running event loop."""

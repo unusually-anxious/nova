@@ -295,8 +295,16 @@ class ConversationEngine:
                 "return approval_required — tell the user to approve in "
                 "the Approvals section; do not claim completion."
             )
+        skills_block = ""
+        provider = getattr(self, "skills_provider", None)
+        if callable(provider):
+            try:
+                skills_block = provider() or ""
+            except Exception:  # noqa: BLE001 — skills must not break chat
+                logger.exception("skills provider failed")
         messages = [{"role": "system",
-                     "content": system + custom_block + capability_block
+                     "content": system + custom_block + skills_block
+                     + capability_block
                      + memory_block + emotion_block + pinned_block
                      + summary_block}]
         if incognito:
@@ -426,7 +434,11 @@ class ConversationEngine:
             return []
         defs = []
         for info in registry.list_tools():
-            if info["name"] not in self.CHAT_TOOL_NAMES:
+            # Builtin chat tools plus user-enabled custom/MCP extension
+            # tools (sensitive ones still approval-gated by registry).
+            if info["name"] not in self.CHAT_TOOL_NAMES and not (
+                    info["name"].startswith("custom_")
+                    or str(info.get("source", "")).startswith("mcp:")):
                 continue
             if not info.get("allowed"):
                 continue
@@ -506,7 +518,8 @@ class ConversationEngine:
             return {"role": "tool", "tool_call_id": call_id,
                     "content": json.dumps(
                         {"ok": False, "error": f"invalid arguments: {exc}"})}
-        if name not in self.CHAT_TOOL_NAMES:
+        if name not in self.CHAT_TOOL_NAMES and not (
+                name.startswith("custom_") or name.startswith("mcp_")):
             tool_events.append({"tool": name, "ok": False,
                                 "error": "tool not available in chat"})
             return {"role": "tool", "tool_call_id": call_id,
@@ -896,6 +909,12 @@ class ConversationEngine:
         if custom:
             system += ("\n\nStanding custom instructions from the user:\n"
                        + _escape_untrusted(custom, 4000))
+        provider = getattr(self, "skills_provider", None)
+        if callable(provider):
+            try:
+                system += provider() or ""
+            except Exception:  # noqa: BLE001
+                logger.exception("skills provider failed")
         messages = [{"role": "system", "content": system}]
         if incognito:
             for row in (ephemeral_history or [])[-self.config.context_messages:]:

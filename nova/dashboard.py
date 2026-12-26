@@ -876,6 +876,41 @@ class CustomInstructionsBody(BaseModel):
     custom_instructions: str = Field(default="", max_length=4000)
 
 
+class CustomToolBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: str = Field(min_length=1, max_length=64)
+    type: str = Field(max_length=16)
+    description: str = Field(default="", max_length=500)
+    input_schema: dict | None = None
+    template: str | None = Field(default=None, max_length=8000)
+    url: str | None = Field(default=None, max_length=1000)
+    argv: list[str] | None = Field(default=None, max_length=32)
+
+
+class SkillBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: str = Field(min_length=1, max_length=80)
+    description: str = Field(default="", max_length=300)
+    instructions: str = Field(min_length=1, max_length=4000)
+
+
+class SkillPatchBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: str | None = Field(default=None, max_length=80)
+    description: str | None = Field(default=None, max_length=300)
+    instructions: str | None = Field(default=None, max_length=4000)
+    enabled: bool | None = None
+
+
+class McpServerBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: str = Field(min_length=1, max_length=64)
+    command: str = Field(min_length=1, max_length=500)
+    args: list[str] = Field(default_factory=list, max_length=64)
+    env_names: list[str] = Field(default_factory=list, max_length=32)
+    enabled: bool = False
+
+
 class MemoryBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
     kind: str = Field(default="fact", max_length=64)
@@ -1151,7 +1186,11 @@ def create_app() -> FastAPI:
             return {"status": "ok", "version": APP_VERSION}
         core = _STATE.core
         token = _session_token(request)
-        if not token or not _session_valid(core, _hash(token)):
+        if (not token or not _session_valid(core, _hash(token))) \
+                and not _auto_session_allowed(request):
+            # Loopback auto-session callers get detail too: without it
+            # the UI status stayed on "Connecting..." forever on phones
+            # whose first health call carried no session cookie yet.
             return {"status": "ok", "version": APP_VERSION}
         return {
             "status": "ok",
@@ -1971,6 +2010,133 @@ def create_app() -> FastAPI:
             raise HTTPException(404, f"unknown tool {tool_name!r}")
         core.tools.set_permission(tool_name, body.allowed)
         return {"tool": tool_name, "allowed": body.allowed}
+
+    # -- extensions: custom tools, skills, MCP servers -------------------
+    # Mutations are force-sensitive (step-up; loopback auto-session
+    # audited per Kai's localhost policy). Adding an MCP server only
+    # persists config — execution requires explicit test/enable.
+
+    @app.get("/api/extensions")
+    async def extensions_overview(actor: dict = Depends(get_actor),
+                                  core: AgentCore = Depends(get_core)):
+        ext = core.extensions
+        return {"tools": core.tools.list_tools()[:500],
+                "custom_tools": ext.list_custom_tools(),
+                "skills": ext.list_skills(),
+                "mcp_servers": ext.list_mcp_servers()}
+
+    @app.post("/api/extensions/custom-tools")
+    async def custom_tool_add(body: CustomToolBody, request: Request,
+                              actor: dict = Depends(get_actor),
+                              core: AgentCore = Depends(get_core),
+                              auth: AuthorizationService = Depends(get_auth)):
+        auth.check("POST", "extensions/custom-tools", actor,
+                   _stepup(request), force_sensitive=True,
+                   params=_params(body))
+        _require_not_emergency(core, "custom tool changes")
+        return core.extensions.add_custom_tool(body.model_dump())
+
+    @app.delete("/api/extensions/custom-tools/{name}")
+    async def custom_tool_remove(name: str, request: Request,
+                                 actor: dict = Depends(get_actor),
+                                 core: AgentCore = Depends(get_core),
+                                 auth: AuthorizationService = Depends(get_auth)):
+        auth.check("DELETE", f"extensions/custom-tools/{name}", actor,
+                   _stepup(request), force_sensitive=True, params={})
+        _require_not_emergency(core, "custom tool changes")
+        return core.extensions.remove_custom_tool(name)
+
+    @app.post("/api/extensions/skills")
+    async def skill_add(body: SkillBody, request: Request,
+                        actor: dict = Depends(get_actor),
+                        core: AgentCore = Depends(get_core),
+                        auth: AuthorizationService = Depends(get_auth)):
+        auth.check("POST", "extensions/skills", actor, _stepup(request),
+                   force_sensitive=True, params=_params(body))
+        _require_not_emergency(core, "skill changes")
+        return core.extensions.add_skill(body.name, body.description,
+                                         body.instructions)
+
+    @app.patch("/api/extensions/skills/{skill_id}")
+    async def skill_update(skill_id: str, body: SkillPatchBody,
+                           request: Request,
+                           actor: dict = Depends(get_actor),
+                           core: AgentCore = Depends(get_core),
+                           auth: AuthorizationService = Depends(get_auth)):
+        auth.check("PATCH", f"extensions/skills/{skill_id}", actor,
+                   _stepup(request), force_sensitive=True,
+                   params=_params(body))
+        _require_not_emergency(core, "skill changes")
+        return core.extensions.update_skill(
+            skill_id, name=body.name, description=body.description,
+            instructions=body.instructions, enabled=body.enabled)
+
+    @app.delete("/api/extensions/skills/{skill_id}")
+    async def skill_remove(skill_id: str, request: Request,
+                           actor: dict = Depends(get_actor),
+                           core: AgentCore = Depends(get_core),
+                           auth: AuthorizationService = Depends(get_auth)):
+        auth.check("DELETE", f"extensions/skills/{skill_id}", actor,
+                   _stepup(request), force_sensitive=True, params={})
+        _require_not_emergency(core, "skill changes")
+        return core.extensions.remove_skill(skill_id)
+
+    @app.post("/api/extensions/mcp-servers")
+    async def mcp_server_add(body: McpServerBody, request: Request,
+                             actor: dict = Depends(get_actor),
+                             core: AgentCore = Depends(get_core),
+                             auth: AuthorizationService = Depends(get_auth)):
+        auth.check("POST", "extensions/mcp-servers", actor,
+                   _stepup(request), force_sensitive=True,
+                   params=_params(body))
+        _require_not_emergency(core, "MCP server changes")
+        return core.extensions.add_mcp_server(body.model_dump())
+
+    @app.post("/api/extensions/mcp-servers/{name}/test")
+    async def mcp_server_test(name: str, request: Request,
+                              actor: dict = Depends(get_actor),
+                              core: AgentCore = Depends(get_core),
+                              auth: AuthorizationService = Depends(get_auth)):
+        auth.check("POST", f"extensions/mcp-servers/{name}/test", actor,
+                   _stepup(request), force_sensitive=True, params={})
+        _require_not_emergency(core, "MCP server connection")
+        try:
+            return await core.extensions.connect_mcp(
+                name, persist_enabled=False)
+        except Exception as exc:  # noqa: BLE001 — report, never 500
+            raise HTTPException(502, f"MCP connection failed: {exc}")
+
+    @app.post("/api/extensions/mcp-servers/{name}/enable")
+    async def mcp_server_enable(name: str, request: Request,
+                                actor: dict = Depends(get_actor),
+                                core: AgentCore = Depends(get_core),
+                                auth: AuthorizationService = Depends(get_auth)):
+        auth.check("POST", f"extensions/mcp-servers/{name}/enable", actor,
+                   _stepup(request), force_sensitive=True, params={})
+        _require_not_emergency(core, "MCP server connection")
+        try:
+            return await core.extensions.connect_mcp(
+                name, persist_enabled=True)
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(502, f"MCP connection failed: {exc}")
+
+    @app.post("/api/extensions/mcp-servers/{name}/disable")
+    async def mcp_server_disable(name: str, request: Request,
+                                 actor: dict = Depends(get_actor),
+                                 core: AgentCore = Depends(get_core),
+                                 auth: AuthorizationService = Depends(get_auth)):
+        auth.check("POST", f"extensions/mcp-servers/{name}/disable", actor,
+                   _stepup(request), force_sensitive=True, params={})
+        return await core.extensions.disable_mcp(name)
+
+    @app.delete("/api/extensions/mcp-servers/{name}")
+    async def mcp_server_remove(name: str, request: Request,
+                                actor: dict = Depends(get_actor),
+                                core: AgentCore = Depends(get_core),
+                                auth: AuthorizationService = Depends(get_auth)):
+        auth.check("DELETE", f"extensions/mcp-servers/{name}", actor,
+                   _stepup(request), force_sensitive=True, params={})
+        return await core.extensions.remove_mcp(name)
 
     # -- security -----------------------------------------------------------------------------
 
