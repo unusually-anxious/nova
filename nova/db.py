@@ -36,7 +36,9 @@ CREATE TABLE IF NOT EXISTS conversations(
   created_at TEXT NOT NULL,
   summary TEXT,
   title TEXT,
-  updated_at TEXT
+  updated_at TEXT,
+  pinned INTEGER NOT NULL DEFAULT 0,
+  archived INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS messages(
@@ -46,7 +48,18 @@ CREATE TABLE IF NOT EXISTS messages(
   content TEXT NOT NULL,
   emotion TEXT,
   created_at TEXT NOT NULL,
-  pinned INTEGER NOT NULL DEFAULT 0
+  pinned INTEGER NOT NULL DEFAULT 0,
+  meta TEXT
+);
+CREATE TABLE IF NOT EXISTS proactive_cards(
+  id INTEGER PRIMARY KEY,
+  kind TEXT NOT NULL,
+  title TEXT NOT NULL,
+  body TEXT NOT NULL DEFAULT '',
+  ref TEXT,
+  status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','acked','dismissed')),
+  created_at TEXT NOT NULL,
+  acked_at TEXT
 );
 CREATE TABLE IF NOT EXISTS message_feedback(
   message_id INTEGER PRIMARY KEY REFERENCES messages(id),
@@ -216,7 +229,7 @@ CREATE TABLE IF NOT EXISTS sessions(
 """
 
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 
 class MigrationError(RuntimeError):
@@ -454,7 +467,28 @@ def _migrate_v2_to_v3(conn: sqlite3.Connection) -> None:
         " note TEXT, created_at TEXT NOT NULL)")
 
 
-_MIGRATIONS = {2: _migrate_v1_to_v2, 3: _migrate_v2_to_v3}
+def _migrate_v3_to_v4(conn: sqlite3.Connection) -> None:
+    """Agent-chat round 2: conversation pin/archive, message meta
+    (telemetry/tool traces/memory pills), proactive cards. Additive."""
+    _add_column(conn, "conversations",
+                "pinned INTEGER NOT NULL DEFAULT 0", "pinned")
+    _add_column(conn, "conversations",
+                "archived INTEGER NOT NULL DEFAULT 0", "archived")
+    _add_column(conn, "messages", "meta TEXT", "meta")
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS proactive_cards("
+        " id INTEGER PRIMARY KEY, kind TEXT NOT NULL,"
+        " title TEXT NOT NULL, body TEXT NOT NULL DEFAULT '', ref TEXT,"
+        " status TEXT NOT NULL DEFAULT 'pending'"
+        " CHECK(status IN ('pending','acked','dismissed')),"
+        " created_at TEXT NOT NULL, acked_at TEXT)")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_proactive_status"
+        " ON proactive_cards(status, id)")
+
+
+_MIGRATIONS = {2: _migrate_v1_to_v2, 3: _migrate_v2_to_v3,
+               4: _migrate_v3_to_v4}
 
 
 class Database:

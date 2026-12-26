@@ -43,10 +43,12 @@ and forced-colors are respected.
 - **Conversation:** user bubbles right; NOVA replies left in surface
   cards with a star avatar; icon actions under messages (copy, pin,
   good, bad) with aria-labels. Composer docked at the bottom:
-  multiline input on top, then Incognito / Speak replies chips,
-  context pill, mic, stop, and a round send button. The controls row
-  leaves room for a future attachment button; none is shown until
-  that feature actually lands.
+  multiline input on top, then Incognito / Speak replies / Voice
+  auto-send chips, context pill, attachment button (paperclip SVG,
+  drag/drop/paste/picker from agent-chat round 2), mic, stop, and a
+  round send button. Attachment chips and slash/@ suggestions render
+  under the composer; Compact context / Clear pinned / Archived chats
+  live in the overflow menu alongside Regenerate/Fork/Rename/Export.
 
 ## Mobile (Android Chrome priority)
 
@@ -79,9 +81,11 @@ and forced-colors are respected.
   headless browser in the build VM, so real Android Chrome behaviour
   (keyboard resize, Back-button drawer close, drawer focus) still
   needs a hands-on check on Kai's phone.
-- No attachment button in this branch: attachments exist on the
-  parallel agent-chat round-2 branch and arrive at integration; the
-  composer controls row leaves layout room for it.
+- Attachments, tool traces, approvals, memory pills, proactive cards,
+  telemetry, slash/@ commands, and conversation pin/archive/delete
+  arrived with the agent-chat round-2 integration
+  (docs/AGENT_CHAT_ROUND2.md), restyled to this design (SVG/text
+  controls, no emoji icons).
 - Syntax highlighting remains structural (code blocks + language
   label + copy), not token-coloured — no dependency added.
 - Stop aborts the client wait only; the server may complete and save

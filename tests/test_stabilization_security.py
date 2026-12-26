@@ -389,7 +389,7 @@ class TestMigrationAndPerms:
         _make_v1_db(path)
         os.chmod(path, 0o644)
         db = Database(path)
-        assert db.schema_version() == 3
+        assert db.schema_version() == 4
         rows = db.query("SELECT content, status FROM memories ORDER BY id")
         assert [r["content"] for r in rows] == ["likes tea", "deleted secret"]
         # FTS holds active only.
