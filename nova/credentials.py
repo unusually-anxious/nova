@@ -80,8 +80,14 @@ class SecretStore:
         )
         tmp_path = Path(tmp_name)
         try:
-            os.fchmod(fd, 0o600)
-            with os.fdopen(fd, "wb") as fh:
+            # os.fchmod does not exist on Windows; mkstemp already creates
+            # the file 0600 on POSIX, and the post-replace chmod below
+            # tightens the final path where supported.
+            if hasattr(os, "fchmod"):
+                os.fchmod(fd, 0o600)
+            fh = os.fdopen(fd, "wb")
+            fd = None  # fh owns the descriptor now
+            with fh:
                 fh.write(payload)
                 fh.flush()
                 os.fsync(fh.fileno())
@@ -103,6 +109,12 @@ class SecretStore:
             except OSError:
                 pass  # directory fsync is best-effort (not on all platforms)
         finally:
+            if fd is not None:
+                # Error before os.fdopen took ownership: do not leak the fd.
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
             try:
                 tmp_path.unlink()
             except (FileNotFoundError, OSError):
@@ -162,16 +174,40 @@ class SecretStore:
                 # never produced a token is presumed crashed/planted.
                 # Atomically rename it aside (only one recoverer wins).
                 try:
-                    age = time.time() - lock_path.stat().st_mtime
+                    first_stat = lock_path.stat()
+                    age = time.time() - first_stat.st_mtime
                 except OSError:
+                    first_stat = None
                     age = 0.0
-                if age > 5.0:
+                if age > 5.0 and first_stat is not None:
                     stale = lock_path.with_name(
                         lock_path.name + f".stale-{os.getpid()}")
                     try:
-                        os.rename(lock_path, stale)
-                        stale.unlink(missing_ok=True)
-                        continue
+                        # Re-stat immediately before renaming and require
+                        # the same inode/device (and still stale): the
+                        # lock we aged may have been released and replaced
+                        # by a competitor's fresh lock since the first stat.
+                        current = lock_path.stat()
+                        if (current.st_ino, current.st_dev) != \
+                                (first_stat.st_ino, first_stat.st_dev) \
+                                or time.time() - current.st_mtime <= 5.0:
+                            pass  # not the stale lock we inspected; wait
+                        else:
+                            os.rename(lock_path, stale)
+                            moved = stale.stat()
+                            if (moved.st_ino, moved.st_dev) != \
+                                    (first_stat.st_ino, first_stat.st_dev):
+                                # Raced despite the recheck: we moved a
+                                # fresh lock. Restore it if the path is
+                                # free; never delete someone else's lock.
+                                try:
+                                    os.link(stale, lock_path)
+                                    stale.unlink(missing_ok=True)
+                                except OSError:
+                                    pass
+                            else:
+                                stale.unlink(missing_ok=True)
+                                continue
                     except OSError:
                         pass
                 if time.monotonic() >= deadline:
@@ -179,6 +215,11 @@ class SecretStore:
                         "timed out waiting for dashboard token creation lock"
                     )
                 time.sleep(0.02)
+        try:
+            lock_stat = os.fstat(lock_fd)
+            lock_identity = (lock_stat.st_ino, lock_stat.st_dev)
+        except OSError:
+            lock_identity = None
         try:
             os.write(lock_fd, f"{os.getpid()} {time.time():.0f}\n".encode())
             data = self._read()
@@ -194,8 +235,13 @@ class SecretStore:
             return token
         finally:
             os.close(lock_fd)
+            # Unlink only if the path still names *our* lock file; if a
+            # successor created a fresh lock there, it is not ours to delete.
             try:
-                lock_path.unlink()
+                current = lock_path.stat()
+                if lock_identity is not None and \
+                        (current.st_ino, current.st_dev) == lock_identity:
+                    lock_path.unlink()
             except (FileNotFoundError, OSError):
                 pass
 
@@ -222,7 +268,11 @@ class SecretStore:
         except (ValueError, TypeError):
             # Non-hex salt, odd length, etc. — treat as no match.
             return False
-        return hmac.compare_digest(computed, stored)
+        # Compare encoded bytes: compare_digest on str raises TypeError
+        # for non-ASCII, and a corrupt stored hash must yield False.
+        return hmac.compare_digest(
+            computed.encode("utf-8", "surrogatepass"),
+            stored.encode("utf-8", "surrogatepass"))
 
     async def verify_dashboard_token_async(self, token: str) -> bool:
         """Verify off the event loop (PBKDF2 must not block it, M5)."""

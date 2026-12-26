@@ -1,8 +1,8 @@
 """v1.1 dashboard security tests (M1-M8, M12, L1, L6).
 
 Covers step-up binding/reuse/caps, sensitive reclassification, cookie-only
-login, per-source rate limiting, session absolute cap, health without core
-init, security headers / Host / Origin checks, activity limits + actor
+login, per-source rate limiting, session absolute cap, unauthenticated
+health leaks nothing (core starts eagerly in lifespan), security headers / Host / Origin checks, activity limits + actor
 masking, export/purge privacy, new preference/curiosity/reminder/
 contradiction routes, usage summary, and known-error mapping.
 """
@@ -307,14 +307,15 @@ class TestSessionAbsoluteCap:
 
 
 class TestHostOriginHeaders:
-    def test_health_does_not_initialize_core(self, client):
-        assert dashboard_module._STATE.core is None
+    def test_health_leaks_nothing_unauthenticated(self, client):
+        # Intentional behavior change: lifespan starts the core eagerly,
+        # so it already exists before any request. Unauthenticated
+        # health still leaks no state whatsoever (Low): exactly status +
+        # version, no initialized/emergency/autonomy/model keys.
+        assert dashboard_module._STATE.core is not None
         resp = client.get("/api/health")
         assert resp.status_code == 200
-        # Unauthenticated health leaks no state whatsoever (Low): exactly
-        # status + version, no initialized/emergency/autonomy/model keys.
         assert set(resp.json()) == {"status", "version"}
-        assert dashboard_module._STATE.core is None  # still not created
 
     def test_security_headers(self, client):
         resp = client.get("/")

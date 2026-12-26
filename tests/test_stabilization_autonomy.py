@@ -147,8 +147,8 @@ class TestBackgroundReliability:
     async def test_maintenance_decay_prune_opt_in_default_off(self, tmp_ws):
         core = AgentCore(AgentConfig(autonomy_level=0), base_dir=tmp_ws)
         calls = []
-        core.learning.apply_decay = lambda: calls.append("decay")
-        core.memory.prune = lambda keep_max=500: calls.append("prune") or 0
+        core.learning.apply_decay = lambda **kw: calls.append("decay")
+        core.memory.prune = lambda keep_max=500, **kw: calls.append("prune") or 0
         try:
             task = asyncio.create_task(core._maintenance_loop())
             await asyncio.sleep(0.05)

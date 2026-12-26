@@ -22,8 +22,11 @@ class TimezoneUnavailable(ValueError):
     """IANA name is plausible but no tz database is available."""
 
 
+_UTC_ALIASES_LOWER = frozenset(a.lower() for a in UTC_ALIASES)
+
+
 def is_utc_alias(name: object) -> bool:
-    return isinstance(name, str) and name.strip() in UTC_ALIASES
+    return isinstance(name, str) and name.strip().lower() in _UTC_ALIASES_LOWER
 
 
 def resolve_timezone(name: str) -> _dt.tzinfo:
@@ -32,8 +35,10 @@ def resolve_timezone(name: str) -> _dt.tzinfo:
     Raises TimezoneUnavailable (actionable) for other names when the tz
     database is missing, and ValueError for invalid names.
     """
-    cleaned = str(name).strip()
-    if cleaned in UTC_ALIASES:
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError(f"timezone must be an IANA name, got {name!r}")
+    cleaned = name.strip()
+    if cleaned.lower() in _UTC_ALIASES_LOWER:
         return _dt.timezone.utc
     try:
         from zoneinfo import ZoneInfo, ZoneInfoNotFoundError

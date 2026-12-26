@@ -34,7 +34,9 @@ CREATE TABLE IF NOT EXISTS settings(
 CREATE TABLE IF NOT EXISTS conversations(
   id TEXT PRIMARY KEY,
   created_at TEXT NOT NULL,
-  summary TEXT
+  summary TEXT,
+  title TEXT,
+  updated_at TEXT
 );
 
 CREATE TABLE IF NOT EXISTS messages(
@@ -43,6 +45,13 @@ CREATE TABLE IF NOT EXISTS messages(
   role TEXT NOT NULL CHECK(role IN ('user','assistant','system')),
   content TEXT NOT NULL,
   emotion TEXT,
+  created_at TEXT NOT NULL,
+  pinned INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS message_feedback(
+  message_id INTEGER PRIMARY KEY REFERENCES messages(id),
+  rating INTEGER NOT NULL CHECK(rating IN (-1, 1)),
+  note TEXT,
   created_at TEXT NOT NULL
 );
 CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
@@ -207,7 +216,7 @@ CREATE TABLE IF NOT EXISTS sessions(
 """
 
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 
 class MigrationError(RuntimeError):
@@ -432,7 +441,20 @@ def _install_memory_fts_triggers(conn: sqlite3.Connection) -> None:
     )
 
 
-_MIGRATIONS = {2: _migrate_v1_to_v2}
+def _migrate_v2_to_v3(conn: sqlite3.Connection) -> None:
+    """Chat features: titles, pinned messages, feedback. Additive."""
+    _add_column(conn, "conversations", "title TEXT", "title")
+    _add_column(conn, "conversations", "updated_at TEXT", "updated_at")
+    _add_column(conn, "messages",
+                "pinned INTEGER NOT NULL DEFAULT 0", "pinned")
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS message_feedback("
+        " message_id INTEGER PRIMARY KEY REFERENCES messages(id),"
+        " rating INTEGER NOT NULL CHECK(rating IN (-1, 1)),"
+        " note TEXT, created_at TEXT NOT NULL)")
+
+
+_MIGRATIONS = {2: _migrate_v1_to_v2, 3: _migrate_v2_to_v3}
 
 
 class Database:

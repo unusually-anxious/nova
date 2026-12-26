@@ -142,7 +142,7 @@ class Retriever:
                 "SELECT m.* FROM memories_fts f JOIN memories m ON m.id = f.rowid "
                 "WHERE memories_fts MATCH ? AND m.status = 'active' "
                 + ("" if include_assumptions else "AND m.origin != 'assumption' ")
-                + "ORDER BY rank LIMIT ?",
+                + "ORDER BY rank, m.id DESC LIMIT ?",
                 (or_fts_query(terms), _FTS_CANDIDATES),
             ))
         add(self.db.query(

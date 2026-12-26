@@ -314,6 +314,11 @@ class AgentConfig:
     @classmethod
     def from_file(cls, path: str | Path) -> "AgentConfig":
         p = Path(path)
+        if p.is_symlink():
+            # Config decides endpoint/autonomy/budgets: refuse a link
+            # an agent-writable tree could point elsewhere.  Operators
+            # using symlinked dotfiles must copy/bind the real file.
+            raise ConfigError(f"config file {p} must not be a symlink")
         if not p.exists():
             return cls()
         raw = json.loads(p.read_text(encoding="utf-8"))

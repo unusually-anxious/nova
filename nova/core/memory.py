@@ -103,7 +103,12 @@ STATUS_DELETED = "deleted"
 STATUS_PENDING_REVIEW = "pending_review"
 
 _USER_TOKENS = ("user:confirmation", "user:correction", "dashboard:user")
-_ACTORS = (None, "user", "agent", "system", "maintenance")
+_ACTORS = (None, "user", "agent", "system", "maintenance", "dashboard")
+# Evidence sentinel tokens assert a user action; they are honoured only
+# when the *caller* is the user or the authenticated dashboard acting for
+# the user. The token string alone proves nothing (any agent-origin
+# caller could otherwise mint user-grade provenance by passing it).
+_USER_TOKEN_ACTORS = ("user", "dashboard")
 # Confidence ceilings by origin: an agent-class claim can never be stored
 # at user-grade confidence, whatever the caller asks for. Values above the
 # ceiling are clamped (documented, not silent in effect: the stored row
@@ -297,6 +302,11 @@ class MemoryStore:
                         raise EvidenceError(
                             f"evidence token {token!r} asserts a user action "
                             f"and is not accepted for agent origin {origin!r}")
+                    if actor not in _USER_TOKEN_ACTORS:
+                        raise EvidenceError(
+                            f"evidence token {token!r} asserts a user action "
+                            f"and is only honoured for actor='user' or "
+                            f"'dashboard'; refusing actor={actor!r}")
                     info["user_token"] = True
                 elif actor == "user":
                     continue  # free-text note from the user themselves
@@ -501,8 +511,9 @@ class MemoryStore:
     ) -> int:
         """Replace a memory — only with explicit user approval (A4/B1).
 
-        Approved when ``actor="user"``, ``confirmed_by_user=True`` (which an
-        agent actor may not claim), or the evidence carries a
+        Approved when ``actor="user"``, ``confirmed_by_user=True`` together
+        with ``actor="user"`` (the flag alone, from any other actor, is
+        refused), or the evidence carries a
         user-authorisation token / cites a user message. Otherwise —
         including a bare ``user_fact`` claim with no evidence, whose origin
         is itself unverified — the replacement is quarantined, flagged for
@@ -510,9 +521,10 @@ class MemoryStore:
         memory stays live and the candidate stays out of retrieval.
         """
         self._check_actor(actor)
-        if actor == "agent" and confirmed_by_user:
+        if confirmed_by_user and actor != "user":
             raise MemoryError(
-                "agent actor cannot claim user confirmation for supersede")
+                "confirmed_by_user is only honoured with actor='user'; "
+                f"refusing actor={actor!r}")
         old = self.get(old_id)
         if not old or old["status"] != STATUS_ACTIVE:
             raise MemoryError(f"memory {old_id} is not active")
@@ -735,16 +747,20 @@ class MemoryStore:
             " FROM memory_contradictions c"
             " JOIN memories e ON e.id = c.existing_memory_id"
             " LEFT JOIN memories cand ON cand.id = c.candidate_memory_id"
-            " WHERE c.status = ? ORDER BY c.created_at", (status,))
+            " WHERE c.status = ? ORDER BY c.created_at, c.rowid", (status,))
 
     def resolve_contradiction(self, contradiction_id: int, accept: bool, *,
                               actor: str | None = None) -> dict:
         """Explicit user decision on a quarantined candidate (A4).
 
-        Requires ``actor="user"``. Accept: candidate becomes live and the
-        existing memory is superseded by it. Reject: candidate is deleted
-        (kept quarantined only while other pending contradictions still
-        reference it) and the existing memory stays live. Accept NEVER
+        Requires ``actor="user"``. Accept: candidate becomes live, the
+        existing memory is superseded by it, and any other pending
+        contradictions for the same candidate are resolved the same way
+        (accepted, their existing memories superseded) so a later reject
+        cannot delete an accepted candidate. Reject: a quarantined
+        candidate is deleted (kept quarantined only while other pending
+        contradictions still reference it); an already-active candidate
+        is NEVER deleted or quarantined by a reject. Accept NEVER
         resurrects a deleted/superseded candidate: such a contradiction
         is marked rejected, the existing memory is untouched, and the
         result says why.
@@ -811,21 +827,47 @@ class MemoryStore:
                               f"memory {existing_id} active -> superseded "
                               f"by {candidate_id} (contradiction "
                               f"{contradiction_id} accepted)")
+                # Resolve every other pending contradiction for this
+                # candidate identically: the user accepted the candidate,
+                # so no pending row may later reject/delete it.
+                others = self.db.query(
+                    "SELECT id, existing_memory_id FROM memory_contradictions"
+                    " WHERE candidate_memory_id = ? AND status = 'pending'"
+                    " AND id != ?", (candidate_id, contradiction_id))
+                for other in others:
+                    self.db.execute(
+                        "UPDATE memory_contradictions SET status = 'accepted',"
+                        " decided_at = ? WHERE id = ? AND status = 'pending'",
+                        (_now(), other["id"]))
+                    cur = self.db.execute(
+                        "UPDATE memories SET status = 'superseded',"
+                        " superseded_by = ?, updated_at = ?"
+                        " WHERE id = ? AND status = 'active' AND id != ?",
+                        (candidate_id, _now(), other["existing_memory_id"],
+                         candidate_id))
+                    if cur.rowcount == 1:
+                        self._log(
+                            "user", "memory_superseded",
+                            f"memory {other['existing_memory_id']} active -> "
+                            f"superseded by {candidate_id} (contradiction "
+                            f"{other['id']} accepted with {contradiction_id})")
             elif not accept and candidate_id is not None and candidate:
-                others = self.db.query_one(
-                    "SELECT COUNT(*) AS n FROM memory_contradictions"
-                    " WHERE candidate_memory_id = ? AND status = 'pending'",
-                    (candidate_id,))
-                if others and int(others["n"]) > 0:
-                    if candidate["status"] == STATUS_ACTIVE:
-                        self._quarantine(
+                if candidate["status"] == STATUS_ACTIVE:
+                    # Rejecting a contradiction must never delete (or
+                    # quarantine) a live candidate — e.g. one already
+                    # accepted via another contradiction.
+                    reason = "candidate_active_kept"
+                else:
+                    others = self.db.query_one(
+                        "SELECT COUNT(*) AS n FROM memory_contradictions"
+                        " WHERE candidate_memory_id = ? AND status = 'pending'",
+                        (candidate_id,))
+                    if others and int(others["n"]) > 0:
+                        reason = "kept_quarantined_other_contradictions_pending"
+                    elif candidate["status"] != STATUS_DELETED:
+                        self._delete_row(
                             candidate_id, "user",
-                            "rejected once, other contradictions pending")
-                    reason = "kept_quarantined_other_contradictions_pending"
-                elif candidate["status"] != STATUS_DELETED:
-                    self._delete_row(
-                        candidate_id, "user",
-                        f"contradiction {contradiction_id} rejected")
+                            f"contradiction {contradiction_id} rejected")
             self._log("user", "contradiction_resolved",
                       f"contradiction {contradiction_id} -> {result_status}"
                       + (f" ({reason})" if reason else ""))
@@ -848,7 +890,7 @@ class MemoryStore:
             "SELECT m.* FROM memories_fts f JOIN memories m ON m.id = f.rowid "
             "WHERE memories_fts MATCH ? AND m.status = 'active' "
             + assumption_clause +
-            "ORDER BY rank, m.importance DESC LIMIT ?",
+            "ORDER BY rank, m.importance DESC, m.id DESC LIMIT ?",
             (sanitize_fts_query(query), limit),
         )
 
