@@ -59,6 +59,12 @@ Android Chrome. Details in [`docs/TESTING_LAUNCH.md`](docs/TESTING_LAUNCH.md).
   custom instructions — standing rules applied to every chat — live in
   Settings, next to an observability panel with real usage and tool
   aggregates. Details: [`docs/AGENT_CHAT_FEATURES.md`](docs/AGENT_CHAT_FEATURES.md).
+  Inline tool traces with Approve/Decline cards, memory pills showing
+  what I recalled, per-turn model/cost telemetry, edit-and-resend,
+  pin/archive/delete chats, attachments (parsed locally, labelled
+  before anything goes to the remote model), slash commands that work
+  offline (`/help`, `/note`, `/remember`…), and proactive reminder/
+  curiosity cards in the timeline: [`docs/AGENT_CHAT_ROUND2.md`](docs/AGENT_CHAT_ROUND2.md).
 - **Remember, carefully.** Evidence-labelled memory in local SQLite
   (WAL + FTS5): facts carry their origin, contradictions are flagged for
   your review instead of silently overwritten, and I won't claim to know

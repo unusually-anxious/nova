@@ -104,12 +104,22 @@ class AgentCore:
         self.conversation.tool_registry = self.tools
         self.conversation.file_manager = self.files
         self.mcp = McpBridge(self.tools)
+        from nova.extensions import ExtensionManager
+        self.extensions = ExtensionManager(self.base_dir, self.tools,
+                                           self.mcp)
+        self.extensions.register_custom_tools()
+        self.conversation.skills_provider = \
+            self.extensions.skills_prompt_block
         self.autonomy = DeliberationEngine(self.db, self.config, self.tools,
                                            self.model)
         self.conversation.goal_proposer = self.autonomy.propose_goal
         self.scheduler = Scheduler(self.db)
         self.curiosity = CuriosityEngine(self.db, self.config, self.memory,
                                          self.model)
+        self.conversation.learning = self.learning
+        self.conversation.consolidator = self.consolidator
+        self.conversation.scheduler = self.scheduler
+        self.conversation.curiosity = self.curiosity
         self._background_tasks: list[asyncio.Task] = []
         self._stopping = asyncio.Event()
 
@@ -133,34 +143,16 @@ class AgentCore:
         return recovered
 
     async def _connect_configured_mcp(self) -> None:
-        path = self.base_dir / "config" / "mcp_servers.json"
-        if not path.exists():
-            return
-        try:
-            servers = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
-            logger.warning("ignoring invalid mcp_servers.json: %s", exc)
-            return
-        if not isinstance(servers, list):
-            logger.warning("mcp_servers.json must be a JSON array; ignoring")
-            return
-        for entry in servers:
-            if not isinstance(entry, dict):
-                continue
-            name = entry.get("name")
-            command = entry.get("command")
-            if not name or not command:
-                continue
+        # Only enabled entries auto-connect; servers added through the
+        # Extensions UI start disabled and connect on explicit test/enable.
+        for entry in self.extensions.startup_mcp_entries():
             try:
-                await self.mcp.connect(
-                    str(name), str(command),
-                    [str(a) for a in entry.get("args") or []],
-                    env={str(k): str(v)
-                         for k, v in (entry.get("env") or {}).items()},
-                )
-                logger.info("connected MCP server %s", name)
+                await self.mcp.connect(entry["name"], entry["command"],
+                                       entry["args"], env=entry["env"])
+                logger.info("connected MCP server %s", entry["name"])
             except Exception as exc:  # noqa: BLE001 — MCP must not block boot
-                logger.warning("MCP server %s failed to connect: %s", name, exc)
+                logger.warning("MCP server %s failed to connect: %s",
+                               entry["name"], exc)
 
     # -- background lifecycle ---------------------------------------------------
 

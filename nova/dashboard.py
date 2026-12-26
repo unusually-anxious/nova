@@ -848,6 +848,7 @@ class ChatBody(BaseModel):
     conversation_id: str | None = Field(default=None, max_length=200)
     incognito: bool = False
     ephemeral_history: list[dict] = Field(default_factory=list, max_length=100)
+    attachments: list[dict] = Field(default_factory=list, max_length=5)
 
 
 class RenameBody(BaseModel):
@@ -871,9 +872,60 @@ class ForkBody(BaseModel):
     upto_message_id: int | None = None
 
 
+class ConvFlagsBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    pinned: bool | None = None
+    archived: bool | None = None
+
+
+class EditMessageBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    text: str = Field(min_length=1, max_length=20_000)
+
+
+class CardAckBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    status: str = Field(default="acked", pattern="^(acked|dismissed)$")
+
+
 class CustomInstructionsBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
     custom_instructions: str = Field(default="", max_length=4000)
+
+
+class CustomToolBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: str = Field(min_length=1, max_length=64)
+    type: str = Field(max_length=16)
+    description: str = Field(default="", max_length=500)
+    input_schema: dict | None = None
+    template: str | None = Field(default=None, max_length=8000)
+    url: str | None = Field(default=None, max_length=1000)
+    argv: list[str] | None = Field(default=None, max_length=32)
+
+
+class SkillBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: str = Field(min_length=1, max_length=80)
+    description: str = Field(default="", max_length=300)
+    instructions: str = Field(min_length=1, max_length=4000)
+
+
+class SkillPatchBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: str | None = Field(default=None, max_length=80)
+    description: str | None = Field(default=None, max_length=300)
+    instructions: str | None = Field(default=None, max_length=4000)
+    enabled: bool | None = None
+
+
+class McpServerBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: str = Field(min_length=1, max_length=64)
+    command: str = Field(min_length=1, max_length=500)
+    args: list[str] = Field(default_factory=list, max_length=64)
+    env_names: list[str] = Field(default_factory=list, max_length=32)
+    enabled: bool = False
 
 
 class MemoryBody(BaseModel):
@@ -1151,7 +1203,11 @@ def create_app() -> FastAPI:
             return {"status": "ok", "version": APP_VERSION}
         core = _STATE.core
         token = _session_token(request)
-        if not token or not _session_valid(core, _hash(token)):
+        if (not token or not _session_valid(core, _hash(token))) \
+                and not _auto_session_allowed(request):
+            # Loopback auto-session callers get detail too: without it
+            # the UI status stayed on "Connecting..." forever on phones
+            # whose first health call carried no session cookie yet.
             return {"status": "ok", "version": APP_VERSION}
         return {
             "status": "ok",
@@ -1255,14 +1311,16 @@ def create_app() -> FastAPI:
                    auth: AuthorizationService = Depends(get_auth)):
         auth.check("POST", "chat", actor)
         if _emergency_active(core):
+            from nova.core.chat_extras import parse_slash
             from nova.core.conversation import is_crisis
-            if not is_crisis(body.message):
+            if not is_crisis(body.message) and not parse_slash(body.message):
                 _require_not_emergency(core, "chat (model spend)")
         try:
             result = await core.conversation.handle_user_message(
                 body.message, body.conversation_id,
                 incognito=body.incognito,
-                ephemeral_history=body.ephemeral_history)
+                ephemeral_history=body.ephemeral_history,
+                attachments=body.attachments)
             generated = None
             if not body.incognito and not result.get("artifacts"):
                 from nova.file_dashboard import maybe_generate_from_chat
@@ -1278,10 +1336,11 @@ def create_app() -> FastAPI:
     async def conversations(limit: int = Query(default=100, ge=1, le=500),
                             offset: int = Query(default=0, ge=0),
                             q: str | None = Query(default=None, max_length=200),
+                            archived: bool = Query(default=False),
                             actor: dict = Depends(get_actor),
                             core: AgentCore = Depends(get_core)):
         return core.conversation.list_conversations(
-            limit=limit, offset=offset, query=q)
+            limit=limit, offset=offset, query=q, archived=archived)
 
     @app.get("/api/conversations/{conversation_id}/messages")
     async def messages(conversation_id: str,
@@ -1306,8 +1365,9 @@ def create_app() -> FastAPI:
                           auth: AuthorizationService = Depends(get_auth)):
         auth.check("POST", "chat/stream", actor)
         if _emergency_active(core):
+            from nova.core.chat_extras import parse_slash
             from nova.core.conversation import is_crisis
-            if not is_crisis(body.message):
+            if not is_crisis(body.message) and not parse_slash(body.message):
                 _require_not_emergency(core, "chat (model spend)")
         import json as _json
         async def gen():
@@ -1315,7 +1375,8 @@ def create_app() -> FastAPI:
                 async for event in core.conversation.stream_user_message(
                         body.message, body.conversation_id,
                         incognito=body.incognito,
-                        ephemeral_history=body.ephemeral_history):
+                        ephemeral_history=body.ephemeral_history,
+                        attachments=body.attachments):
                     yield {"event": event.get("type", "message"),
                            "data": _json.dumps(event, default=str)}
             except Exception as exc:  # noqa: BLE001
@@ -1366,6 +1427,111 @@ def create_app() -> FastAPI:
                              actor: dict = Depends(get_actor),
                              core: AgentCore = Depends(get_core)):
         return core.conversation.context_status(conversation_id)
+
+    @app.post("/api/conversations/{conversation_id}/flags")
+    async def conversation_flags(conversation_id: str,
+                                 body: ConvFlagsBody,
+                                 actor: dict = Depends(get_actor),
+                                 core: AgentCore = Depends(get_core),
+                                 auth: AuthorizationService = Depends(get_auth)):
+        auth.check("POST", f"conversations/{conversation_id}/flags", actor)
+        try:
+            return core.conversation.set_conversation_flags(
+                conversation_id, pinned=body.pinned,
+                archived=body.archived)
+        except ValueError as exc:
+            raise HTTPException(404, str(exc)) from exc
+
+    @app.delete("/api/conversations/{conversation_id}")
+    async def delete_conversation(conversation_id: str, request: Request,
+                                  actor: dict = Depends(get_actor),
+                                  core: AgentCore = Depends(get_core),
+                                  auth: AuthorizationService = Depends(get_auth)):
+        auth.check("DELETE", f"conversations/{conversation_id}", actor,
+                   _stepup(request), params={}, force_sensitive=True)
+        try:
+            return core.conversation.delete_conversation(conversation_id)
+        except ValueError as exc:
+            raise HTTPException(404, str(exc)) from exc
+
+    @app.post("/api/conversations/{conversation_id}/clear-pinned")
+    async def clear_pinned(conversation_id: str,
+                           actor: dict = Depends(get_actor),
+                           core: AgentCore = Depends(get_core),
+                           auth: AuthorizationService = Depends(get_auth)):
+        auth.check("POST",
+                   f"conversations/{conversation_id}/clear-pinned", actor)
+        return core.conversation.clear_pinned(conversation_id)
+
+    @app.post("/api/conversations/{conversation_id}/compact")
+    async def compact_context(conversation_id: str,
+                              actor: dict = Depends(get_actor),
+                              core: AgentCore = Depends(get_core),
+                              auth: AuthorizationService = Depends(get_auth)):
+        auth.check("POST", f"conversations/{conversation_id}/compact",
+                   actor)
+        _require_not_emergency(core, "compaction (model spend)")
+        try:
+            return await core.conversation.compact_context(conversation_id)
+        except ValueError as exc:
+            raise HTTPException(404, str(exc)) from exc
+
+    @app.post("/api/conversations/{conversation_id}/auto-consolidate")
+    async def auto_consolidate(conversation_id: str,
+                               actor: dict = Depends(get_actor),
+                               core: AgentCore = Depends(get_core),
+                               auth: AuthorizationService = Depends(get_auth)):
+        auth.check("POST",
+                   f"conversations/{conversation_id}/auto-consolidate",
+                   actor)
+        return await core.conversation.auto_consolidate(
+            conversation_id, reason="thread-switch")
+
+    @app.post("/api/messages/{message_id}/edit-resend")
+    async def edit_resend(message_id: int, body: EditMessageBody,
+                          actor: dict = Depends(get_actor),
+                          core: AgentCore = Depends(get_core),
+                          auth: AuthorizationService = Depends(get_auth)):
+        auth.check("POST", f"messages/{message_id}/edit-resend", actor)
+        _require_not_emergency(core, "edit-resend (model spend)")
+        try:
+            return await core.conversation.edit_and_resend(
+                message_id, body.text)
+        except ValueError as exc:
+            raise HTTPException(404, str(exc)) from exc
+
+    @app.get("/api/chat/mentions")
+    async def chat_mentions(q: str = Query(default="", max_length=100),
+                            actor: dict = Depends(get_actor),
+                            core: AgentCore = Depends(get_core)):
+        return core.conversation.mention_suggestions(q)
+
+    @app.get("/api/proactive-cards")
+    async def proactive_cards(actor: dict = Depends(get_actor),
+                              core: AgentCore = Depends(get_core)):
+        return core.conversation.sync_proactive_cards()
+
+    @app.post("/api/proactive-cards/{card_id}/ack")
+    async def ack_proactive_card(card_id: int, body: CardAckBody,
+                                 actor: dict = Depends(get_actor),
+                                 core: AgentCore = Depends(get_core),
+                                 auth: AuthorizationService = Depends(get_auth)):
+        auth.check("POST", f"proactive-cards/{card_id}/ack", actor)
+        try:
+            return core.conversation.ack_proactive_card(
+                card_id, body.status)
+        except ValueError as exc:
+            raise HTTPException(404, str(exc)) from exc
+
+    @app.get("/api/chat/degraded")
+    async def chat_degraded(actor: dict = Depends(get_actor),
+                            core: AgentCore = Depends(get_core)):
+        configured = core.secrets.has_api_key()
+        return {"degraded": not configured or _emergency_active(core),
+                "model_configured": configured,
+                "emergency_stop": _emergency_active(core),
+                "local_commands": "/help /status /remember /note "
+                                  "/goal /memories /reminders"}
 
     @app.get("/api/conversations/{conversation_id}/export")
     async def export_conversation(
@@ -1971,6 +2137,133 @@ def create_app() -> FastAPI:
             raise HTTPException(404, f"unknown tool {tool_name!r}")
         core.tools.set_permission(tool_name, body.allowed)
         return {"tool": tool_name, "allowed": body.allowed}
+
+    # -- extensions: custom tools, skills, MCP servers -------------------
+    # Mutations are force-sensitive (step-up; loopback auto-session
+    # audited per Kai's localhost policy). Adding an MCP server only
+    # persists config — execution requires explicit test/enable.
+
+    @app.get("/api/extensions")
+    async def extensions_overview(actor: dict = Depends(get_actor),
+                                  core: AgentCore = Depends(get_core)):
+        ext = core.extensions
+        return {"tools": core.tools.list_tools()[:500],
+                "custom_tools": ext.list_custom_tools(),
+                "skills": ext.list_skills(),
+                "mcp_servers": ext.list_mcp_servers()}
+
+    @app.post("/api/extensions/custom-tools")
+    async def custom_tool_add(body: CustomToolBody, request: Request,
+                              actor: dict = Depends(get_actor),
+                              core: AgentCore = Depends(get_core),
+                              auth: AuthorizationService = Depends(get_auth)):
+        auth.check("POST", "extensions/custom-tools", actor,
+                   _stepup(request), force_sensitive=True,
+                   params=_params(body))
+        _require_not_emergency(core, "custom tool changes")
+        return core.extensions.add_custom_tool(body.model_dump())
+
+    @app.delete("/api/extensions/custom-tools/{name}")
+    async def custom_tool_remove(name: str, request: Request,
+                                 actor: dict = Depends(get_actor),
+                                 core: AgentCore = Depends(get_core),
+                                 auth: AuthorizationService = Depends(get_auth)):
+        auth.check("DELETE", f"extensions/custom-tools/{name}", actor,
+                   _stepup(request), force_sensitive=True, params={})
+        _require_not_emergency(core, "custom tool changes")
+        return core.extensions.remove_custom_tool(name)
+
+    @app.post("/api/extensions/skills")
+    async def skill_add(body: SkillBody, request: Request,
+                        actor: dict = Depends(get_actor),
+                        core: AgentCore = Depends(get_core),
+                        auth: AuthorizationService = Depends(get_auth)):
+        auth.check("POST", "extensions/skills", actor, _stepup(request),
+                   force_sensitive=True, params=_params(body))
+        _require_not_emergency(core, "skill changes")
+        return core.extensions.add_skill(body.name, body.description,
+                                         body.instructions)
+
+    @app.patch("/api/extensions/skills/{skill_id}")
+    async def skill_update(skill_id: str, body: SkillPatchBody,
+                           request: Request,
+                           actor: dict = Depends(get_actor),
+                           core: AgentCore = Depends(get_core),
+                           auth: AuthorizationService = Depends(get_auth)):
+        auth.check("PATCH", f"extensions/skills/{skill_id}", actor,
+                   _stepup(request), force_sensitive=True,
+                   params=_params(body))
+        _require_not_emergency(core, "skill changes")
+        return core.extensions.update_skill(
+            skill_id, name=body.name, description=body.description,
+            instructions=body.instructions, enabled=body.enabled)
+
+    @app.delete("/api/extensions/skills/{skill_id}")
+    async def skill_remove(skill_id: str, request: Request,
+                           actor: dict = Depends(get_actor),
+                           core: AgentCore = Depends(get_core),
+                           auth: AuthorizationService = Depends(get_auth)):
+        auth.check("DELETE", f"extensions/skills/{skill_id}", actor,
+                   _stepup(request), force_sensitive=True, params={})
+        _require_not_emergency(core, "skill changes")
+        return core.extensions.remove_skill(skill_id)
+
+    @app.post("/api/extensions/mcp-servers")
+    async def mcp_server_add(body: McpServerBody, request: Request,
+                             actor: dict = Depends(get_actor),
+                             core: AgentCore = Depends(get_core),
+                             auth: AuthorizationService = Depends(get_auth)):
+        auth.check("POST", "extensions/mcp-servers", actor,
+                   _stepup(request), force_sensitive=True,
+                   params=_params(body))
+        _require_not_emergency(core, "MCP server changes")
+        return core.extensions.add_mcp_server(body.model_dump())
+
+    @app.post("/api/extensions/mcp-servers/{name}/test")
+    async def mcp_server_test(name: str, request: Request,
+                              actor: dict = Depends(get_actor),
+                              core: AgentCore = Depends(get_core),
+                              auth: AuthorizationService = Depends(get_auth)):
+        auth.check("POST", f"extensions/mcp-servers/{name}/test", actor,
+                   _stepup(request), force_sensitive=True, params={})
+        _require_not_emergency(core, "MCP server connection")
+        try:
+            return await core.extensions.connect_mcp(
+                name, persist_enabled=False)
+        except Exception as exc:  # noqa: BLE001 — report, never 500
+            raise HTTPException(502, f"MCP connection failed: {exc}")
+
+    @app.post("/api/extensions/mcp-servers/{name}/enable")
+    async def mcp_server_enable(name: str, request: Request,
+                                actor: dict = Depends(get_actor),
+                                core: AgentCore = Depends(get_core),
+                                auth: AuthorizationService = Depends(get_auth)):
+        auth.check("POST", f"extensions/mcp-servers/{name}/enable", actor,
+                   _stepup(request), force_sensitive=True, params={})
+        _require_not_emergency(core, "MCP server connection")
+        try:
+            return await core.extensions.connect_mcp(
+                name, persist_enabled=True)
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(502, f"MCP connection failed: {exc}")
+
+    @app.post("/api/extensions/mcp-servers/{name}/disable")
+    async def mcp_server_disable(name: str, request: Request,
+                                 actor: dict = Depends(get_actor),
+                                 core: AgentCore = Depends(get_core),
+                                 auth: AuthorizationService = Depends(get_auth)):
+        auth.check("POST", f"extensions/mcp-servers/{name}/disable", actor,
+                   _stepup(request), force_sensitive=True, params={})
+        return await core.extensions.disable_mcp(name)
+
+    @app.delete("/api/extensions/mcp-servers/{name}")
+    async def mcp_server_remove(name: str, request: Request,
+                                actor: dict = Depends(get_actor),
+                                core: AgentCore = Depends(get_core),
+                                auth: AuthorizationService = Depends(get_auth)):
+        auth.check("DELETE", f"extensions/mcp-servers/{name}", actor,
+                   _stepup(request), force_sensitive=True, params={})
+        return await core.extensions.remove_mcp(name)
 
     # -- security -----------------------------------------------------------------------------
 
