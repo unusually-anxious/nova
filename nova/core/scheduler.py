@@ -214,15 +214,16 @@ class Scheduler:
     def briefing(self, curiosity_question: str | None = None) -> dict:
         goals = self.db.query(
             "SELECT title, status, priority FROM goals "
-            "WHERE status IN ('active','planned') ORDER BY priority DESC LIMIT 5"
+            "WHERE status IN ('active','planned') "
+            "ORDER BY priority DESC, created_at, rowid LIMIT 5"
         )
         pending_ops = self.db.query(
             "SELECT id, tool_name, created_at FROM operations "
-            "WHERE state = 'awaiting_approval' ORDER BY created_at LIMIT 5"
+            "WHERE state = 'awaiting_approval' ORDER BY created_at, rowid LIMIT 5"
         )
         reviews = self.db.query(
             "SELECT id, tool_name, created_at FROM operations "
-            "WHERE state = 'needs_review' ORDER BY created_at LIMIT 5"
+            "WHERE state = 'needs_review' ORDER BY created_at, rowid LIMIT 5"
         )
         overdue = self.overdue()
         return {

@@ -231,12 +231,15 @@ class AgentCore:
         self.db.set_setting(self._PENDING_KEY, json.dumps(items))
 
     def ack_notification(self, delivery_id: str) -> bool:
-        items = self.pending_notifications()
-        kept = [i for i in items if i.get("delivery_id") != delivery_id]
-        if len(kept) == len(items):
-            return False
-        self._store_pending(kept)
-        return True
+        # Transactional read-modify-write: concurrent ack/deliver must
+        # not lose or resurrect notifications (lost-update race).
+        with self.db.tx():
+            items = self.pending_notifications()
+            kept = [i for i in items if i.get("delivery_id") != delivery_id]
+            if len(kept) == len(items):
+                return False
+            self._store_pending(kept)
+            return True
 
     async def deliver_due_reminders(self) -> list[dict]:
         """Claim due reminders and persist delivery intent atomically.
@@ -275,10 +278,11 @@ class AgentCore:
                     known.add((row["id"], row["due_at"]))
             self._store_pending(pending)
             fired = self.scheduler.due_reminders(moment)
-        fired_ids = {f["id"] for f in fired}
+        # Publish ALL pending every pass: unacked intents must replay
+        # even when unrelated reminders fired this pass (asymmetry bug
+        # starved older pending notifications until a quiet pass).
         for item in self.pending_notifications():
-            if item.get("reminder_id") in fired_ids or not fired:
-                await self.event_bus.publish("notification", dict(item))
+            await self.event_bus.publish("notification", dict(item))
         return fired
 
     async def _reminder_loop(self) -> None:
@@ -306,8 +310,10 @@ class AgentCore:
                 break
 
     def _setting_enabled(self, key: str) -> bool:
-        return self.db.get_setting(key) == "1" or bool(
-            getattr(self.config, key, False))
+        raw = self.db.get_setting(key)
+        if raw is not None:
+            return raw == "1"  # explicit DB "0" overrides config default
+        return bool(getattr(self.config, key, False))
 
     async def _maintenance_loop(self) -> None:
         first = True
@@ -319,7 +325,9 @@ class AgentCore:
                     # maintenance_prune_enabled=1. Nothing is destroyed
                     # by default.
                     if self._setting_enabled("maintenance_decay_enabled"):
-                        self.learning.apply_decay()
+                        # Opt-in is on: pass enabled=True or apply_decay
+                        # is a documented no-op.
+                        self.learning.apply_decay(enabled=True)
                         logger.info("maintenance: preference decay applied")
                     if self._setting_enabled("maintenance_prune_enabled"):
                         keep = 500
@@ -328,7 +336,7 @@ class AgentCore:
                                 "maintenance_prune_keep_max") or 500))
                         except ValueError:
                             pass
-                        pruned = self.memory.prune(keep_max=keep)
+                        pruned = self.memory.prune(keep_max=keep, enabled=True)
                         logger.info("maintenance: pruned %s memories", pruned)
                     if self._setting_enabled("retention_enabled"):
                         days = 90
@@ -349,8 +357,15 @@ class AgentCore:
                 break
 
     def emergency_stop(self) -> dict:
-        """Emergency stop: cancel in-flight ops, pause background work."""
-        summary = self.tools.emergency_stop()
+        """Emergency stop: cancel in-flight ops, pause background work.
+
+        Also propagates to registered compute backends (agent-side
+        stop), not just the local tool registry.
+        """
+        from nova.compute.tools_integration import propagate_emergency_stop
+        status = propagate_emergency_stop(self.tools)
+        summary = dict(status.get("registry_summary") or {})
+        summary["compute_propagation"] = status
         return summary
 
     async def shutdown(self) -> None:
@@ -361,11 +376,17 @@ class AgentCore:
             await asyncio.gather(*self._background_tasks,
                                  return_exceptions=True)
         self._background_tasks = []
-        # Disconnect MCP servers (bridge API is sync-disconnect).
+        # Disconnect MCP servers, awaiting each close: the sync
+        # disconnect() only schedules client.close() as a task, which
+        # loop exit could abandon (subprocess/transport leak).
         clients = getattr(self.mcp, "_clients", {})
         for name in list(clients):
             try:
-                self.mcp.disconnect(name)
+                disconnect_async = getattr(self.mcp, "disconnect_async", None)
+                if disconnect_async is not None:
+                    await disconnect_async(name)
+                else:
+                    self.mcp.disconnect(name)
             except Exception:  # noqa: BLE001
                 logger.warning("MCP disconnect failed for %s", name)
         await self.model.aclose()

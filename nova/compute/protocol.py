@@ -23,6 +23,7 @@ import json
 import secrets
 import threading
 import time
+from collections import OrderedDict
 import uuid
 from dataclasses import dataclass, field
 from typing import Any, Optional
@@ -128,6 +129,9 @@ _CATALOG_ROWS = [
 METHOD_CATALOG: dict = {row[0]: MethodInfo(*row) for row in _CATALOG_ROWS}
 
 QUOTA_CLASSES = ("read", "build", "install", "network", "sensitive")
+# Bounded retention: idempotency outcomes (incl. exec stdout) and used
+# approval nonces must not grow for the life of a long-lived agent.
+MAX_IDEMPOTENCY_RECORDS = 4096
 _QUOTA_RANK = {name: i for i, name in enumerate(QUOTA_CLASSES)}
 ENVELOPE_KINDS = ("request", "response", "event")
 
@@ -318,11 +322,18 @@ class SessionGrant:
         if self.job_ids and job_id not in self.job_ids:
             raise ComputeError("POLICY_DENIED",
                                f"job {job_id!r} outside grant")
-        if _QUOTA_RANK.get(quota_class, 99) > \
+        # quota_class is caller-asserted: enforce a floor derived from
+        # the method itself, so claiming "read" cannot slip a mutating
+        # or sensitive method under a low grant ceiling.
+        floor = ("sensitive" if info.sensitive else
+                 "build" if info.mutating else "read")
+        effective = max((quota_class, floor),
+                        key=lambda q: _QUOTA_RANK.get(q, 99))
+        if _QUOTA_RANK.get(effective, 99) > \
                 _QUOTA_RANK.get(self.quota_class_ceiling, -1):
             raise ComputeError(
                 "POLICY_DENIED",
-                f"quota_class {quota_class} above grant ceiling "
+                f"quota_class {effective} above grant ceiling "
                 f"{self.quota_class_ceiling}")
 
 
@@ -402,8 +413,8 @@ class SessionGuard:
         self._session_grants: list = []  # hello grants, intersected
         self.session_epoch = uuid.uuid4().hex
         self._last_seq = -1
-        self._idempotency: dict = {}   # key -> (method, params_hash, outcome)
-        self._used_approval_nonces: set = set()
+        self._idempotency: OrderedDict = OrderedDict()  # bounded, FIFO
+        self._used_approval_nonces: dict = {}  # nonce -> expiry epoch
         self._lock = threading.Lock()
 
     # -- auth -------------------------------------------------------------
@@ -484,6 +495,8 @@ class SessionGuard:
         with self._lock:
             self._idempotency.setdefault(
                 key, (method, params_hash(params), outcome))
+            while len(self._idempotency) > MAX_IDEMPOTENCY_RECORDS:
+                self._idempotency.popitem(last=False)
 
     def idempotency_record(self, key: str) -> Optional[dict]:
         with self._lock:
@@ -581,10 +594,16 @@ class SessionGuard:
             raise ComputeError("APPROVAL_EXPIRED", "approval token expired")
         nonce = payload.get("nonce")
         with self._lock:
+            # Prune expired nonces (their tokens fail expiry anyway);
+            # unexpired ones are never evicted (replay protection).
+            expired = [n for n, exp in self._used_approval_nonces.items()
+                       if now > exp]
+            for n in expired:
+                del self._used_approval_nonces[n]
             if nonce in self._used_approval_nonces:
                 raise ComputeError("APPROVAL_REQUIRED",
                                    "approval token already used (single-use)")
-            self._used_approval_nonces.add(nonce)
+            self._used_approval_nonces[nonce] = float(payload.get("exp", 0))
 
     def require_approval_if_sensitive(
             self, method: str, token: Optional[str],

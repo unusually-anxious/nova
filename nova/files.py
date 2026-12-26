@@ -28,7 +28,7 @@ import zipfile
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from nova.coding.workspace import CodingWorkspace, JailError
+from nova.coding.workspace import CodingError, CodingWorkspace
 
 MAX_FILE_BYTES = 10 * 1024 * 1024          # single write/read
 MAX_UPLOAD_BYTES = 25 * 1024 * 1024        # single upload / ZIP import
@@ -60,7 +60,10 @@ def _now() -> float:
 
 
 def _is_excluded(rel: PurePosixPath) -> bool:
-    parts = rel.parts
+    """Secret/cache exclusion, case-insensitive: ``.ENV``, ``.Env.local``
+    and ``.GIT/hooks`` are the same files as ``.env`` / ``.git`` on
+    case-insensitive filesystems and must not slip past by casing."""
+    parts = [p.lower() for p in rel.parts]
     if any(p in _EXCLUDE_DIRS for p in parts[:-1]):
         return True
     name = parts[-1] if parts else ""
@@ -182,10 +185,43 @@ class FileManager:
         rel = _validate_rel_path(path)
         try:
             return self._workspace(project_id).resolve(rel, must_exist=must_exist)
-        except JailError as exc:
+        except CodingError as exc:  # JailError is a CodingError
             raise FileError(str(exc)) from exc
-        except Exception as exc:  # CodingError etc.
-            raise FileError(str(exc)) from exc
+
+    def _check_not_excluded(self, project_id: str, rel: str,
+                            target: Path, op: str) -> None:
+        """Refuse secret/excluded paths by requested name AND by canonical
+        (symlink-resolved) path: a public-looking symlink to ``.env``, or
+        a symlinked directory into ``.git``, is still ``.env`` / ``.git``."""
+        if _is_excluded(PurePosixPath(rel)):
+            raise FileError(f"refusing to {op} secret/excluded file: {rel}")
+        root = self._workspace(project_id).root.resolve()
+        canonical = target.resolve()
+        if canonical == root:
+            return
+        if root not in canonical.parents:
+            raise FileError(f"path escapes the project: {rel}")
+        canon_rel = canonical.relative_to(root).as_posix()
+        if _is_excluded(PurePosixPath(canon_rel)):
+            raise FileError(
+                f"refusing to {op} secret/excluded file: {rel} "
+                f"(resolves to {canon_rel})")
+
+    def _resolve_checked(self, project_id: str, rel: str, op: str,
+                         must_exist: bool = False) -> Path:
+        if _is_excluded(PurePosixPath(rel)):
+            raise FileError(f"refusing to {op} secret/excluded file: {rel}")
+        target = self._resolve(project_id, rel, must_exist=must_exist)
+        self._check_not_excluded(project_id, rel, target, op)
+        return target
+
+    def _recheck(self, project_id: str, rel: str, op: str,
+                 must_exist: bool = False) -> Path:
+        """Canonical recheck immediately before the effect, so a symlink
+        swapped in after the first check cannot redirect the operation
+        onto a secret/excluded target."""
+        return self._resolve_checked(project_id, rel, op,
+                                     must_exist=must_exist)
 
     def _project_size(self, project_id: str) -> int:
         root = self.projects_dir / project_id
@@ -282,13 +318,14 @@ class FileManager:
                 "type": mimetypes.guess_type(path.name)[0] or
                 "application/octet-stream",
                 "size_bytes": st.st_size, "modified_at": st.st_mtime,
-                "status": "created" if st.st_size is not None else "unknown"}
+                "status": "created"}
 
     def create_directory(self, project_id: str, path: str) -> dict:
         rel = _validate_rel_path(path)
-        target = self._resolve(project_id, rel)
+        target = self._resolve_checked(project_id, rel, "create directory in")
         if target.exists() and not target.is_dir():
             raise FileError(f"{rel} exists and is not a directory")
+        target = self._recheck(project_id, rel, "create directory in")
         target.mkdir(parents=True, exist_ok=True)
         self._audit("create_directory", {"project": project_id, "path": rel})
         return {"project": project_id, "path": rel, "status": "created"}
@@ -296,18 +333,17 @@ class FileManager:
     def write_file(self, project_id: str, path: str, content: str,
                    overwrite: bool = False) -> dict:
         rel = _validate_rel_path(path)
-        if _is_excluded(PurePosixPath(rel)):
-            raise FileError(f"refusing to write secret/excluded file: {rel}")
         data = str(content).encode("utf-8")
         if len(data) > MAX_FILE_BYTES:
             raise FileError(f"file too large (limit {MAX_FILE_BYTES} bytes)")
-        target = self._resolve(project_id, rel)
+        target = self._resolve_checked(project_id, rel, "write")
         existed = target.exists()
         if existed and not overwrite:
             raise FileError(f"{rel} already exists; pass overwrite=true to replace")
         if target.is_dir():
             raise FileError(f"{rel} is a directory")
         self._check_quota(project_id, len(data))
+        target = self._recheck(project_id, rel, "write")
         _atomic_write(target, data)
         # Verify on disk before claiming success.
         if not target.is_file() or target.stat().st_size != len(data):
@@ -322,9 +358,9 @@ class FileManager:
 
     def read_file(self, project_id: str, path: str) -> dict:
         rel = _validate_rel_path(path)
-        if _is_excluded(PurePosixPath(rel)):
-            raise FileError(f"refusing to read secret/excluded file: {rel}")
-        target = self._resolve(project_id, rel, must_exist=True)
+        target = self._resolve_checked(project_id, rel, "read",
+                                       must_exist=True)
+        target = self._recheck(project_id, rel, "read", must_exist=True)
         if not target.is_file():
             raise FileError(f"{rel} is not a file")
         if target.stat().st_size > MAX_FILE_BYTES:
@@ -358,7 +394,9 @@ class FileManager:
         if not confirm:
             raise FileError("deleting a file requires confirmation")
         rel = _validate_rel_path(path)
-        target = self._resolve(project_id, rel, must_exist=True)
+        target = self._resolve_checked(project_id, rel, "delete",
+                                       must_exist=True)
+        target = self._recheck(project_id, rel, "delete", must_exist=True)
         if target.is_dir():
             shutil.rmtree(target)
         else:
@@ -369,11 +407,16 @@ class FileManager:
     def move_file(self, project_id: str, source: str, destination: str,
                   overwrite: bool = False) -> dict:
         src_rel, dst_rel = _validate_rel_path(source), _validate_rel_path(destination)
-        src = self._resolve(project_id, src_rel, must_exist=True)
-        dst = self._resolve(project_id, dst_rel)
+        # Both ends: moving .env to a public name exfiltrates it, moving
+        # a public file onto .env overwrites the secret store.
+        src = self._resolve_checked(project_id, src_rel, "move",
+                                    must_exist=True)
+        dst = self._resolve_checked(project_id, dst_rel, "move onto")
         if dst.exists() and not overwrite:
             raise FileError(f"{dst_rel} already exists")
         dst.parent.mkdir(parents=True, exist_ok=True)
+        src = self._recheck(project_id, src_rel, "move", must_exist=True)
+        dst = self._recheck(project_id, dst_rel, "move onto")
         os.replace(src, dst)
         self._audit("move_file", {"project": project_id, "from": src_rel,
                                   "to": dst_rel})
@@ -393,7 +436,8 @@ class FileManager:
             base, base_rel = ws.root, "."
         else:
             base_rel = _validate_rel_path(path)
-            base = self._resolve(project_id, base_rel, must_exist=True)
+            base = self._resolve_checked(project_id, base_rel, "list",
+                                         must_exist=True)
         if not base.is_dir():
             raise FileError(f"{path} is not a directory")
         entries, truncated = [], False
@@ -404,6 +448,17 @@ class FileManager:
                 full = Path(dirpath) / name
                 rel = full.relative_to(ws.root).as_posix()
                 if _is_excluded(PurePosixPath(rel)):
+                    continue
+                # A symlink entry pointing at a secret (or out of the
+                # project) is not listed under its public name.
+                canonical = full.resolve()
+                if ws.root.resolve() not in canonical.parents and \
+                        canonical != ws.root.resolve():
+                    continue
+                canon_rel = canonical.relative_to(
+                    ws.root.resolve()).as_posix() \
+                    if canonical != ws.root.resolve() else "."
+                if canon_rel != "." and _is_excluded(PurePosixPath(canon_rel)):
                     continue
                 entries.append({
                     "path": rel, "name": name,
@@ -426,13 +481,20 @@ class FileManager:
         ws = self._workspace(project_id)
         results = []
         for dirpath, dirnames, filenames in os.walk(ws.root):
-            dirnames[:] = [d for d in dirnames if d not in _EXCLUDE_DIRS
+            dirnames[:] = [d for d in dirnames
+                           if d.lower() not in _EXCLUDE_DIRS
                            and not os.path.islink(os.path.join(dirpath, d))]
             for name in sorted(filenames):
                 full = Path(dirpath) / name
                 rel = full.relative_to(ws.root).as_posix()
                 if _is_excluded(PurePosixPath(rel)):
                     continue
+                canonical = full.resolve()
+                if ws.root.resolve() not in canonical.parents:
+                    continue  # symlink out of the project: never searched
+                if _is_excluded(PurePosixPath(
+                        canonical.relative_to(ws.root.resolve()).as_posix())):
+                    continue  # symlink to a secret under a public name
                 hit = {"path": rel, "name_match": needle.lower() in name.lower(),
                        "matches": []}
                 if full.stat().st_size <= MAX_FILE_BYTES:
@@ -517,21 +579,23 @@ class FileManager:
             raise FileError("invalid upload filename")
         if len(data) > MAX_UPLOAD_BYTES:
             raise FileError(f"upload too large (limit {MAX_UPLOAD_BYTES} bytes)")
-        if _is_excluded(PurePosixPath(name)):
-            raise FileError(f"refusing to import secret/excluded file: {name}")
+        # The whole destination is checked, not just the filename:
+        # importing into .git/hooks (or a symlinked dir resolving there)
+        # would plant an executable git hook.
         rel = name if dest_dir in (".", "") else \
             f"{_validate_rel_path(dest_dir)}/{name}"
-        target = self._resolve(project_id, rel)
+        target = self._resolve_checked(project_id, rel, "import")
         if target.exists():
             stem, suffix = Path(name).stem, Path(name).suffix
             for n in range(1, 1000):
                 candidate = f"{stem}-{n}{suffix}"
                 rel = candidate if dest_dir in (".", "") else \
                     f"{_validate_rel_path(dest_dir)}/{candidate}"
-                target = self._resolve(project_id, rel)
+                target = self._resolve_checked(project_id, rel, "import")
                 if not target.exists():
                     break
         self._check_quota(project_id, len(data))
+        target = self._recheck(project_id, rel, "import")
         _atomic_write(target, data)
         info = self._file_info(project_id, rel, target)
         info["status"] = "imported"
@@ -590,7 +654,7 @@ class FileManager:
                 payload = archive.read(info)
                 if len(payload) != info.file_size:
                     raise FileError("entry size mismatch")
-                target = self._resolve(proj["id"], rel)
+                target = self._resolve_checked(proj["id"], rel, "import")
                 _atomic_write(target, payload)
                 written.append(rel)
             except Exception as exc:
@@ -621,7 +685,10 @@ class FileManager:
             base, label = ws.root, proj["name"]
         else:
             rel = _validate_rel_path(path)
-            base = self._resolve(project_id, rel, must_exist=True)
+            # Exporting .git itself (or a symlink resolving to it / to
+            # .env) is refused, not silently included file by file.
+            base = self._resolve_checked(project_id, rel, "export",
+                                         must_exist=True)
             label = f"{proj['name']}-{Path(rel).name}"
         stamp = time.strftime("%Y%m%d-%H%M%S", time.gmtime())
         safe = re.sub(r"[^A-Za-z0-9._-]+", "-", label).strip("-") or "export"
@@ -632,14 +699,12 @@ class FileManager:
         try:
             with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as zf:
                 if base.is_file():
-                    if _is_excluded(PurePosixPath(base.name)):
-                        raise FileError("refusing to export secret/excluded file")
                     zf.write(base, base.name)
                     count = 1
                 else:
                     for dirpath, dirnames, filenames in os.walk(base):
                         dirnames[:] = [d for d in dirnames
-                                       if d not in _EXCLUDE_DIRS
+                                       if d.lower() not in _EXCLUDE_DIRS
                                        and not os.path.islink(
                                            os.path.join(dirpath, d))]
                         for fname in sorted(filenames):
@@ -648,6 +713,16 @@ class FileManager:
                                 continue
                             arc = full.relative_to(base).as_posix()
                             if _is_excluded(PurePosixPath(arc)):
+                                continue
+                            # Canonical path relative to the project:
+                            # catches excluded ancestors the arc name
+                            # (relative to the export base) would hide.
+                            canonical = full.resolve()
+                            if ws.root.resolve() not in canonical.parents:
+                                continue
+                            if _is_excluded(PurePosixPath(
+                                    canonical.relative_to(
+                                        ws.root.resolve()).as_posix())):
                                 continue
                             zf.write(full, arc)
                             count += 1
@@ -676,16 +751,17 @@ class FileManager:
                             or not path.is_file():
                         raise FileError("export no longer available")
                     return path, artifact["name"]
-                target = self._resolve(artifact["project"], artifact["path"],
-                                       must_exist=True)
+                target = self._resolve_checked(
+                    artifact["project"], artifact["path"], "download",
+                    must_exist=True)
                 return target, artifact["name"]
         raise FileError(f"unknown artifact: {artifact_id!r}")
 
     def download_path(self, project_id: str, path: str) -> tuple[Path, str]:
         rel = _validate_rel_path(path)
-        if _is_excluded(PurePosixPath(rel)):
-            raise FileError("refusing to download secret/excluded file")
-        target = self._resolve(project_id, rel, must_exist=True)
+        target = self._resolve_checked(project_id, rel, "download",
+                                       must_exist=True)
+        target = self._recheck(project_id, rel, "download", must_exist=True)
         if not target.is_file():
             raise FileError(f"{rel} is not a file; export it as ZIP instead")
         self._audit("download_file", {"project": project_id, "path": rel})

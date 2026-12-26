@@ -24,6 +24,7 @@ import subprocess
 import sys
 import threading
 import uuid
+from collections import OrderedDict
 from typing import Optional
 
 from nova.coding.workspace import allowlisted_env, is_secret_env
@@ -52,7 +53,7 @@ class _BaseClient:
         self.protocol_version: Optional[str] = None
         self.session_epoch: Optional[str] = None
         self.last_op_id: Optional[str] = None
-        self._known_op_ids: set = set()
+        self._known_op_ids: OrderedDict = OrderedDict()  # bounded FIFO
         self._closed = False
 
     # -- handshake ---------------------------------------------------------
@@ -118,7 +119,9 @@ class _BaseClient:
         result = response.get("result") or {}
         if isinstance(result, dict) and result.get("op_id"):
             self.last_op_id = result["op_id"]
-            self._known_op_ids.add(result["op_id"])
+            self._known_op_ids[result["op_id"]] = None
+            while len(self._known_op_ids) > 1000:
+                self._known_op_ids.popitem(last=False)
         return result
 
     def call(self, method: str, params: Optional[dict] = None, **kw) -> dict:

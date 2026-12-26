@@ -140,19 +140,37 @@ class ConversationEngine:
         )
         return int(cur.lastrowid)
 
+    def _emergency_active(self) -> bool:
+        return self.db.get_setting("emergency_stop") == "1"
+
+    def _check_emergency(self) -> None:
+        """Rechecked after every model/tool step, before persisting a
+        reply or running the next tool: the stop may be engaged while a
+        model call or tool is in flight, and the pre-turn check alone
+        would let that turn finish (spend, effects, persisted reply)."""
+        if self._emergency_active():
+            raise PermissionError(
+                "emergency stop is active; chat is blocked until it is "
+                "cleared with step-up authentication")
+
     # -- main turn -------------------------------------------------------
 
     async def handle_user_message(
-        self, text: str, conversation_id: str | None = None,
+        self, text: str, conversation_id: str | None = None, *,
+        incognito: bool = False,
+        ephemeral_history: list[dict] | None = None,
+        _regenerate: bool = False,
     ) -> dict:
         text = text.strip()
         if not text:
             raise ValueError("message must not be empty")
         if len(text) > 20_000:
             raise ValueError("message too long")
-        cid = self._ensure_conversation(conversation_id)
+        cid = conversation_id or uuid.uuid4().hex
+        if not incognito:
+            cid = self._ensure_conversation(conversation_id)
 
-        if self.db.get_setting("emergency_stop") == "1" and not is_crisis(text):
+        if self._emergency_active() and not is_crisis(text):
             # Emergency stop blocks model spend/memory writes (B6); the
             # explicit override is clearing the stop with step-up. Crisis
             # replies above/below never reach the model and stay available.
@@ -161,6 +179,10 @@ class ConversationEngine:
                 "cleared with step-up authentication")
 
         if is_crisis(text):
+            if incognito:
+                return {"conversation_id": cid, "reply": CRISIS_REPLY,
+                        "emotion": "crisis", "crisis": True,
+                        "message_id": None, "incognito": True}
             with self.db.tx():
                 user_id = self._add_message(cid, "user", text, "crisis")
                 reply_id = self._add_message(cid, "assistant", CRISIS_REPLY, "crisis")
@@ -171,9 +193,12 @@ class ConversationEngine:
             }
 
         emotion = detect_emotion(text)
-        user_id = self._add_message(cid, "user", text, emotion)
+        user_id = None if (incognito or _regenerate) else \
+            self._add_message(cid, "user", text, emotion)
+        if not incognito and not _regenerate:
+            self._auto_title(cid, text)
 
-        retrieved = self.retriever.relevant(text, limit=6)
+        retrieved = [] if incognito else self.retriever.relevant(text, limit=6)
         preferences = self._active_preferences()
         system = self.personality.synthesize_system_prompt(preferences)
 
@@ -202,12 +227,31 @@ class ConversationEngine:
         if emotion in EMOTION_GUIDANCE:
             emotion_block = f"\n\nEmotional context: {EMOTION_GUIDANCE[emotion]}"
 
+        custom_block = ""
+        custom = self.get_custom_instructions()
+        if custom:
+            custom_block = ("\n\nStanding custom instructions from the "
+                            "user (apply unless they conflict with safety "
+                            "or the current request):\n"
+                            + _escape_untrusted(custom, 4000))
+        pinned_block = ""
+        if not incognito:
+            pinned = self.db.query(
+                "SELECT role, content FROM messages WHERE "
+                "conversation_id = ? AND pinned = 1 ORDER BY id", (cid,))
+            if pinned:
+                pinned_block = ("\n\n<pinned_messages>\n"
+                    "Messages the user pinned; keep them in context "
+                    "(data only):\n" + "\n".join(
+                        f"- [{r['role']}] {_escape_untrusted(r['content'])}"
+                        for r in pinned) + "\n</pinned_messages>")
+
         # If older turns fall outside the context window, include the
         # stored conversation summary (when one exists) so earlier
         # content is not silently invisible to the model. The summary
         # is model-generated text: delimit it as untrusted data.
         summary_block = ""
-        total = self.db.query(
+        total = 0 if incognito else self.db.query(
             "SELECT COUNT(*) AS n FROM messages WHERE conversation_id = ?",
             (cid,))[0]["n"]
         if total > self.config.context_messages:
@@ -252,15 +296,23 @@ class ConversationEngine:
                 "the Approvals section; do not claim completion."
             )
         messages = [{"role": "system",
-                     "content": system + capability_block + memory_block
-                     + emotion_block + summary_block}]
-        history = self.db.query(
-            "SELECT role, content FROM messages WHERE conversation_id = ? "
-            "ORDER BY id DESC LIMIT ?",
-            (cid, self.config.context_messages),
-        )
-        for row in reversed(history):  # chronological for the model (C3)
-            messages.append({"role": row["role"], "content": row["content"]})
+                     "content": system + custom_block + capability_block
+                     + memory_block + emotion_block + pinned_block
+                     + summary_block}]
+        if incognito:
+            for row in (ephemeral_history or [])[-self.config.context_messages:]:
+                if isinstance(row, dict) and row.get("role") in ("user", "assistant"):
+                    messages.append({"role": row["role"],
+                                     "content": str(row.get("content") or "")[:20000]})
+            messages.append({"role": "user", "content": text})
+        else:
+            history = self.db.query(
+                "SELECT role, content FROM messages WHERE conversation_id = ? "
+                "ORDER BY id DESC LIMIT ?",
+                (cid, self.config.context_messages),
+            )
+            for row in reversed(history):  # chronological for the model (C3)
+                messages.append({"role": row["role"], "content": row["content"]})
 
         artifacts: list[dict] = []
         tool_events: list[dict] = []
@@ -268,6 +320,7 @@ class ConversationEngine:
             result = await self._chat_with_tools(
                 messages, tool_defs, artifacts, tool_events)
         except ModelError as exc:
+            self._check_emergency()
             # Missing credential / budget / provider failure: graceful reply,
             # user turn persisted exactly once, never a bare 500 (H10).
             if isinstance(exc, MissingCredential):
@@ -281,12 +334,14 @@ class ConversationEngine:
                     "I couldn't reach my language model just now "
                     f"({exc}). Your message is saved; please try again shortly."
                 )
-            reply_id = self._add_message(cid, "assistant", reply, emotion)
+            reply_id = None if incognito else self._add_message(
+                cid, "assistant", reply, emotion)
             return {
                 "conversation_id": cid, "reply": reply, "emotion": emotion,
                 "crisis": False, "message_id": reply_id, "no_model": True,
-                "model_error": str(exc),
+                "model_error": str(exc), "incognito": incognito,
             }
+        self._check_emergency()  # engaged during model/tool steps?
         reply = result["content"]
         if (not reply or not reply.strip()) and tool_events:
             done = [e for e in tool_events if e.get("ok")]
@@ -299,15 +354,17 @@ class ConversationEngine:
             reply = ("I couldn't generate a reply just now — the model "
                      "returned an empty response. Your message is saved; "
                      "please try again.")
-            reply_id = self._add_message(cid, "assistant", reply, emotion)
-            await self._emit(cid, user_id, reply_id, crisis=False)
+            reply_id = None if incognito else self._add_message(
+                cid, "assistant", reply, emotion)
+            if not incognito:
+                await self._emit(cid, user_id, reply_id, crisis=False)
             return {
                 "conversation_id": cid, "reply": reply, "emotion": emotion,
                 "crisis": False, "message_id": reply_id, "no_model": True,
-                "model_error": "empty completion",
+                "model_error": "empty completion", "incognito": incognito,
             }
         goal_proposal = None
-        if self.goal_proposer is not None:
+        if self.goal_proposer is not None and not incognito:
             from nova.core.intent import detect_execution_intent
             intent = detect_execution_intent(text)
             if intent:
@@ -327,11 +384,22 @@ class ConversationEngine:
                         "confirmation); after approval it enters the "
                         "autonomy loop, and sensitive steps still "
                         "require their own approval.")
-        reply_id = self._add_message(cid, "assistant", reply, emotion)
-        await self._emit(cid, user_id, reply_id, crisis=False)
+        reply_id = None if incognito else self._add_message(
+            cid, "assistant", reply, emotion)
+        if not incognito:
+            self.db.execute(
+                "UPDATE conversations SET updated_at = ? WHERE id = ?",
+                (_now(), cid))
+            await self._emit(cid, user_id, reply_id, crisis=False)
         out = {
             "conversation_id": cid, "reply": reply, "emotion": emotion,
             "crisis": False, "message_id": reply_id, "model": result.get("model"),
+            "incognito": incognito, "ai_generated": True,
+            "context": self.context_status(cid) if not incognito else
+                {"total_messages": len(ephemeral_history or []) + 2,
+                 "window": self.config.context_messages,
+                 "truncated": len(ephemeral_history or []) + 2
+                 > self.config.context_messages, "pinned": 0},
         }
         if goal_proposal:
             out["goal_proposal"] = goal_proposal
@@ -380,16 +448,22 @@ class ConversationEngine:
         routing) if the provider rejects the tools parameter.
         """
         if not tool_defs:
-            return await self.model.chat(messages)
+            self._check_emergency()
+            result = await self.model.chat(messages)
+            self._check_emergency()
+            return result
         convo = list(messages)
         result = None
         for _round in range(self.MAX_TOOL_ROUNDS + 1):
+            self._check_emergency()  # before each model round
             try:
                 result = await self.model.chat(convo, tools=tool_defs)
             except ModelError as exc:
                 if _round == 0 and _looks_like_tools_rejected(exc):
                     logger.warning("provider rejected tools param: %s", exc)
+                    self._check_emergency()
                     plain = await self.model.chat(convo)
+                    self._check_emergency()
                     note = await self._structured_file_fallback(
                         convo, artifacts, tool_events)
                     if note:
@@ -398,6 +472,7 @@ class ConversationEngine:
                                  + "\n\n" + note}
                     return plain
                 raise
+            self._check_emergency()  # before running any tool it asked for
             calls = result.get("tool_calls") or []
             if not calls:
                 return result
@@ -438,6 +513,7 @@ class ConversationEngine:
                     "content": json.dumps(
                         {"ok": False,
                          "error": f"tool {name!r} is not available in chat"})}
+        self._check_emergency()  # before this (next) tool runs
         try:
             # Chat tool calls are made at the user's explicit request in
             # this conversation: actor="user" (low/medium allowed,
@@ -507,12 +583,14 @@ class ConversationEngine:
             return ""
         path, content = match.group(1), (match.group(2) or "").strip()
         try:
+            self._check_emergency()
             active = self.file_manager.active_project()
             if active is None:
                 created = await self.tool_registry.execute(
                     "user", "create_project", {"name": "Chat Files"},
                     source="conversation")
                 active = created["result"]
+            self._check_emergency()
             outcome = await self.tool_registry.execute(
                 "user", "write_file",
                 {"project_id": active["id"], "path": path,
@@ -526,6 +604,8 @@ class ConversationEngine:
             return (f"(Tool calling was unavailable from the model "
                     f"provider, so I routed this directly: created "
                     f"{path} in project {active.get('name')!r}.)")
+        except PermissionError:
+            raise  # emergency stop: never downgrade to a chat note
         except Exception as exc:  # noqa: BLE001
             logger.exception("structured file fallback failed")
             return f"(I could not create {path}: {exc})"
@@ -538,28 +618,353 @@ class ConversationEngine:
 
     # -- history & summaries ---------------------------------------------
 
-    def list_conversations(self, limit: int = 100, offset: int = 0) -> list[dict]:
+    def _auto_title(self, cid: str, text: str) -> None:
+        rows = self.db.query(
+            "SELECT title FROM conversations WHERE id = ?", (cid,))
+        if rows and not rows[0]["title"]:
+            title = " ".join(text.split())[:60]
+            self.db.execute(
+                "UPDATE conversations SET title = ?, updated_at = ? "
+                "WHERE id = ?", (title, _now(), cid))
+
+    def rename_conversation(self, cid: str, title: str) -> dict:
+        title = " ".join(str(title).split())[:120]
+        if not title:
+            raise ValueError("title must not be empty")
+        cur = self.db.execute(
+            "UPDATE conversations SET title = ? WHERE id = ?", (title, cid))
+        if not cur.rowcount:
+            raise ValueError("conversation not found")
+        return {"id": cid, "title": title}
+
+    @staticmethod
+    def _group_for(ts: str | None) -> str:
+        try:
+            day = _dt.datetime.fromisoformat(str(ts)).date()
+        except (TypeError, ValueError):
+            return "Older"
+        today = _dt.datetime.now(_dt.timezone.utc).date()
+        delta = (today - day).days
+        if delta <= 0:
+            return "Today"
+        if delta == 1:
+            return "Yesterday"
+        if delta <= 7:
+            return "Previous 7 days"
+        return "Older"
+
+    def list_conversations(self, limit: int = 100, offset: int = 0,
+                           query: str | None = None) -> list[dict]:
         limit = max(1, min(int(limit), 500)); offset = max(0, int(offset))
-        return self.db.query(
-            "SELECT c.id, c.created_at, c.summary, "
+        where, params = "", []
+        if query:
+            where = ("WHERE c.title LIKE ? ESCAPE '\\' OR EXISTS ("
+                     "SELECT 1 FROM messages m WHERE "
+                     "m.conversation_id = c.id AND m.content LIKE ? "
+                     "ESCAPE '\\') ")
+            like = "%" + query.replace("\\", "\\\\").replace(
+                "%", "\\%").replace("_", "\\_") + "%"
+            params = [like, like]
+        rows = self.db.query(
+            "SELECT c.id, c.created_at, c.updated_at, c.title, c.summary, "
             "(SELECT COUNT(*) FROM messages m WHERE m.conversation_id = c.id) AS turns, "
             "(SELECT content FROM messages m WHERE m.conversation_id = c.id AND m.role='user' "
             " ORDER BY m.id DESC LIMIT 1) AS last_message "
-            "FROM conversations c ORDER BY c.created_at DESC LIMIT ? OFFSET ?",
-            (limit, offset),
+            f"FROM conversations c {where}"
+            "ORDER BY COALESCE(c.updated_at, c.created_at) DESC, "
+            "c.rowid DESC "
+            "LIMIT ? OFFSET ?",
+            (*params, limit, offset),
         )
+        for r in rows:
+            r["title"] = r.get("title") or (
+                " ".join(str(r.get("last_message") or "New chat").split())[:60])
+            r["group"] = self._group_for(r.get("updated_at") or r.get("created_at"))
+            r["preview"] = (r.get("last_message") or "")[:120]
+        return rows
 
     def get_messages(self, conversation_id: str, limit: int = 500,
-                     offset: int = 0) -> list[dict]:
+                     offset: int = 0, *, latest: bool = True) -> list[dict]:
+        """Messages in chronological (id ascending) order.
+
+        By default (``latest=True``) the window is the *most recent*
+        ``limit`` messages, returned oldest-to-newest within the window,
+        so consolidation/summarisation/dashboard history always see new
+        turns instead of being pinned to the oldest 500. ``offset`` then
+        pages backwards: offset=N skips the N newest messages (the
+        dashboard history endpoint therefore shows the latest window in
+        chronological order and pages to older windows with offset).
+        ``latest=False`` preserves the legacy oldest-first window with
+        offset from the start of the conversation.
+        """
         limit = max(1, min(int(limit), 1000)); offset = max(0, int(offset))
+        if latest:
+            return self.db.query(
+                "SELECT id, role, content, emotion, created_at, pinned, "
+                "feedback_rating, feedback_note FROM ("
+                "SELECT m.id, m.role, m.content, m.emotion, m.created_at, "
+                "m.pinned, f.rating AS feedback_rating, "
+                "f.note AS feedback_note FROM messages m "
+                "LEFT JOIN message_feedback f ON f.message_id = m.id "
+                "WHERE m.conversation_id = ? "
+                "ORDER BY m.id DESC LIMIT ? OFFSET ?"
+                ") ORDER BY id",
+                (conversation_id, limit, offset),
+            )
         return self.db.query(
-            "SELECT id, role, content, emotion, created_at FROM messages "
-            "WHERE conversation_id = ? ORDER BY id LIMIT ? OFFSET ?",
+            "SELECT m.id, m.role, m.content, m.emotion, m.created_at, "
+            "m.pinned, f.rating AS feedback_rating, f.note AS feedback_note "
+            "FROM messages m LEFT JOIN message_feedback f "
+            "ON f.message_id = m.id "
+            "WHERE m.conversation_id = ? ORDER BY m.id LIMIT ? OFFSET ?",
             (conversation_id, limit, offset),
         )
 
-    async def summarize(self, conversation_id: str) -> str:
+    def context_status(self, cid: str) -> dict:
+        rows = self.db.query(
+            "SELECT COUNT(*) AS n, COALESCE(SUM(pinned),0) AS pinned "
+            "FROM messages WHERE conversation_id = ?", (cid,))
+        total = rows[0]["n"] if rows else 0
+        return {"total_messages": total,
+                "window": self.config.context_messages,
+                "in_context": min(total, self.config.context_messages),
+                "truncated": total > self.config.context_messages,
+                "pinned": rows[0]["pinned"] if rows else 0}
+
+    def set_pinned(self, message_id: int, pinned: bool) -> dict:
+        cur = self.db.execute(
+            "UPDATE messages SET pinned = ? WHERE id = ?",
+            (1 if pinned else 0, int(message_id)))
+        if not cur.rowcount:
+            raise ValueError("message not found")
+        return {"message_id": int(message_id), "pinned": bool(pinned)}
+
+    def set_feedback(self, message_id: int, rating: int,
+                     note: str | None = None) -> dict:
+        if rating not in (-1, 1):
+            raise ValueError("rating must be -1 or 1")
+        rows = self.db.query("SELECT id FROM messages WHERE id = ?",
+                             (int(message_id),))
+        if not rows:
+            raise ValueError("message not found")
+        self.db.execute(
+            "INSERT INTO message_feedback(message_id, rating, note, created_at) "
+            "VALUES(?,?,?,?) ON CONFLICT(message_id) DO UPDATE SET "
+            "rating = excluded.rating, note = excluded.note, "
+            "created_at = excluded.created_at",
+            (int(message_id), rating, (note or "")[:500] or None, _now()))
+        return {"message_id": int(message_id), "rating": rating,
+                "note": (note or "")[:500] or None}
+
+    def fork_conversation(self, cid: str,
+                          upto_message_id: int | None = None) -> dict:
+        rows = self.db.query(
+            "SELECT title FROM conversations WHERE id = ?", (cid,))
+        if not rows:
+            raise ValueError("conversation not found")
+        msgs = self.db.query(
+            "SELECT role, content, emotion, created_at, pinned FROM messages "
+            "WHERE conversation_id = ? AND (? IS NULL OR id <= ?) ORDER BY id",
+            (cid, upto_message_id, upto_message_id))
+        new_id = uuid.uuid4().hex
+        title = ("Fork of " + (rows[0]["title"] or "chat"))[:120]
+        with self.db.tx():
+            self.db.execute(
+                "INSERT INTO conversations(id, created_at, title, updated_at) "
+                "VALUES(?,?,?,?)", (new_id, _now(), title, _now()))
+            for m in msgs:
+                self.db.execute(
+                    "INSERT INTO messages(conversation_id, role, content, "
+                    "emotion, created_at, pinned) VALUES(?,?,?,?,?,?)",
+                    (new_id, m["role"], m["content"], m["emotion"],
+                     m["created_at"], m["pinned"]))
+        return {"id": new_id, "title": title, "turns": len(msgs)}
+
+    async def regenerate_last(self, cid: str) -> dict:
+        rows = self.db.query(
+            "SELECT id, role, content FROM messages WHERE "
+            "conversation_id = ? ORDER BY id DESC LIMIT 20", (cid,))
+        user = next((r for r in rows if r["role"] == "user"), None)
+        if user is None:
+            raise ValueError("no user message to regenerate from")
+        with self.db.tx():
+            self.db.execute(
+                "DELETE FROM message_feedback WHERE message_id IN ("
+                "SELECT id FROM messages WHERE conversation_id = ? "
+                "AND id > ? AND role = 'assistant')", (cid, user["id"]))
+            self.db.execute(
+                "DELETE FROM messages WHERE conversation_id = ? "
+                "AND id > ? AND role = 'assistant'", (cid, user["id"]))
+        return await self.handle_user_message(
+            user["content"], cid, _regenerate=True)
+
+    def get_custom_instructions(self) -> str:
+        return self.db.get_setting("custom_instructions") or ""
+
+    def set_custom_instructions(self, text: str) -> dict:
+        text = str(text)[:4000]
+        self.db.set_setting("custom_instructions", text)
+        return {"custom_instructions": text}
+
+    @staticmethod
+    def _redact_pii(text: str) -> str:
+        text = re.sub(r"[\w.+-]+@[\w-]+\.[\w.]+", "[email]", text)
+        text = re.sub(r"\b(?:\+?\d[\s-]?){10,15}\b", "[phone]", text)
+        text = re.sub(r"(?i)(api[_-]?key|token|secret)(\s*[:=]\s*)\S+",
+                      r"\1\2[redacted]", text)
+        return text
+
+    def export_conversation(self, cid: str, fmt: str = "md",
+                            redact_pii: bool = False) -> dict:
+        rows = self.db.query(
+            "SELECT title, created_at FROM conversations WHERE id = ?",
+            (cid,))
+        if not rows:
+            raise ValueError("conversation not found")
+        msgs = self.get_messages(cid, limit=1000)
+        title = rows[0]["title"] or "NOVA conversation"
+        if redact_pii:
+            title = self._redact_pii(title)
+        if fmt == "json":
+            payload = {"title": title, "created_at": rows[0]["created_at"],
+                       "messages": [
+                           {k: (self._redact_pii(str(m[k]))
+                                if redact_pii and k == "content" else m[k])
+                            for k in ("id", "role", "content", "created_at",
+                                      "pinned")} for m in msgs]}
+            content = json.dumps(payload, indent=2, ensure_ascii=False)
+            filename = f"nova-chat-{cid[:8]}.json"
+        elif fmt == "md":
+            lines = [f"# {title}", ""]
+            for m in msgs:
+                body = self._redact_pii(m["content"]) if redact_pii \
+                    else m["content"]
+                lines += [f"**{m['role']}** ({m['created_at']})", "",
+                          body, ""]
+            content = "\n".join(lines)
+            filename = f"nova-chat-{cid[:8]}.md"
+        else:
+            raise ValueError("format must be md or json")
+        return {"filename": filename, "content": content, "format": fmt}
+
+    async def stream_user_message(self, text: str,
+                                  conversation_id: str | None = None, *,
+                                  incognito: bool = False,
+                                  ephemeral_history=None):
+        """Yield SSE-ready dicts: status/delta/done/error.
+
+        Real token streaming via model.stream_chat for ordinary chat.
+        Explicit tool/file intent uses the bounded tool loop (tools
+        cannot run mid-token-stream) and emits status + final reply.
+        """
+        tool_like = bool(re.search(
+            r"\b(create|write|edit|delete|move|rename|export|list|read|"
+            r"search)\b[^.]{0,40}\b(file|project|note|folder|zip)\b",
+            text, re.IGNORECASE))
+        if tool_like and self._chat_tool_definitions():
+            yield {"type": "status", "status": "Using tools"}
+            out = await self.handle_user_message(
+                text, conversation_id, incognito=incognito,
+                ephemeral_history=ephemeral_history)
+            yield {"type": "delta", "delta": out["reply"]}
+            yield {"type": "done", **out}
+            return
+        # Persist user turn + build context by reusing handle path is
+        # not possible without double model spend; build minimal
+        # context here mirroring handle_user_message assembly.
+        cid = conversation_id or uuid.uuid4().hex
+        if not incognito:
+            cid = self._ensure_conversation(conversation_id)
+        if is_crisis(text):
+            out = await self.handle_user_message(
+                text, cid, incognito=incognito)
+            yield {"type": "delta", "delta": out["reply"]}
+            yield {"type": "done", **out}
+            return
         if self.db.get_setting("emergency_stop") == "1":
+            yield {"type": "error",
+                   "error": "emergency stop is active; chat is blocked"}
+            return
+        emotion = detect_emotion(text)
+        user_id = None
+        if not incognito:
+            user_id = self._add_message(cid, "user", text, emotion)
+            self._auto_title(cid, text)
+        system = self.personality.synthesize_system_prompt(
+            self._active_preferences())
+        custom = self.get_custom_instructions()
+        if custom:
+            system += ("\n\nStanding custom instructions from the user:\n"
+                       + _escape_untrusted(custom, 4000))
+        messages = [{"role": "system", "content": system}]
+        if incognito:
+            for row in (ephemeral_history or [])[-self.config.context_messages:]:
+                if isinstance(row, dict) and row.get("role") in ("user", "assistant"):
+                    messages.append({"role": row["role"],
+                                     "content": str(row.get("content") or "")[:20000]})
+            messages.append({"role": "user", "content": text})
+        else:
+            pinned = self.db.query(
+                "SELECT role, content FROM messages WHERE "
+                "conversation_id = ? AND pinned = 1 ORDER BY id", (cid,))
+            if pinned:
+                messages[0]["content"] += (
+                    "\n\n<pinned_messages>\n" + "\n".join(
+                        f"- [{r['role']}] {_escape_untrusted(r['content'])}"
+                        for r in pinned) + "\n</pinned_messages>")
+            history = self.db.query(
+                "SELECT role, content FROM messages WHERE "
+                "conversation_id = ? ORDER BY id DESC LIMIT ?",
+                (cid, self.config.context_messages))
+            for row in reversed(history):
+                messages.append({"role": row["role"],
+                                 "content": row["content"]})
+        yield {"type": "status", "status": "Thinking",
+               "conversation_id": cid}
+        parts: list[str] = []
+        try:
+            async for chunk in self.model.stream_chat(messages):
+                delta = chunk.get("delta") or ""
+                if delta:
+                    parts.append(delta)
+                    yield {"type": "delta", "delta": delta}
+        except ModelError as exc:
+            if parts:
+                reply = "".join(parts)
+            else:
+                out = await self.handle_user_message(
+                    text, cid, incognito=incognito,
+                    ephemeral_history=ephemeral_history,
+                    _regenerate=not incognito)
+                yield {"type": "delta", "delta": out["reply"]}
+                yield {"type": "done", **out}
+                return
+            yield {"type": "error", "error": str(exc),
+                   "partial": reply}
+            if not incognito:
+                self._add_message(cid, "assistant", reply, emotion)
+            return
+        reply = "".join(parts).strip() or (
+            "I couldn't generate a reply just now — the model returned "
+            "an empty response. Your message is saved; please try again.")
+        reply_id = None
+        if not incognito:
+            reply_id = self._add_message(cid, "assistant", reply, emotion)
+            self.db.execute(
+                "UPDATE conversations SET updated_at = ? WHERE id = ?",
+                (_now(), cid))
+            await self._emit(cid, user_id, reply_id, crisis=False)
+        yield {"type": "done", "conversation_id": cid, "reply": reply,
+               "emotion": emotion, "crisis": False,
+               "message_id": reply_id, "incognito": incognito,
+               "ai_generated": True,
+               "context": self.context_status(cid) if not incognito else
+                   {"total_messages": len(ephemeral_history or []) + 2,
+                    "window": self.config.context_messages,
+                    "truncated": False, "pinned": 0}}
+
+    async def summarize(self, conversation_id: str) -> str:
+        if self._emergency_active():
             raise PermissionError(
                 "emergency stop is active; summarization is blocked until "
                 "it is cleared with step-up authentication")
@@ -580,6 +985,7 @@ class ConversationEngine:
             max_tokens=600,
         )
         summary = result["content"]
+        self._check_emergency()  # before persisting the summary
         self.db.execute(
             "UPDATE conversations SET summary = ? WHERE id = ?", (summary, conversation_id)
         )

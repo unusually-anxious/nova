@@ -38,6 +38,7 @@ The coding loop talks to models only through here.  Responsibilities:
 from __future__ import annotations
 
 import asyncio
+import copy
 import inspect
 import json
 import math
@@ -308,6 +309,41 @@ class BudgetLedger:
         with self._lock:
             return self._snapshot_locked()
 
+    def seed_prior_spend(self, *, calls: int, tokens: int,
+                         cost_usd: float,
+                         budget: Optional[JobBudget] = None) -> bool:
+        """Seed a *fresh* ledger with a resumed job's prior spend.
+
+        Production builds a fresh client (fresh ledger) per job
+        invocation, so without seeding the call/token/cost caps reset
+        on every resume/approve/restart.  Seeding only applies when
+        nothing has been reserved yet -- a ledger already counting
+        this process's calls must never double-count checkpoint
+        spend.  ``budget`` (the persisted per-job caps) replaces the
+        default caps under the same fresh-ledger condition.
+        Returns True when seeded.
+        """
+        for name, value in (("calls", calls), ("tokens", tokens)):
+            if isinstance(value, bool) or not isinstance(value, int) \
+                    or value < 0:
+                raise ValueError(f"{name} must be a non-negative int")
+        if isinstance(cost_usd, bool) \
+                or not isinstance(cost_usd, (int, float)) \
+                or not math.isfinite(cost_usd) or cost_usd < 0:
+            raise ValueError("cost_usd must be a non-negative finite number")
+        with self._lock:
+            if self._calls or self._reservations:
+                return False
+            if budget is not None:
+                if not isinstance(budget, JobBudget):
+                    raise TypeError("budget must be a JobBudget")
+                self.budget = budget
+            self._calls = calls
+            self._settled = calls
+            self._tokens = tokens
+            self._cost_usd = float(cost_usd)
+            return True
+
 
 #: Role -> model defaults.  Structured-output roles prefer DeepSeek:
 #: GLM-5.3-Flash reasoning overhead truncates JSON at small max_tokens
@@ -561,11 +597,8 @@ class StructuredModelClient:
                 "cost_headroom_factor must be a finite number >= 1.0, "
                 f"got {cost_headroom_factor!r}")
         self.cost_headroom_factor = float(cost_headroom_factor)
-        # Serialises temporary InferenceRouter assignment swaps made
-        # for an explicit model override (active routing); created
-        # lazily per running loop.
-        self._override_lock: Optional[asyncio.Lock] = None
-        self._override_lock_loop: Any = None
+        # Per-call router overrides run on a clone (see
+        # _router_clone); no shared-state lock is needed.
 
     @property
     def budget(self) -> JobBudget:
@@ -573,6 +606,12 @@ class StructuredModelClient:
 
     def budget_snapshot(self) -> dict:
         return self.ledger.snapshot()
+
+    def seed_job_spend(self, *, calls: int, tokens: int, cost_usd: float,
+                       budget: Optional[JobBudget] = None) -> bool:
+        """Seed prior job spend into a fresh ledger (resume path)."""
+        return self.ledger.seed_prior_spend(
+            calls=calls, tokens=tokens, cost_usd=cost_usd, budget=budget)
 
     def model_for(self, role: str) -> Optional[str]:
         """Routed model for ``role`` (unknown roles use ``generation``)."""
@@ -649,17 +688,11 @@ class StructuredModelClient:
         chars = sum(len(_content_text(m)) for m in messages)
         return int(math.ceil(chars / 4)) + max_tokens
 
-    def _get_override_lock(self) -> asyncio.Lock:
-        loop = asyncio.get_running_loop()
-        if self._override_lock is None or self._override_lock_loop is not loop:
-            self._override_lock = asyncio.Lock()
-            self._override_lock_loop = loop
-        return self._override_lock
-
     async def _call_once(self, role: str, messages: list,
                          max_tokens: int,
                          model_override: Optional[str] = None,
-                         provider_override: Optional[str] = None) -> dict:
+                         provider_override: Optional[str] = None,
+                         disable_fallback: bool = False) -> dict:
         """One budgeted backend call; returns content/model/usage/cost.
 
         ``model_override``/``provider_override`` execute a specific
@@ -701,11 +734,17 @@ class StructuredModelClient:
             if self._is_router and override_applied:
                 result = await self._router_override_call(
                     role, messages, max_tokens, requested_model,
-                    provider_override, configured)
+                    provider_override, configured,
+                    disable_fallback=disable_fallback)
             elif self._is_router:
                 # Router assignments/pins decide the model; chat() takes
                 # no model= and a pin must beat this client's routing.
-                result = self._target.chat(
+                # When fallback is disabled (hard privacy constraint),
+                # call through a clone with the fallback stripped so an
+                # unchecked fallback target never sees the payload.
+                target = (self._router_clone(role, disable_fallback=True)
+                          if disable_fallback else self._target)
+                result = target.chat(
                     messages, role=role, max_tokens=max_tokens)
                 if inspect.isawaitable(result):
                     result = await result
@@ -781,40 +820,75 @@ class StructuredModelClient:
             "cost_estimate_source": estimate_source,
         }
 
+    def _router_clone(self, role: str, *,
+                      provider: Optional[str] = None,
+                      model: Optional[str] = None,
+                      disable_fallback: bool = False) -> Any:
+        """Shallow clone of the shared InferenceRouter for one call.
+
+        The clone shares backends/budget hook but owns its
+        assignments/pins dicts, so a per-call override (or fallback
+        strip) never mutates shared router state: concurrent jobs
+        with different clients over one router cannot observe or
+        clobber each other's override (the previous swap-under-
+        per-client-lock raced across clients).  No lock needed.
+        """
+        clone = copy.copy(self._target)
+        clone.assignments = dict(self._target.assignments)
+        pins = getattr(self._target, "_pins", None)
+        if isinstance(pins, dict):
+            clone._pins = dict(pins)
+        if model is not None:
+            original = clone.assignments.get(role)
+            clone.assign(ModelAssignment(
+                role=role,
+                provider=provider or (original.provider if original
+                                      else ""),
+                model=model,
+                # An explicitly chosen model must not silently fall
+                # back to an unchecked target; callers that want a
+                # fallback do a checked retry themselves.  Preserve
+                # the configured fallback only when not disabled.
+                fallback_provider=(None if disable_fallback else
+                                   (original.fallback_provider
+                                    if original else None)),
+                fallback_model=(None if disable_fallback else
+                                (original.fallback_model
+                                 if original else None))))
+        elif disable_fallback:
+            original = clone.assignments.get(role)
+            if original is not None:
+                clone.assign(ModelAssignment(
+                    role=role, provider=original.provider,
+                    model=original.model,
+                    fallback_provider=None, fallback_model=None))
+            pinned = clone._pins.get(role) \
+                if isinstance(getattr(clone, "_pins", None), dict) else None
+            if pinned is not None:
+                clone._pins[role] = ModelAssignment(
+                    role=role, provider=pinned.provider,
+                    model=pinned.model,
+                    fallback_provider=None, fallback_model=None)
+        return clone
+
     async def _router_override_call(self, role: str, messages: list,
                                     max_tokens: int, model: str,
                                     provider: Optional[str],
-                                    configured: Mapping[str, Any]) -> Any:
-        """Execute ``model`` through an InferenceRouter target.
+                                    configured: Mapping[str, Any],
+                                    disable_fallback: bool = False) -> Any:
+        """Execute ``model`` through a clone of the InferenceRouter.
 
-        ``InferenceRouter.chat`` takes no ``model=``, so the role
-        assignment is swapped for the duration of the call under a
-        lock (concurrent overrides serialise) and always restored.
-        The original assignment's fallback target is preserved, so a
-        provider error still degrades through the announced fallback.
+        ``InferenceRouter.chat`` takes no ``model=``; the clone's
+        role assignment is the override, shared state is untouched.
         Callers must have already refused pinned roles.
         """
-        async with self._get_override_lock():
-            original = self._target.assignments.get(role)
-            self._target.assign(ModelAssignment(
-                role=role,
-                provider=provider or configured.get("provider") or "",
-                model=model,
-                fallback_provider=(original.fallback_provider
-                                   if original else None),
-                fallback_model=(original.fallback_model
-                                if original else None)))
-            try:
-                result = self._target.chat(
-                    messages, role=role, max_tokens=max_tokens)
-                if inspect.isawaitable(result):
-                    result = await result
-                return result
-            finally:
-                if original is not None:
-                    self._target.assign(original)
-                else:
-                    self._target.assignments.pop(role, None)
+        clone = self._router_clone(
+            role, provider=provider or configured.get("provider"),
+            model=model, disable_fallback=disable_fallback)
+        result = clone.chat(messages, role=role, max_tokens=max_tokens)
+        if inspect.isawaitable(result):
+            result = await result
+        return result
 
     @staticmethod
     def _aggregate(attempts: list) -> dict:
@@ -850,13 +924,15 @@ class StructuredModelClient:
                         messages: Sequence[Mapping[str, Any]], *,
                         max_tokens: Optional[int] = None,
                         model_override: Optional[str] = None,
-                        provider_override: Optional[str] = None) -> dict:
+                        provider_override: Optional[str] = None,
+                        disable_fallback: bool = False) -> dict:
         """One budgeted text call: ``{text, content, model, usage, ...}``."""
         role, prepared, max_tokens = self._prepare(
             role, messages, max_tokens, self.max_tokens_default)
         attempt = await self._call_once(
             role, prepared, max_tokens, model_override=model_override,
-            provider_override=provider_override)
+            provider_override=provider_override,
+            disable_fallback=disable_fallback)
         result = {"text": attempt["content"], "content": attempt["content"]}
         result.update(self._aggregate([attempt]))
         return result
@@ -867,7 +943,8 @@ class StructuredModelClient:
                         max_tokens: Optional[int] = None,
                         repair_attempts: int = 1,
                         model_override: Optional[str] = None,
-                        provider_override: Optional[str] = None) -> dict:
+                        provider_override: Optional[str] = None,
+                        disable_fallback: bool = False) -> dict:
         """One budgeted JSON call with bounded repair.
 
         Returns ``{data, model, requested_model, usage, cost_usd,
@@ -893,7 +970,8 @@ class StructuredModelClient:
         for _ in range(1 + repair_attempts):
             attempt = await self._call_once(
                 role, current, max_tokens, model_override=model_override,
-                provider_override=provider_override)
+                provider_override=provider_override,
+                disable_fallback=disable_fallback)
             attempts.append(attempt)
             data = extract_json(attempt["content"])
             if data is None:

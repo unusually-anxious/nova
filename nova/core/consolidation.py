@@ -174,7 +174,20 @@ class Consolidator:
             finally:
                 self._release_claim(conversation_id, token)
 
+    def _emergency_active(self) -> bool:
+        return self.db.get_setting("emergency_stop") == "1"
+
     async def _consolidate_claimed(self, conversation_id: str) -> list[dict]:
+        # Emergency stop: no model spend and no memory writes. Checked
+        # before the model call and again after it (the stop may be
+        # engaged while the call is in flight); on the post-model check
+        # nothing is stored and the watermark is left untouched so the
+        # batch can run once the stop is cleared.
+        if self._emergency_active():
+            logger.info(
+                "consolidation for %s skipped: emergency stop active",
+                conversation_id)
+            return []
         turns = self.conversation.get_messages(conversation_id)
         if not turns:
             return []
@@ -206,6 +219,12 @@ class Consolidator:
             max_tokens=1200,
             temperature=0.1,
         )
+        if self._emergency_active():
+            logger.info(
+                "consolidation for %s aborted after model call: "
+                "emergency stop engaged; nothing stored, watermark held",
+                conversation_id)
+            return []
         content = result.get("content") if isinstance(result, dict) else None
         candidates = self._parse(content) if isinstance(content, str) else None
         if candidates is None:
@@ -222,6 +241,11 @@ class Consolidator:
             candidates = candidates[:MAX_CANDIDATES_PER_RUN]
         stored = []
         for item in candidates:
+            if self._emergency_active():
+                # Stop engaged mid-store (another thread/process): keep
+                # what is already stored, hold the watermark so the
+                # remainder is retried (dedup makes the retry safe).
+                return stored
             try:
                 stored_row = self._store_candidate(
                     item, window, new_ids, conversation_id)

@@ -21,6 +21,7 @@ import posixpath
 import re
 import shutil
 import subprocess
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -273,9 +274,10 @@ class BackendAdapter(abc.ABC):
         self.instance_id: str | None = None
         self.spec: dict | None = None
         self.snapshots: dict[str, dict] = {}
-        self.audit_log: list[dict] = []
+        self.audit_log: list[dict] = []  # bounded window (see _audit)
+        self.audit_total: int = 0
         self.audit_callbacks: list[Callable] = list(audit_callbacks or [])
-        self._idem: dict[str, tuple[str, OperationResult]] = {}
+        self._idem: OrderedDict = OrderedDict()  # bounded FIFO
 
     # -- audit / transitions ---------------------------------------------
     def _audit(self, event: str, detail: str = "",
@@ -285,6 +287,9 @@ class BackendAdapter(abc.ABC):
                  "detail": detail,
                  "ts": datetime.now(timezone.utc).isoformat()}
         self.audit_log.append(entry)
+        self.audit_total += 1
+        if len(self.audit_log) > 10_000:
+            del self.audit_log[:-10_000]
         for callback in self.audit_callbacks:
             callback(dict(entry))
 
@@ -320,6 +325,8 @@ class BackendAdapter(abc.ABC):
     def _idem_store(self, op: str, key: str,
                     result: OperationResult) -> OperationResult:
         self._idem[key] = (op, result)
+        while len(self._idem) > 4096:
+            self._idem.popitem(last=False)
         return result
 
     def _result(self, op: str, key: str, detail: str = "",

@@ -25,7 +25,7 @@ import uuid
 from nova.config import AgentConfig
 from nova.core.model_manager import ModelError, ModelManager
 from nova.core.tools import (ApprovalRequired, EmergencyStopped,
-                             PermissionDenied, ToolDisabled)
+                             PermissionDenied, unwrap_operation_outcome)
 from nova.db import Database
 from nova.scoring import score_task
 
@@ -54,14 +54,32 @@ def in_quiet_hours(config: AgentConfig, moment: _dt.datetime | None = None) -> b
     try:
         from nova.timezones import resolve_timezone
         tz = resolve_timezone(tz_name)
-    except Exception:  # noqa: BLE001 - config validation is authoritative
-        tz = _dt.timezone.utc
+    except Exception as exc:  # noqa: BLE001
+        # Config validation normally rejects a bad timezone at load, so
+        # reaching here means the config was mutated/duck-typed after
+        # validation. Never silently fall back to UTC (quiet hours
+        # would shift and autonomy could act at 3am local): log loudly
+        # and fail closed -- treat it as quiet hours, blocking
+        # autonomous execution until the timezone is fixed.
+        logger.error(
+            "invalid timezone %r (%s); treating as quiet hours "
+            "(autonomy blocked) instead of silently using UTC",
+            tz_name, exc)
+        return True
     moment = moment or _dt.datetime.now(_dt.timezone.utc)
     if moment.tzinfo is None:
         moment = moment.replace(tzinfo=_dt.timezone.utc)
     local = moment.astimezone(tz)
     hour = local.hour
-    start, end = config.quiet_hours
+    try:
+        start, end = config.quiet_hours
+        if isinstance(start, bool) or isinstance(end, bool) \
+                or not (0 <= int(start) <= 23) or not (0 <= int(end) <= 23) \
+                or int(start) != start or int(end) != end:
+            raise ValueError(f"bad quiet_hours {config.quiet_hours!r}")
+    except (TypeError, ValueError) as exc:
+        logger.error("%s; treating as quiet hours (autonomy blocked)", exc)
+        return True
     if start == end:
         return False
     if start < end:
@@ -82,17 +100,22 @@ class DeliberationEngine:
     # -- goal lifecycle ------------------------------------------------------
 
     def propose_goal(self, title: str, description: str = "") -> dict:
+        if not isinstance(title, str) or not isinstance(description, str):
+            raise ValueError("goal title and description must be strings")
         title = title.strip()
         if not title:
             raise ValueError("goal title must not be empty")
-        existing = self.db.query_one(
-            "SELECT id, title FROM goals WHERE status = 'proposed'"
-            " AND title = ?", (title,))
-        if existing:
-            return {"goal_id": existing["id"], "title": title,
-                    "status": "proposed", "deduplicated": True}
         gid = uuid.uuid4().hex
+        # Dedup check + insert in one BEGIN IMMEDIATE transaction:
+        # checking outside the tx let concurrent proposers both pass
+        # the check and insert duplicate proposed goals.
         with self.db.tx():
+            existing = self.db.query_one(
+                "SELECT id, title FROM goals WHERE status = 'proposed'"
+                " AND title = ? ORDER BY rowid LIMIT 1", (title,))
+            if existing:
+                return {"goal_id": existing["id"], "title": title,
+                        "status": "proposed", "deduplicated": True}
             self.db.execute(
                 "INSERT INTO goals(id, title, description, status, priority,"
                 " created_at, updated_at) VALUES(?,?,?,?,0.5,?,?)",
@@ -109,9 +132,9 @@ class DeliberationEngine:
         if status:
             return self.db.query(
                 "SELECT * FROM goals WHERE status = ? ORDER BY priority DESC, "
-                "created_at LIMIT ? OFFSET ?", (status, limit, offset))
+                "created_at, rowid LIMIT ? OFFSET ?", (status, limit, offset))
         return self.db.query(
-            "SELECT * FROM goals ORDER BY priority DESC, created_at "
+            "SELECT * FROM goals ORDER BY priority DESC, created_at, rowid "
             "LIMIT ? OFFSET ?", (limit, offset))
 
     def approve_goal(self, goal_id: str, approved: bool = True) -> dict:
@@ -132,6 +155,8 @@ class DeliberationEngine:
     def add_task(self, description: str, tool_name: str | None = None,
                  args: dict | None = None, goal_id: str | None = None) -> dict:
         """Create a structured task; invalid tool/args -> need_user_input."""
+        if not isinstance(description, str):
+            raise ValueError("task description must be a string")
         description = description.strip()
         if not description:
             raise ValueError("task description must not be empty")
@@ -187,10 +212,22 @@ class DeliberationEngine:
     async def _model_steps(self, title: str, description: str) -> list[dict]:
         tool_catalog = []
         try:
-            for tool in self.tools.list_tools()[:50]:
-                if tool["allowed"]:
+            # Filter to allowed BEFORE capping: capping first silently
+            # dropped every allowed tool sorted after 50 disabled ones.
+            allowed_tools = [t for t in self.tools.list_tools()
+                             if t["allowed"]]
+            if len(allowed_tools) > 50:
+                logger.warning(
+                    "goal planner catalog truncated: %d allowed tools, "
+                    "showing first 50", len(allowed_tools))
+            for tool in allowed_tools[:50]:
+                if True:
                     schema = tool.get("input_schema")
                     if schema is not None and len(json.dumps(schema)) > 4096:
+                        logger.warning(
+                            "goal planner: input_schema for %r exceeds "
+                            "4096 chars; sending type-only schema",
+                            tool["name"])
                         schema = {"type": "object"}
                     tool_catalog.append({
                         "name": _clean_untrusted(tool["name"], 128),
@@ -198,6 +235,8 @@ class DeliberationEngine:
                             tool.get("description", ""), 500),
                         "input_schema": schema})
         except Exception:  # noqa: BLE001
+            logger.warning("goal planner tool catalog unavailable",
+                           exc_info=True)
             tool_catalog = []
         try:
             result = await self.model.chat(
@@ -238,13 +277,39 @@ class DeliberationEngine:
                 data = json.loads(text[start:end + 1])
             if not isinstance(data, list):
                 raise ValueError("planner output is not a JSON array")
+            if len(data) > 5:
+                logger.warning("goal planner returned %d steps; keeping "
+                               "first 5", len(data))
+            catalog_names = {t["name"] for t in tool_catalog}
             steps = []
             for item in data[:5]:
                 if isinstance(item, dict) and str(item.get("description", "")).strip():
-                    args = item.get("args") if isinstance(item.get("args"), dict) else {}
+                    tool_name = item.get("tool_name") or item.get("tool")
+                    if tool_name is not None and not isinstance(tool_name, str):
+                        logger.warning("goal planner step with non-string "
+                                       "tool_name %r; keeping unstructured",
+                                       tool_name)
+                        tool_name = None
+                    args = item.get("args", {})
+                    if not isinstance(args, dict):
+                        # Never coerce malformed args to {}: that could
+                        # execute the tool with defaults the model did
+                        # not intend. Keep the step for the user instead.
+                        logger.warning("goal planner step for %r with "
+                                       "non-object args; keeping "
+                                       "unstructured", tool_name)
+                        tool_name, args = None, {}
+                    elif tool_name is not None and catalog_names \
+                            and tool_name not in catalog_names:
+                        # Unknown/disabled tool: keep the step visible
+                        # (add_task parks it need_user_input), but say so
+                        # instead of dropping it silently.
+                        logger.warning("goal planner proposed unknown or "
+                                       "disabled tool %r", tool_name)
                     steps.append({
-                        "description": str(item["description"]).strip(),
-                        "tool_name": item.get("tool_name") or item.get("tool"),
+                        "description": _clean_untrusted(
+                            item["description"], 1000),
+                        "tool_name": tool_name,
                         "args": args})
                 elif isinstance(item, str) and item.strip():
                     # Unstructured step: kept for the user, never executed.
@@ -263,13 +328,13 @@ class DeliberationEngine:
             "SELECT t.*, g.title AS goal_title, g.priority AS goal_priority "
             "FROM tasks t JOIN goals g ON g.id = t.goal_id "
             "WHERE t.status = 'pending' AND g.status IN ('active','planned') "
-            "ORDER BY g.priority DESC, t.created_at")
+            "ORDER BY g.priority DESC, t.created_at, t.rowid")
 
     def _scored_candidates(self) -> list[dict]:
         return self.db.query(
             "SELECT t.* FROM tasks t "
             "WHERE t.status = 'pending' AND t.goal_id IS NULL "
-            "ORDER BY t.created_at")
+            "ORDER BY t.created_at, t.rowid")
 
     def _muted_topics(self) -> list[str]:
         try:
@@ -323,12 +388,28 @@ class DeliberationEngine:
                 skipped.append(f"below score threshold: {task['description'][:60]}")
                 continue
             scored.append({**task, "score": round(s, 4)})
-        scored.sort(key=lambda t: (-t["score"], t["created_at"]))
+        scored.sort(key=lambda t: (-t["score"], t["created_at"], t["id"]))
         queued = [{"task": t, "stage": "explicit"} for t in explicit] + [
             {"task": t, "stage": "scored"} for t in scored]
         return {"queued": queued, "skipped": skipped}
 
     # -- execution cycle --------------------------------------------------------
+
+    @staticmethod
+    def _op_result_text(op: dict) -> str | None:
+        """Task-result text for a done op, lease/envelope unwrapped.
+
+        Storing op["outcome"] raw leaked the internal _nova_lease
+        envelope (owner/expiry) into task results whenever recovery
+        reconciled an op whose outcome still carried a lease.
+        """
+        if op.get("outcome") is None:
+            return None
+        value, completed = unwrap_operation_outcome(op["outcome"])
+        if completed:
+            value = {"result": value,
+                     "completed_after_cancel_request": True}
+        return json.dumps(value, default=str)
 
     def recover_running_tasks(self) -> list[dict]:
         """Reconcile tasks left 'running' by cancellation/crash (B10).
@@ -343,14 +424,14 @@ class DeliberationEngine:
                 "SELECT * FROM tasks WHERE status = 'running'"):
             op = self.db.query_one(
                 "SELECT * FROM operations WHERE intent_id = ?"
-                " ORDER BY created_at DESC LIMIT 1", (f"task:{task['id']}",))
+                " ORDER BY created_at DESC, rowid DESC LIMIT 1", (f"task:{task['id']}",))
             attempts = int(task.get("attempts") or 0)
             if op is None:
                 status, result, new_attempts = (
                     "pending", "recovered: no operation recorded",
                     max(0, attempts - 1))
             elif op["state"] == "done":
-                status, result, new_attempts = "done", op["outcome"], attempts
+                status, result, new_attempts = "done", self._op_result_text(op), attempts
             elif op["state"] == "awaiting_approval":
                 status, result, new_attempts = (
                     "blocked", f"awaiting approval op={op['id']}",
@@ -381,15 +462,15 @@ class DeliberationEngine:
             intent = f"task:{task['id']}"
             op = self.db.query_one(
                 "SELECT * FROM operations WHERE intent_id = ?"
-                " ORDER BY created_at DESC LIMIT 1", (intent,))
+                " ORDER BY created_at DESC, rowid DESC LIMIT 1", (intent,))
             if not op:
                 continue
             if op["state"] == "done":
                 self.db.execute(
                     "UPDATE tasks SET status = 'done', result = ?, updated_at = ?"
                     " WHERE id = ? AND status = 'blocked'",
-                    (op["outcome"], _now(), task["id"]))
-                done.append({**task, "result": op["outcome"]})
+                    (self._op_result_text(op), _now(), task["id"]))
+                done.append({**task, "result": self._op_result_text(op)})
             elif op["state"] in ("failed", "cancelled", "needs_review",
                                  "interrupted"):
                 self.db.execute(
@@ -413,11 +494,13 @@ class DeliberationEngine:
             tool_name = task.get("tool_name")
             if not tool_name:
                 # Legacy/unstructured: never execute description as tool.
-                self.db.execute(
+                cur = self.db.execute(
                     "UPDATE tasks SET status = 'need_user_input', result = ?,"
                     " updated_at = ? WHERE id = ? AND status = 'pending'",
                     ("unstructured task: no structured tool call", _now(),
                      task["id"]))
+                if cur.rowcount != 1:
+                    continue  # claimed/resolved concurrently; no escalation
                 self._escalate(task, "unstructured task needs a structured "
                                      "tool call or user input")
                 blocked.append({**task, "reason": "need_user_input"})
@@ -436,18 +519,21 @@ class DeliberationEngine:
                     raise ValueError("tool args must be an object")
                 self.tools.validate_args(tool_name, args)
             except Exception as exc:  # noqa: BLE001
-                self.db.execute(
+                cur = self.db.execute(
                     "UPDATE tasks SET status = 'need_user_input', result = ?,"
                     " updated_at = ? WHERE id = ? AND status = 'pending'",
                     (f"invalid structured task: {exc}", _now(), task["id"]))
-                blocked.append({**task, "reason": str(exc)})
+                if cur.rowcount == 1:
+                    blocked.append({**task, "reason": str(exc)})
                 continue
             attempts = int(task["attempts"] or 0)
             if attempts >= _MAX_ATTEMPTS:
-                self._escalate(task, "max attempts reached")
-                self.db.execute(
+                cur = self.db.execute(
                     "UPDATE tasks SET status = 'need_user_input', updated_at = ?"
                     " WHERE id = ? AND status = 'pending'", (_now(), task["id"]))
+                if cur.rowcount != 1:
+                    continue
+                self._escalate(task, "max attempts reached")
                 blocked.append({**task, "reason": "need_user_input"})
                 continue
             # Stable intent: retries/approvals for one task share one op.
@@ -463,17 +549,38 @@ class DeliberationEngine:
                     "agent", tool_name, args, intent_id=intent,
                     source="autonomy")
             except asyncio.CancelledError:
-                self.db.execute(
-                    "UPDATE tasks SET status = 'pending', attempts = ?,"
-                    " result = ?, updated_at = ? WHERE id = ?",
-                    (attempts, "cycle cancelled; task restored", _now(),
-                     task["id"]))
+                # Reconcile from the operation, don't blindly reset to
+                # pending: the handler may have completed after the
+                # cancel request (op done -> task done, never re-run)
+                # Guard on 'running' so a concurrent recovery
+                # that already resolved the task is not overwritten.
+                op = self.db.query_one(
+                    "SELECT * FROM operations WHERE intent_id = ?"
+                    " ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                    (intent,))
+                if op is not None and op["state"] == "done":
+                    self.db.execute(
+                        "UPDATE tasks SET status = 'done', result = ?,"
+                        " updated_at = ? WHERE id = ?"
+                        " AND status = 'running'",
+                        (self._op_result_text(op), _now(), task["id"]))
+                else:
+                    # cancelled/interrupted/needs_review: restore to
+                    # pending with the attempt refunded. The stable
+                    # intent_id makes the next cycle verify-first via
+                    # recovery instead of blindly re-executing.
+                    self.db.execute(
+                        "UPDATE tasks SET status = 'pending', attempts = ?,"
+                        " result = ?, updated_at = ? WHERE id = ?"
+                        " AND status = 'running'",
+                        (attempts, "cycle cancelled; task restored", _now(),
+                         task["id"]))
                 raise
             except ApprovalRequired as exc:
                 # Blocked, not failed: restore the attempt, wait for user.
                 self.db.execute(
                     "UPDATE tasks SET status = 'blocked', attempts = ?,"
-                    " result = ?, updated_at = ? WHERE id = ?",
+                    " result = ?, updated_at = ? WHERE id = ? AND status = 'running'",
                     (attempts, f"awaiting approval op={exc.op_id}",
                      _now(), task["id"]))
                 blocked.append({**task, "reason": "awaiting_approval",
@@ -482,7 +589,7 @@ class DeliberationEngine:
             except (EmergencyStopped, PermissionDenied) as exc:
                 self.db.execute(
                     "UPDATE tasks SET status = 'pending', attempts = ?,"
-                    " result = ?, updated_at = ? WHERE id = ?",
+                    " result = ?, updated_at = ? WHERE id = ? AND status = 'running'",
                     (attempts, str(exc), _now(), task["id"]))
                 blocked.append({**task, "reason": str(exc)})
                 if isinstance(exc, EmergencyStopped):
@@ -490,20 +597,19 @@ class DeliberationEngine:
                 continue
             except Exception as exc:  # noqa: BLE001
                 logger.warning("autonomous task failed: %s", exc)
-                if attempts + 1 >= _MAX_ATTEMPTS:
-                    status = "need_user_input"
-                    self._escalate(task, str(exc))
-                else:
-                    status = "pending"
-                self.db.execute(
+                status = "need_user_input" \
+                    if attempts + 1 >= _MAX_ATTEMPTS else "pending"
+                cur = self.db.execute(
                     "UPDATE tasks SET status = ?, result = ?, updated_at = ?"
-                    " WHERE id = ?", (status, str(exc), _now(), task["id"]))
+                    " WHERE id = ? AND status = 'running'", (status, str(exc), _now(), task["id"]))
+                if cur.rowcount == 1 and status == "need_user_input":
+                    self._escalate(task, str(exc))
                 blocked.append({**task, "reason": str(exc)})
                 continue  # independent tasks still get their turn (B10)
             if result.get("state") == "done":
                 self.db.execute(
                     "UPDATE tasks SET status = 'done', result = ?,"
-                    " updated_at = ? WHERE id = ?",
+                    " updated_at = ? WHERE id = ? AND status = 'running'",
                     (json.dumps(result.get("result"), default=str),
                      _now(), task["id"]))
                 executed.append({**task, "result": result.get("result")})
@@ -512,7 +618,7 @@ class DeliberationEngine:
                     else "pending"
                 self.db.execute(
                     "UPDATE tasks SET status = ?, attempts = ?, result = ?,"
-                    " updated_at = ? WHERE id = ?",
+                    " updated_at = ? WHERE id = ? AND status = 'running'",
                     (status, attempts, f"operation {result['state']}",
                      _now(), task["id"]))
                 blocked.append({**task, "reason": result["state"]})
@@ -522,7 +628,7 @@ class DeliberationEngine:
             else:
                 self.db.execute(
                     "UPDATE tasks SET status = 'blocked', attempts = ?,"
-                    " result = ?, updated_at = ? WHERE id = ?",
+                    " result = ?, updated_at = ? WHERE id = ? AND status = 'running'",
                     (attempts, f"operation {result.get('state')}",
                      _now(), task["id"]))
                 blocked.append({**task, "reason": str(result.get("state"))})
@@ -530,21 +636,30 @@ class DeliberationEngine:
                 "skipped": plan["skipped"]}
 
     def _escalate(self, task: dict, reason: str) -> None:
-        existing = self.db.query_one(
-            "SELECT id FROM proposals WHERE type = 'goal' AND status = 'pending'"
-            " AND content LIKE ?", (f'%"task_id": "{task["id"]}"%',))
-        if existing:
-            return
-        self.db.execute(
-            "INSERT INTO proposals(id, type, content, status, created_at) "
-            "VALUES(?, 'goal', ?, 'pending', ?)",
-            (f"escalate:{task['id']}:{uuid.uuid4().hex[:8]}", json.dumps({
-                "task_id": task["id"],
-                "goal_id": task.get("goal_id"),
-                "task": task["description"],
-                "reason": reason,
-                "need": "user input",
-            }), _now()))
+        # Exact JSON-field match, not LIKE on serialized JSON: LIKE
+        # treated %/_ in ids as wildcards, depended on json.dumps
+        # spacing, and could match a task_id nested in another field,
+        # silently suppressing a needed escalation. Check+insert is
+        # one transaction so concurrent escalations cannot duplicate.
+        with self.db.tx():
+            existing = self.db.query_one(
+                "SELECT id FROM proposals WHERE type = 'goal'"
+                " AND status = 'pending'"
+                " AND CASE WHEN json_valid(content) THEN"
+                " json_extract(content, '$.task_id') END = ?",
+                (task["id"],))
+            if existing:
+                return
+            self.db.execute(
+                "INSERT INTO proposals(id, type, content, status, created_at) "
+                "VALUES(?, 'goal', ?, 'pending', ?)",
+                (f"escalate:{task['id']}:{uuid.uuid4().hex[:8]}", json.dumps({
+                    "task_id": task["id"],
+                    "goal_id": task.get("goal_id"),
+                    "task": task["description"],
+                    "reason": reason,
+                    "need": "user input",
+                }), _now()))
 
     # -- stale goal review --------------------------------------------------------
 
@@ -561,8 +676,10 @@ class DeliberationEngine:
             for goal in stale:
                 existing = self.db.query_one(
                     "SELECT id FROM proposals WHERE type = 'goal'"
-                    " AND status = 'pending' AND content LIKE ?",
-                    (f'%"goal_id": "{goal["id"]}"%',))
+                    " AND status = 'pending'"
+                    " AND CASE WHEN json_valid(content) THEN"
+                    " json_extract(content, '$.goal_id') END = ?",
+                    (goal["id"],))
                 if existing:
                     continue
                 self.db.execute(

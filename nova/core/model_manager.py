@@ -252,12 +252,17 @@ class ModelManager:
         reserved_success = sum(
             1 for r in reservations
             if isinstance(r, dict) and float(r.get("expires_at") or 0) > now)
+        reserved_tokens = sum(
+            max(0, int(r.get("reserved_tokens") or 0))
+            for r in reservations
+            if isinstance(r, dict) and float(r.get("expires_at") or 0) > now)
         successful = int(row.get("successful_requests") or 0)
         return {
             "day": day,
             "total_requests": int(row.get("total_requests") or 0),
             "successful_requests": successful,
             "reserved_successful_requests": reserved_success,
+            "reserved_tokens": reserved_tokens,
             "total_tokens": int(row.get("total_tokens") or 0),
             "daily_model_requests": total_lim,
             "daily_successful_model_calls": success_lim,
@@ -314,7 +319,11 @@ class ModelManager:
                 raise BudgetExceeded(
                     f"Daily token budget would be exceeded "
                     f"({tokens}+{estimated_tokens} > {token_lim})")
-            reservations.append({"id": request_id, "expires_at": expires_at})
+            # reserved_tokens is tracked per reservation so capped
+            # settlement can distinguish settled usage from other
+            # in-flight reservations (see _settle_reservation).
+            reservations.append({"id": request_id, "expires_at": expires_at,
+                                 "reserved_tokens": estimated_tokens})
             self._save_setting_json(conn, self._reservation_key(day),
                                     reservations)
             conn.execute(
@@ -405,17 +414,26 @@ class ModelManager:
                  1 if estimated else 0, 1 if ok else 0, request_id,
                  _dt.datetime.now(_dt.timezone.utc).isoformat(
                      timespec="seconds")))
-            # Tokens: current counter includes our reservation.
+            # Tokens: the counter mixes settled accounted usage with
+            # in-flight reservations. Capping the mixed counter at the
+            # budget would erase *other* reservations from accounting,
+            # letting later calls overspend. Separate them: cap only
+            # settled usage, then add other reservations back untouched.
+            others_reserved = sum(
+                max(0, int(r.get("reserved_tokens") or 0))
+                for r in reservations if isinstance(r, dict))
             base_tokens = tokens - reserved_tokens
-            if base_tokens >= token_lim:
-                accounted_total = base_tokens
+            settled_base = max(0, base_tokens - others_reserved)
+            if settled_base >= token_lim:
+                accounted_total = settled_base + others_reserved
                 token_overage = actual_tokens
+                info["accounted_tokens"] = 0
             else:
-                uncapped = max(0, base_tokens) + actual_tokens
-                accounted_total = min(uncapped, token_lim)
-                token_overage = uncapped - accounted_total
-            info["accounted_tokens"] = accounted_total - max(0, base_tokens) \
-                if base_tokens < token_lim else 0
+                uncapped = settled_base + actual_tokens
+                capped = min(uncapped, token_lim)
+                accounted_total = capped + others_reserved
+                token_overage = uncapped - capped
+                info["accounted_tokens"] = capped - settled_base
             info["token_overage"] = int(token_overage)
             # Successes: a held lease guarantees a slot; an expired/forced
             # success is counted only up to the cap, excess is overage.
@@ -735,33 +753,48 @@ class ModelManager:
                          self.config.fallback_model) if m]))
         last_error: Exception | None = None
         for candidate in order:
-            yielded = False
-            inner = self._stream_once(
-                candidate, messages, max_tokens=max_tokens,
-                temperature=temperature)
-            try:
-                async for chunk in inner:
-                    yielded = True
-                    yield chunk
-                return
-            except (BudgetExceeded, MissingCredential, InvalidModelRequest):
-                raise
-            except _NonRetryable as exc:
-                raise ModelError(str(exc)) from exc
-            except ModelError as exc:
-                last_error = exc
-                if yielded:
+            # Some providers reject stream_options with HTTP 400: retry
+            # the same model exactly once without it before giving up /
+            # falling back. Each attempt reserves and settles separately.
+            for include_stream_options in (True, False):
+                yielded = False
+                inner = self._stream_once(
+                    candidate, messages, max_tokens=max_tokens,
+                    temperature=temperature,
+                    include_stream_options=include_stream_options)
+                try:
+                    async for chunk in inner:
+                        yielded = True
+                        yield chunk
+                    return
+                except _StreamOptionsRejected as exc:
+                    last_error = exc
+                    if yielded:
+                        raise ModelError(str(exc)) from exc
+                    logger.warning(
+                        "stream model %s rejected stream_options (400); "
+                        "retrying once without it", candidate)
+                    continue
+                except (BudgetExceeded, MissingCredential,
+                        InvalidModelRequest):
                     raise
-                logger.warning("stream model %s failed pre-chunk: %s",
-                               candidate, exc)
-                continue
-            finally:
-                await inner.aclose()
+                except _NonRetryable as exc:
+                    raise ModelError(str(exc)) from exc
+                except ModelError as exc:
+                    last_error = exc
+                    if yielded:
+                        raise
+                    logger.warning("stream model %s failed pre-chunk: %s",
+                                   candidate, exc)
+                    break
+                finally:
+                    await inner.aclose()
         raise ModelError(f"All models failed; last error: {last_error!r}")
 
     async def _stream_once(
         self, model: str, messages: list[dict], *,
         max_tokens: int | None, temperature: float | None,
+        include_stream_options: bool = True,
     ) -> AsyncIterator[dict]:
         effective_max = self._validate_max_tokens(max_tokens)
         if model == getattr(self.config, "reasoning_model", None):
@@ -776,8 +809,9 @@ class ModelManager:
         body: dict[str, Any] = {
             "model": model, "messages": messages,
             "max_tokens": effective_max, "stream": True,
-            "stream_options": {"include_usage": True},
         }
+        if include_stream_options:
+            body["stream_options"] = {"include_usage": True}
         if temperature is not None:
             body["temperature"] = temperature
         finish = None
@@ -797,6 +831,9 @@ class ModelManager:
                 if resp.status_code >= 400:
                     await resp.aread()
                     attempt.settle(False)
+                    if resp.status_code == 400 and include_stream_options:
+                        raise _StreamOptionsRejected(
+                            f"model {model} HTTP 400 with stream_options")
                     if 400 <= resp.status_code < 500 and resp.status_code != 408:
                         raise _NonRetryable(
                             f"model {model} HTTP {resp.status_code} (not retryable)")
@@ -858,7 +895,7 @@ class ModelManager:
                         finish = choice["finish_reason"] \
                             if isinstance(choice["finish_reason"], str) \
                             else str(choice["finish_reason"])
-        except (ModelError, _NonRetryable):
+        except (ModelError, _NonRetryable, _StreamOptionsRejected):
             attempt.settle(False, prompt_estimate
                            + estimate_tokens("".join(completion_text)),
                            prompt_estimate,
@@ -924,6 +961,10 @@ class _RateLimited(Exception):
 
 class _NonRetryable(Exception):
     pass
+
+
+class _StreamOptionsRejected(Exception):
+    """HTTP 400 on a streaming request that sent stream_options."""
 
 
 def _parse_retry_after(value: str | None) -> float:

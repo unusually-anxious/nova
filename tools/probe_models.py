@@ -34,13 +34,34 @@ _PROXY_VARS = ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY",
                "all_proxy", "ALL_PROXY")
 
 
+def _known_secrets() -> list[str]:
+    """API keys from the environment AND config/secrets.json."""
+    keys = []
+    env_key = os.environ.get("NOVA_API_KEY")
+    if env_key:
+        keys.append(env_key)
+    try:
+        data = json.loads(
+            Path("config/secrets.json").read_text(encoding="utf-8"))
+        file_key = data.get("api_key") if isinstance(data, dict) else None
+        if isinstance(file_key, str) and file_key:
+            keys.append(file_key)
+    except (OSError, ValueError):
+        pass
+    # Longest first so a key that is a prefix of another cannot leave a tail.
+    return sorted(set(keys), key=len, reverse=True)
+
+
 def _safe_error(exc: BaseException) -> str:
-    """Error text for the report: truncated, API key redacted, never logged raw."""
-    text = f"{type(exc).__name__}: {exc}"[:300]
-    key = os.environ.get("NOVA_API_KEY")
-    if key:
+    """Error text for the report: API key redacted, then truncated.
+
+    Redaction happens BEFORE truncation: truncating first could cut a
+    key straddling the boundary and leak its prefix.
+    """
+    text = f"{type(exc).__name__}: {exc}"
+    for key in _known_secrets():
         text = text.replace(key, "[redacted]")
-    return text
+    return text[:300]
 
 
 async def probe(config: AgentConfig) -> dict:

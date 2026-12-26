@@ -122,6 +122,11 @@ def _load_config_json(name: str,
     operator did not choose."""
     base = Path(config_dir) if config_dir else Path("config")
     path = base / name
+    if path.is_symlink():
+        # Operator policy (trusted projects / routing) must be a real
+        # file in the config dir, not a link an agent-writable tree
+        # can point at attacker-chosen JSON.
+        raise ValueError("%s must not be a symlink" % path)
     if not path.is_file():
         return None
     data = json.loads(path.read_text(encoding="utf-8"))
@@ -152,7 +157,15 @@ def load_approval_policy(config_dir: str | Path | None = None
     trusted: tuple = ()
     if data is not None:
         policy = data.get("approval_policy") or {}
+        if not isinstance(policy, dict):
+            raise ValueError("approval_policy must be a JSON object")
         projects = policy.get("trusted_projects") or []
+        if isinstance(projects, (str, bytes)) or not isinstance(
+                projects, (list, tuple)):
+            # A bare string iterated per-character, silently trusting
+            # one-letter project ids ("nova" -> n/o/v/a).
+            raise ValueError(
+                "trusted_projects must be a list of project ids")
         trusted = tuple(str(p) for p in projects if isinstance(p, str))
     return ApprovalPolicy(trusted_projects=trusted)
 
@@ -186,15 +199,24 @@ def scripted_router(replies: list) -> Any:
 
 
 def real_router(model_manager: Any, config: Any) -> Any:
-    """Configured ModelManager backend router (structured roles on
-    the fallback/DeepSeek model per live-verified routing notes)."""
+    """Configured ModelManager backend router.
+
+    Role mapping follows config/docs/MODEL_BEHAVIOR.md (and
+    eval_live's live-verified routing): reasoning/review on
+    ``reasoning_model`` (GLM, generous max_tokens), structured and
+    coding roles on ``structured_model`` (DeepSeek, clean JSON).
+    The previous primary-for-reasoning / fallback-for-everything-else
+    mapping inverted both once primary/fallback swapped defaults."""
     from nova.core.inference_backend import (
         InferenceRouter, ModelAssignment, ModelManagerBackend)
     router = InferenceRouter()
     router.add_backend(ModelManagerBackend(model_manager))
+    reasoning = getattr(config, "reasoning_model", None) \
+        or config.fallback_model
+    structured = getattr(config, "structured_model", None) \
+        or config.primary_model
     for role in _ROLES:
-        model = (config.primary_model if role == "reasoning"
-                 else config.fallback_model)
+        model = reasoning if role in ("reasoning", "review") else structured
         router.assign(ModelAssignment(role=role,
                                       provider="model-manager",
                                       model=model))

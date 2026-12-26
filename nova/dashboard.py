@@ -126,7 +126,18 @@ LOGIN_MAX_FAILS = 5
 SSE_QUEUE_MAX = 100
 SSE_RECHECK_S = 5.0
 MAX_BODY_BYTES = 1_000_000
-ALLOWED_HOSTS = ["localhost", "127.0.0.1", "[::1]", "::1", "testserver", "testclient"]
+def _allowed_hosts() -> list:
+    """Trusted hosts. TestClient hosts are trusted only when
+    NOVA_ALLOW_TEST_HOSTS=1 (set by tests/conftest.py); a production
+    deployment must not accept Host: testserver/testclient."""
+    hosts = ["localhost", "127.0.0.1", "[::1]", "::1"]
+    if os.environ.get("NOVA_ALLOW_TEST_HOSTS", "").strip() in (
+            "1", "true", "yes"):
+        hosts += ["testserver", "testclient"]
+    return hosts
+
+
+ALLOWED_HOSTS = _allowed_hosts()
 
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
 
@@ -427,7 +438,17 @@ class AgentState:
         async with self._core_lock:
             if self.core is None:
                 core = AgentCore()
-                await core.startup()
+                try:
+                    await core.startup()
+                except BaseException:
+                    # Never leak a partially-started core (background
+                    # tasks / MCP subprocesses / open DB) on failure.
+                    try:
+                        await core.shutdown()
+                    except Exception:  # noqa: BLE001
+                        logger.exception(
+                            "core shutdown after failed startup failed")
+                    raise
                 self.core = core
                 self.auth = AuthorizationService(core.db)
             return self.core
@@ -579,7 +600,9 @@ def _auto_session_allowed(request: Request) -> bool:
         return False
     server = request.scope.get("server") or (None, None)
     server_host = str(server[0]) if server and server[0] else None
-    if server_host and server_host not in ("testserver", "testclient") \
+    test_hosts = ("testserver", "testclient") if os.environ.get(
+        "NOVA_ALLOW_TEST_HOSTS", "").strip() in ("1", "true", "yes") else ()
+    if server_host and server_host not in test_hosts \
             and not _is_loopback_host(server_host):
         return False
     client_host = request.client.host if request.client else None
@@ -823,6 +846,34 @@ class ChatBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
     message: str = Field(min_length=1, max_length=20_000)
     conversation_id: str | None = Field(default=None, max_length=200)
+    incognito: bool = False
+    ephemeral_history: list[dict] = Field(default_factory=list, max_length=100)
+
+
+class RenameBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    title: str = Field(min_length=1, max_length=120)
+
+
+class PinBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    pinned: bool
+
+
+class FeedbackBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    rating: int = Field(ge=-1, le=1)
+    note: str | None = Field(default=None, max_length=500)
+
+
+class ForkBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    upto_message_id: int | None = None
+
+
+class CustomInstructionsBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    custom_instructions: str = Field(default="", max_length=4000)
 
 
 class MemoryBody(BaseModel):
@@ -965,25 +1016,56 @@ def _require_not_emergency(core, what: str) -> None:
                  "authentication (POST /api/security/emergency-stop/clear).")
 
 
+_SECRET_KEY_RE = re.compile(
+    r"key|token|secret|password|passwd|credential|authorization|"
+    r"api[_-]?key|private", re.I)
+
+
+def _redact_value(value, _depth: int = 0):
+    """Recursively redact secret-shaped keys in nested dicts/lists."""
+    if _depth > 12:
+        return "[redacted: too deep]"
+    if isinstance(value, dict):
+        return {
+            k: ("[redacted]" if _SECRET_KEY_RE.search(str(k))
+                else _redact_value(v, _depth + 1))
+            for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_redact_value(v, _depth + 1) for v in value]
+    return value
+
+
+def _redact_json_text(raw: str) -> str:
+    """Redact a JSON-text field; unparseable text is not echoed raw
+    if it looks secret-bearing (fail closed, keep a capped excerpt
+    only when no secret-shaped marker is present)."""
+    try:
+        parsed = json.loads(raw)
+    except (json.JSONDecodeError, ValueError):
+        if _SECRET_KEY_RE.search(raw):
+            return "[redacted]"
+        return raw[:1000]
+    return json.dumps(_redact_value(parsed), default=str)[:1000]
+
+
 def _redact_op(op: dict) -> dict:
-    """Cap/redact approval args shown to a session (secret-shaped keys)."""
+    """Cap/redact approval args + outcome shown to a session.
+
+    Redaction is recursive: nested dict/list secret-shaped keys in
+    both ``args_json`` and ``outcome`` are masked, not just the
+    top level.
+    """
     op = dict(op)
     raw = op.get("args_json")
     if isinstance(raw, str) and raw:
-        try:
-            args = json.loads(raw)
-            if isinstance(args, dict):
-                args = {
-                    k: ("[redacted]" if re.search(
-                        r"key|token|secret|password|credential", k, re.I)
-                        else v)
-                    for k, v in args.items()}
-                raw = json.dumps(args, default=str)
-        except json.JSONDecodeError:
-            pass
-        op["args_json"] = raw[:1000]
-    if isinstance(op.get("outcome"), str):
-        op["outcome"] = op["outcome"][:1000]
+        op["args_json"] = _redact_json_text(raw)
+    elif isinstance(raw, (dict, list)):
+        op["args_json"] = _redact_value(raw)
+    outcome = op.get("outcome")
+    if isinstance(outcome, str) and outcome:
+        op["outcome"] = _redact_json_text(outcome)
+    elif isinstance(outcome, (dict, list)):
+        op["outcome"] = _redact_value(outcome)
     return op
 
 
@@ -994,7 +1076,16 @@ def create_app() -> FastAPI:
     async def lifespan(app: FastAPI):
         # Refcounted so nested TestClients sharing one app do not shut the
         # core down under each other; real uvicorn has exactly one lifespan.
+        # The core starts eagerly here (startup recovery, MCP, background
+        # loops) rather than lazily on the first authenticated request, so
+        # a broken core fails at boot, not on first use. Unauthenticated
+        # /api/health still returns only status+version.
         _STATE._lifespan_refs += 1
+        try:
+            await _STATE.core_instance()
+        except BaseException:
+            _STATE._lifespan_refs -= 1
+            raise
         try:
             yield
         finally:
@@ -1010,7 +1101,7 @@ def create_app() -> FastAPI:
     app = FastAPI(title="NOVA", version=APP_VERSION, lifespan=lifespan,
                   docs_url=None, redoc_url=None, openapi_url=None)
     # Last added = outermost: security headers wrap every response.
-    app.add_middleware(TrustedHostMiddleware, allowed_hosts=ALLOWED_HOSTS)
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=_allowed_hosts())
     app.add_middleware(OriginCheckMiddleware)
     app.add_middleware(BodySizeLimitMiddleware)
     app.add_middleware(SecurityHeadersMiddleware)
@@ -1053,8 +1144,9 @@ def create_app() -> FastAPI:
 
     @app.get("/api/health")
     async def health(request: Request):
-        # Must NOT instantiate the core, and must not leak state to
-        # unauthenticated callers (Low). Detail requires a valid session.
+        # Must not leak state to unauthenticated callers (Low); detail
+        # requires a valid session. (The core itself starts eagerly in
+        # lifespan; health never instantiates it.)
         if _STATE.core is None:
             return {"status": "ok", "version": APP_VERSION}
         core = _STATE.core
@@ -1168,9 +1260,11 @@ def create_app() -> FastAPI:
                 _require_not_emergency(core, "chat (model spend)")
         try:
             result = await core.conversation.handle_user_message(
-                body.message, body.conversation_id)
+                body.message, body.conversation_id,
+                incognito=body.incognito,
+                ephemeral_history=body.ephemeral_history)
             generated = None
-            if not result.get("artifacts"):
+            if not body.incognito and not result.get("artifacts"):
                 from nova.file_dashboard import maybe_generate_from_chat
                 generated = maybe_generate_from_chat(core, body.message)
             if generated is not None:
@@ -1183,9 +1277,11 @@ def create_app() -> FastAPI:
     @app.get("/api/conversations")
     async def conversations(limit: int = Query(default=100, ge=1, le=500),
                             offset: int = Query(default=0, ge=0),
+                            q: str | None = Query(default=None, max_length=200),
                             actor: dict = Depends(get_actor),
                             core: AgentCore = Depends(get_core)):
-        return core.conversation.list_conversations(limit=limit, offset=offset)
+        return core.conversation.list_conversations(
+            limit=limit, offset=offset, query=q)
 
     @app.get("/api/conversations/{conversation_id}/messages")
     async def messages(conversation_id: str,
@@ -1203,6 +1299,151 @@ def create_app() -> FastAPI:
         auth.check("POST", f"conversations/{conversation_id}/summarize", actor)
         _require_not_emergency(core, "summarization (model spend)")
         return {"summary": await core.conversation.summarize(conversation_id)}
+
+    @app.post("/api/chat/stream")
+    async def chat_stream(body: ChatBody, actor: dict = Depends(get_actor),
+                          core: AgentCore = Depends(get_core),
+                          auth: AuthorizationService = Depends(get_auth)):
+        auth.check("POST", "chat/stream", actor)
+        if _emergency_active(core):
+            from nova.core.conversation import is_crisis
+            if not is_crisis(body.message):
+                _require_not_emergency(core, "chat (model spend)")
+        import json as _json
+        async def gen():
+            try:
+                async for event in core.conversation.stream_user_message(
+                        body.message, body.conversation_id,
+                        incognito=body.incognito,
+                        ephemeral_history=body.ephemeral_history):
+                    yield {"event": event.get("type", "message"),
+                           "data": _json.dumps(event, default=str)}
+            except Exception as exc:  # noqa: BLE001
+                yield {"event": "error",
+                       "data": _json.dumps({"type": "error",
+                                            "error": str(exc)})}
+        return EventSourceResponse(gen(), ping=15)
+
+    @app.patch("/api/conversations/{conversation_id}")
+    async def rename_conversation(conversation_id: str, body: RenameBody,
+                                  actor: dict = Depends(get_actor),
+                                  core: AgentCore = Depends(get_core),
+                                  auth: AuthorizationService = Depends(get_auth)):
+        auth.check("PATCH", f"conversations/{conversation_id}", actor)
+        try:
+            return core.conversation.rename_conversation(
+                conversation_id, body.title)
+        except ValueError as exc:
+            raise HTTPException(404, str(exc)) from exc
+
+    @app.post("/api/conversations/{conversation_id}/fork")
+    async def fork_conversation(conversation_id: str, body: ForkBody,
+                                actor: dict = Depends(get_actor),
+                                core: AgentCore = Depends(get_core),
+                                auth: AuthorizationService = Depends(get_auth)):
+        auth.check("POST", f"conversations/{conversation_id}/fork", actor)
+        try:
+            return core.conversation.fork_conversation(
+                conversation_id, body.upto_message_id)
+        except ValueError as exc:
+            raise HTTPException(404, str(exc)) from exc
+
+    @app.post("/api/conversations/{conversation_id}/regenerate")
+    async def regenerate(conversation_id: str,
+                         actor: dict = Depends(get_actor),
+                         core: AgentCore = Depends(get_core),
+                         auth: AuthorizationService = Depends(get_auth)):
+        auth.check("POST", f"conversations/{conversation_id}/regenerate",
+                   actor)
+        _require_not_emergency(core, "regenerate (model spend)")
+        try:
+            return await core.conversation.regenerate_last(conversation_id)
+        except ValueError as exc:
+            raise HTTPException(404, str(exc)) from exc
+
+    @app.get("/api/conversations/{conversation_id}/context")
+    async def context_status(conversation_id: str,
+                             actor: dict = Depends(get_actor),
+                             core: AgentCore = Depends(get_core)):
+        return core.conversation.context_status(conversation_id)
+
+    @app.get("/api/conversations/{conversation_id}/export")
+    async def export_conversation(
+            conversation_id: str,
+            format: str = Query(default="md", pattern="^(md|json)$"),
+            redact_pii: bool = Query(default=False),
+            actor: dict = Depends(get_actor),
+            core: AgentCore = Depends(get_core)):
+        try:
+            out = core.conversation.export_conversation(
+                conversation_id, format, redact_pii=redact_pii)
+        except ValueError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        from fastapi.responses import Response as _Response
+        media = "application/json" if format == "json" else "text/markdown"
+        return _Response(
+            out["content"], media_type=media,
+            headers={"Content-Disposition":
+                     f'attachment; filename="{out["filename"]}"'})
+
+    @app.post("/api/messages/{message_id}/pin")
+    async def pin_message(message_id: int, body: PinBody,
+                          actor: dict = Depends(get_actor),
+                          core: AgentCore = Depends(get_core),
+                          auth: AuthorizationService = Depends(get_auth)):
+        auth.check("POST", f"messages/{message_id}/pin", actor)
+        try:
+            return core.conversation.set_pinned(message_id, body.pinned)
+        except ValueError as exc:
+            raise HTTPException(404, str(exc)) from exc
+
+    @app.post("/api/messages/{message_id}/feedback")
+    async def feedback_message(message_id: int, body: FeedbackBody,
+                               actor: dict = Depends(get_actor),
+                               core: AgentCore = Depends(get_core),
+                               auth: AuthorizationService = Depends(get_auth)):
+        auth.check("POST", f"messages/{message_id}/feedback", actor)
+        if body.rating == 0:
+            raise HTTPException(422, "rating must be -1 or 1")
+        try:
+            return core.conversation.set_feedback(
+                message_id, body.rating, body.note)
+        except ValueError as exc:
+            raise HTTPException(404, str(exc)) from exc
+
+    @app.get("/api/custom-instructions")
+    async def get_custom_instructions(
+            actor: dict = Depends(get_actor),
+            core: AgentCore = Depends(get_core)):
+        return {"custom_instructions":
+                core.conversation.get_custom_instructions()}
+
+    @app.put("/api/custom-instructions")
+    async def put_custom_instructions(
+            body: CustomInstructionsBody,
+            actor: dict = Depends(get_actor),
+            core: AgentCore = Depends(get_core),
+            auth: AuthorizationService = Depends(get_auth)):
+        auth.check("PUT", "custom-instructions", actor)
+        return core.conversation.set_custom_instructions(
+            body.custom_instructions)
+
+    @app.get("/api/observability")
+    async def observability(actor: dict = Depends(get_actor),
+                            core: AgentCore = Depends(get_core)):
+        usage = core.db.query(
+            "SELECT COUNT(*) AS calls, COALESCE(SUM(ok),0) AS ok, "
+            "COALESCE(SUM(total_tokens),0) AS tokens FROM usage_log")
+        ops = core.db.query(
+            "SELECT state, COUNT(*) AS n FROM operations GROUP BY state")
+        tools = core.db.query(
+            "SELECT tool_name, COUNT(*) AS n FROM operations "
+            "GROUP BY tool_name ORDER BY n DESC LIMIT 20")
+        return {"model_calls": usage[0] if usage else {},
+                "operations_by_state": ops, "tools": tools,
+                "usage_summary": (core.model.usage_summary()
+                                  if hasattr(core.model, "usage_summary")
+                                  else {})}
 
     # -- memory -----------------------------------------------------------------
     # Literal routes (contradictions, export) precede /{memory_id} routes.
@@ -1243,6 +1484,7 @@ def create_app() -> FastAPI:
         auth.check("POST",
                    f"memories/contradictions/{contradiction_id}/resolve",
                    actor, _stepup(request), params=_params(body))
+        _require_not_emergency(core, "memory writes")
         fn = getattr(core.memory, "resolve_contradiction", None)
         if not callable(fn):
             raise HTTPException(501, "contradiction review not available in this core")
@@ -1409,6 +1651,7 @@ def create_app() -> FastAPI:
         auth.check("PATCH", "settings", actor, _stepup(request),
                    params=_params(body),
                    ceiling_value=float(body.autonomy_level))
+        _require_not_emergency(core, "settings/autonomy changes")
         old = core.config.autonomy_level
         core.db.set_setting("autonomy_level", str(body.autonomy_level))
         core.config.autonomy_level = body.autonomy_level
@@ -1431,6 +1674,7 @@ def create_app() -> FastAPI:
                            core: AgentCore = Depends(get_core),
                            auth: AuthorizationService = Depends(get_auth)):
         auth.check("POST", "goals", actor)
+        _require_not_emergency(core, "goal creation")
         return core.autonomy.propose_goal(body.title, body.description)
 
     @app.post("/api/goals/{goal_id}/approve")
@@ -1527,6 +1771,7 @@ def create_app() -> FastAPI:
                                   core: AgentCore = Depends(get_core),
                                   auth: AuthorizationService = Depends(get_auth)):
         auth.check("POST", "curiosity/topics", actor)
+        _require_not_emergency(core, "curiosity changes")
         add_topic = getattr(core.curiosity, "add_topic", None)
         if callable(add_topic):
             result = add_topic(body.topic)
@@ -1546,6 +1791,7 @@ def create_app() -> FastAPI:
                                   core: AgentCore = Depends(get_core),
                                   auth: AuthorizationService = Depends(get_auth)):
         auth.check("POST", f"curiosity/topics/{topic}/mute", actor)
+        _require_not_emergency(core, "curiosity changes")
         core.curiosity.mute(topic)
         return {"ok": True, "topic": topic.strip().lower(), "muted": True}
 
@@ -1565,6 +1811,7 @@ def create_app() -> FastAPI:
                               core: AgentCore = Depends(get_core),
                               auth: AuthorizationService = Depends(get_auth)):
         auth.check("POST", f"curiosity/{proposal_id}/react", actor)
+        _require_not_emergency(core, "curiosity changes")
         return core.curiosity.react(proposal_id, body.interested)
 
     # -- scheduler ----------------------------------------------------------------------
@@ -1579,6 +1826,7 @@ def create_app() -> FastAPI:
                            core: AgentCore = Depends(get_core),
                            auth: AuthorizationService = Depends(get_auth)):
         auth.check("POST", "reminders", actor)
+        _require_not_emergency(core, "reminder changes")
         return core.scheduler.add_reminder(body.message, body.due_at, body.repeat_seconds)
 
     @app.delete("/api/reminders/{reminder_id}")
@@ -1586,6 +1834,7 @@ def create_app() -> FastAPI:
                               core: AgentCore = Depends(get_core),
                               auth: AuthorizationService = Depends(get_auth)):
         auth.check("DELETE", f"reminders/{reminder_id}", actor)
+        _require_not_emergency(core, "reminder changes")
         core.scheduler.cancel(reminder_id)
         return {"ok": True}
 
@@ -1595,6 +1844,7 @@ def create_app() -> FastAPI:
                        auth: AuthorizationService = Depends(get_auth)):
         # Authenticated (get_actor) and audited (auth.check) (M2).
         auth.check("POST", "reminders/fire-due", actor)
+        _require_not_emergency(core, "reminder delivery")
         deliver = getattr(core, "deliver_due_reminders", None)
         if callable(deliver):
             fired = await deliver()
@@ -1688,6 +1938,7 @@ def create_app() -> FastAPI:
                                 auth: AuthorizationService = Depends(get_auth)):
         auth.check("POST", f"operations/{op_id}/decline", actor, _stepup(request),
                    params={})
+        _require_not_emergency(core, "operation decline")
         core.tools.decline_operation(op_id)
         return {"ok": True}
 
@@ -1698,6 +1949,7 @@ def create_app() -> FastAPI:
                                 auth: AuthorizationService = Depends(get_auth)):
         auth.check("POST", f"operations/{op_id}/resolve", actor, _stepup(request),
                    params=_params(body))
+        _require_not_emergency(core, "operation resolution")
         core.tools.resolve_review(op_id, body.resolution, body.result)
         return {"ok": True}
 
@@ -1727,7 +1979,11 @@ def create_app() -> FastAPI:
                              core: AgentCore = Depends(get_core),
                              auth: AuthorizationService = Depends(get_auth)):
         auth.check("POST", "security/emergency-stop", actor, _stepup(request), params={})
-        summary = core.tools.emergency_stop()
+        # Propagate to a registered compute backend too, not just the
+        # registry gate (in-flight backend ops kept running otherwise).
+        from nova.compute.tools_integration import propagate_emergency_stop
+        propagation = propagate_emergency_stop(core.tools)
+        summary = propagation.get("registry_summary") or propagation
         core.db.execute("UPDATE sessions SET revoked = 1 WHERE revoked = 0")
         auth.clear_stepups()  # no nonce survives an emergency stop (M1)
         auth.audit(actor["session_hash"], "emergency_stop",
@@ -1737,6 +1993,11 @@ def create_app() -> FastAPI:
         result: dict[str, Any] = {"ok": True}
         if isinstance(summary, dict):
             result.update(summary)
+        result["compute_propagation"] = {
+            k: propagation.get(k) for k in
+            ("registry_stopped", "client_present", "client_stopped",
+             "client_stop_scheduled",
+             "errors") if k in propagation}
         return result
 
     @app.post("/api/security/emergency-stop/clear")
