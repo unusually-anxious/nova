@@ -116,6 +116,10 @@ class AgentCore:
         self.scheduler = Scheduler(self.db)
         self.curiosity = CuriosityEngine(self.db, self.config, self.memory,
                                          self.model)
+        self.conversation.learning = self.learning
+        self.conversation.consolidator = self.consolidator
+        self.conversation.scheduler = self.scheduler
+        self.conversation.curiosity = self.curiosity
         self._background_tasks: list[asyncio.Task] = []
         self._stopping = asyncio.Event()
 

@@ -358,7 +358,7 @@ def test_migration_v1_to_v2_preserves_data(tmp_path):
     path = tmp_path / "nova.db"
     _make_v1_db(path)
     db = Database(path)
-    assert db.schema_version() == 3
+    assert db.schema_version() == 4
     assert db.integrity_check() == "ok"
     mem = db.query_one("SELECT * FROM memories")
     assert mem["content"] == "User lives in Berlin" and mem["content_hash"]
@@ -395,7 +395,7 @@ def test_migration_interruption_rolls_back_and_recovers(tmp_path, monkeypatch):
     # Recovery: retry with the real step succeeds.
     monkeypatch.setitem(db_module._MIGRATIONS, 2, real_step)
     db = Database(path)
-    assert db.schema_version() == 3
+    assert db.schema_version() == 4
     assert db.query_one("SELECT content FROM memories")["content"] == \
         "User lives in Berlin"
     db.close()
@@ -409,7 +409,7 @@ def test_migration_marker_recovery(tmp_path):
     conn.commit()
     conn.close()
     db = Database(path)  # detects marker, verifies integrity, resumes
-    assert db.schema_version() == 3
+    assert db.schema_version() == 4
     assert db.query_one(
         "SELECT value FROM meta WHERE key='migration_in_progress'") is None
     db.close()

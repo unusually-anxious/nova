@@ -306,6 +306,31 @@
   .ext-form { display: flex; flex-direction: column; gap: 8px; }
   .ext-form .row { flex-wrap: wrap; }
   .composer-hint input[type="checkbox"] { width: auto; }
+  .trace, .approval-card, .proactive-card { border: 1px solid var(--line);
+    border-radius: var(--radius-sm); background: var(--surface);
+    padding: 8px 12px; margin: 8px 0; font-size: 13px; }
+  .trace summary { cursor: pointer; min-height: 36px; display: flex;
+    align-items: center; gap: 8px; flex-wrap: wrap; }
+  .trace pre { white-space: pre-wrap; overflow-wrap: anywhere;
+    font-size: 12px; color: var(--dim); max-height: 220px; overflow: auto; }
+  .mem-pills { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0; }
+  .mem-pill { border-radius: 99px; padding: 4px 12px; font-size: 12px;
+    min-height: 36px; }
+  .telemetry { font-size: 11.5px; color: var(--dim); margin-top: 6px; }
+  .attach-row { display: flex; flex-wrap: wrap; gap: 6px; padding: 6px 2px 0; }
+  .attach-chip { border: 1px solid var(--line-strong); border-radius: 99px;
+    padding: 4px 10px; font-size: 12px; display: flex; gap: 6px;
+    align-items: center; }
+  .degraded-banner { border: 1px solid var(--warn); border-radius: var(--radius-sm);
+    padding: 8px 12px; font-size: 13px; margin: 0 0 10px; }
+  .mention-box { border: 1px solid var(--line); border-radius: var(--radius-sm);
+    background: var(--elevated); padding: 6px; display: flex;
+    flex-direction: column; gap: 2px; }
+  .mention-box button { text-align: left; min-height: 40px; }
+  .conv-row { display: flex; align-items: center; gap: 2px; }
+  .conv-row .conv-item { flex: 1; min-width: 0; }
+  .conv-row button.mini { padding: 4px 8px; min-height: 36px; font-size: 12px; }
+  .composer.dragover { border-color: var(--accent); }
 
   /* login + dialog + toast */
   .login-wrap { max-width: 400px; margin: 0 auto; padding: 14vh 18px 24px; }
@@ -496,6 +521,8 @@
     <main id="main-scroll" tabindex="-1" aria-label="NOVA workspace">
     <section id="tab-chat" aria-label="Chat with NOVA">
       <div class="chat-wrap">
+        <div id="degraded-banner" class="degraded-banner hidden" role="status"></div>
+        <div id="proactive-cards" aria-label="Proactive updates"></div>
         <div id="chat-log" role="log" aria-live="polite" aria-relevant="additions" aria-atomic="false" aria-label="Conversation">
           <div id="chat-empty">
             <div class="avatar" aria-hidden="true">N</div>
@@ -519,7 +546,10 @@
         <div class="composer-zone">
           <div class="composer">
             <label class="sr-only" for="chat-input">Message NOVA</label>
-            <textarea id="chat-input" rows="1" placeholder="Message NOVA…" aria-describedby="composer-keys" enterkeyhint="send" autocomplete="off"></textarea>
+            <textarea id="chat-input" rows="1" placeholder="Message NOVA… (/help for local commands)" aria-describedby="composer-keys" enterkeyhint="send" autocomplete="off"></textarea>
+            <label class="icon-btn ghost" for="attach-input" title="Attach files" aria-label="Attach files" style="cursor:pointer">📎</label>
+            <input type="file" id="attach-input" class="hidden" multiple
+                   accept=".txt,.md,.py,.js,.ts,.json,.log,.csv,.pdf,image/*">
             <button class="icon-btn ghost" id="mic-btn" title="Voice input"
                     aria-label="Voice input" aria-pressed="false">&#127908;</button>
             <button class="icon-btn hidden" id="stop-btn" title="Stop waiting for this reply (the server may still finish and save it)"
@@ -527,12 +557,17 @@
             <button class="icon-btn" id="send-btn" title="Send message"
                     aria-label="Send message" aria-keyshortcuts="Enter">↑</button>
           </div>
+          <div id="attach-row" class="attach-row" aria-label="Attachments"></div>
+          <div id="mention-box" class="mention-box hidden" role="listbox" aria-label="Command and mention suggestions"></div>
           <div class="composer-hint">
             <span class="keys" id="composer-keys">Enter to send · Shift+Enter new line · / focus · Ctrl/⌘+K new chat</span>
             <label><input type="checkbox" id="speak-replies">
               Speak replies aloud</label>
             <label><input type="checkbox" id="incognito-toggle">
               Incognito (not saved)</label>
+            <label><input type="checkbox" id="voice-autosend">
+              Voice auto-send</label>
+            <span id="voice-privacy" class="hidden">🎙 Speech may be processed off-device by your browser</span>
             <span id="context-pill" class="status-pill" title="Messages in model context window"></span>
           </div>
         </div>
@@ -543,6 +578,9 @@
           <button class="ghost" id="export-md-btn">Export .md</button>
           <button class="ghost" id="export-json-btn">.json</button>
           <label><input type="checkbox" id="export-redact"> Redact PII</label>
+          <button class="ghost" id="compact-btn">Compact context</button>
+          <button class="ghost" id="clear-pinned-btn">Clear pinned</button>
+          <button class="ghost" id="archived-btn">Archived chats</button>
         </div>
       </div>
     </section>
@@ -900,6 +938,8 @@ const scrollPositions = {};
 let eventsSource = null;
 let recognition = null;
 let listening = false;
+let pendingAttachments = [];
+let showArchived = false;
 
 function el(tag, className, text) {
   const node = document.createElement(tag);
@@ -1149,6 +1189,8 @@ function showApp() {
   if (!healthTimer) healthTimer = setInterval(loadHealth, 20000);
   loadConvHistory();
   restoreConversation();
+  loadProactiveCards();
+  loadDegraded();
   connectEvents();
 }
 
@@ -1208,7 +1250,9 @@ async function restoreConversation() {
     const frag = document.createDocumentFragment();
     for (const m of msgs) {
       renderMessage(m.role === "user" ? "user" : "assistant",
-                    m.content, m.created_at, frag);
+                    m.content, m.created_at,
+                    { id: m.id, pinned: !!m.pinned,
+                      feedback: m.feedback_rating, meta: m.meta }, frag);
     }
     log.appendChild(frag);
     if (empty) empty.classList.add("hidden");
@@ -1231,7 +1275,9 @@ async function sendChat() {
   chatAbort = ("AbortController" in window) ? new AbortController() : null;
   const body = { message: text, conversation_id: convId,
                  incognito: !!incognito,
-                 ephemeral_history: incognito ? incognitoHistory : [] };
+                 ephemeral_history: incognito ? incognitoHistory : [],
+                 attachments: pendingAttachments };
+  pendingAttachments = []; renderAttachRow();
   let bubble = null, acc = "", finalOut = null;
   try {
     const resp = await fetch("/api/chat/stream", {
@@ -1246,7 +1292,8 @@ async function sendChat() {
         chatAbort ? chatAbort.signal : undefined);
       finalOut = out;
       renderMessage(out.crisis ? "crisis" : "assistant", out.reply, null,
-                    { id: out.message_id });
+                    { id: out.message_id, tool_events: out.tool_events,
+                      memories: out.memories, telemetry: out.telemetry });
     } else {
       const reader = resp.body.getReader();
       const decoder = new TextDecoder();
@@ -1278,12 +1325,19 @@ async function sendChat() {
       }
       if (finalOut && !bubble) {
         renderMessage("assistant", finalOut.reply, null,
-                      { id: finalOut.message_id });
+                      { id: finalOut.message_id,
+                        tool_events: finalOut.tool_events,
+                        memories: finalOut.memories,
+                        telemetry: finalOut.telemetry });
       } else if (finalOut && bubble && finalOut.message_id) {
         // Re-render final with actions (pin/feedback) attached.
         bubble.remove();
         renderMessage(finalOut.crisis ? "crisis" : "assistant",
-                      finalOut.reply, null, { id: finalOut.message_id });
+                      finalOut.reply, null,
+                      { id: finalOut.message_id,
+                        tool_events: finalOut.tool_events,
+                        memories: finalOut.memories,
+                        telemetry: finalOut.telemetry });
       }
     }
     const out = finalOut || {};
@@ -1313,8 +1367,14 @@ async function sendChat() {
           : "The server may still finish and save the reply — refresh to check."));
       setAgentStatus("ready", "Ready");
     } else {
-      renderMessage("assistant", "Error: " + e.message);
-      setAgentStatus("error", "Error");
+      /* Degraded/offline: preserve the draft, local commands work. */
+      input.value = text;
+      drafts[convId || "__new__"] = text;
+      renderMessage("assistant", "Error: " + e.message +
+        " — your draft is preserved. Local commands (/help, /status, " +
+        "/note, /remember) work without the model.");
+      setAgentStatus("error", "Error — draft preserved");
+      loadDegraded();
     }
   } finally {
     chatAbort = null;
@@ -1329,11 +1389,15 @@ function toggleMic() {
   if (listening && recognition) { recognition.stop(); return; }
   recognition = new SR();
   recognition.lang = "en-US";
+  if ("speechSynthesis" in window) speechSynthesis.cancel();
+  $("voice-privacy").classList.remove("hidden");
   recognition.onresult = (e) => {
     $("chat-input").value = e.results[0][0].transcript;
-    sendChat();
+    autoExpand();
+    if ($("voice-autosend") && $("voice-autosend").checked) sendChat();
+    else $("chat-input").focus();
   };
-  recognition.onend = () => { listening = false; $("mic-btn").style.opacity = 1; $("mic-btn").setAttribute("aria-pressed", "false"); };
+  recognition.onend = () => { listening = false; $("mic-btn").style.opacity = 1; $("mic-btn").setAttribute("aria-pressed", "false"); $("voice-privacy").classList.add("hidden"); };
   recognition.start();
   listening = true;
   $("mic-btn").style.opacity = 0.5;
@@ -2710,6 +2774,180 @@ function updateScrollButton() {
   if (log && btn) btn.classList.toggle("hidden", nearBottom(log));
 }
 
+
+/* ---- round 2: traces, approvals, memory pills, telemetry, cards ---- */
+function renderToolTraces(parent, events) {
+  (events || []).forEach((ev) => {
+    const d = el("details", "trace");
+    const sum = el("summary", "",
+      (ev.ok ? "✓ " : "✗ ") + ev.tool +
+      (ev.latency_ms !== undefined ? " · " + ev.latency_ms + "ms" : "") +
+      (ev.approval_required ? " · approval required" : ""));
+    d.appendChild(sum);
+    const pre = el("pre", "", JSON.stringify(
+      { args: ev.args || {}, result: ev.result || ev.error || "" },
+      null, 2).slice(0, 4000));
+    d.appendChild(pre);
+    parent.appendChild(d);
+    if (ev.approval_required) {
+      const card = el("div", "approval-card");
+      card.appendChild(el("strong", "",
+        "Approve " + ev.tool + "? Sensitive action — review args above."));
+      const row = el("div", "row");
+      row.appendChild(button("Approve", async () => {
+        try {
+          await sensitiveApi("/api/operations/" +
+            encodeURIComponent(ev.approval_required) + "/approve", "POST");
+          toast("Approved and executed");
+          card.remove();
+        } catch (e) { reportError(e); }
+      }, "primary"));
+      row.appendChild(button("Decline", async () => {
+        try {
+          await sensitiveApi("/api/operations/" +
+            encodeURIComponent(ev.approval_required) + "/decline", "POST");
+          toast("Declined");
+          card.remove();
+        } catch (e) { reportError(e); }
+      }));
+      card.appendChild(row);
+      parent.appendChild(card);
+    }
+  });
+}
+function renderMemoryPills(parent, memories) {
+  if (!memories || !memories.length) return;
+  const row = el("div", "mem-pills");
+  row.setAttribute("aria-label", "Memories used in this reply");
+  memories.forEach((m) => {
+    const pill = button("🧠 " + String(m.content || "").slice(0, 42) + "…",
+      () => {
+        const box = el("div", "approval-card");
+        box.appendChild(el("p", "", "#" + m.id + " [" + m.origin +
+          ", confidence " + m.confidence + "] " + m.content));
+        const actions = el("div", "row");
+        actions.appendChild(button("Correct…", async () => {
+          const input = $("chat-input");
+          const corrected = input.value.trim();
+          if (!corrected) {
+            toast("Type the correction in the composer, then Correct…");
+            input.focus(); return;
+          }
+          try {
+            await sensitiveApi("/api/memories/" + m.id, "PATCH",
+              { content: corrected });
+            input.value = ""; toast("Memory corrected"); box.remove();
+          } catch (e) { reportError(e); }
+        }));
+        actions.appendChild(button("Forget", async () => {
+          try {
+            await sensitiveApi("/api/memories/" + m.id, "DELETE");
+            toast("Memory forgotten"); box.remove(); pill.remove();
+          } catch (e) { reportError(e); }
+        }));
+        actions.appendChild(button("Close", () => box.remove()));
+        box.appendChild(actions);
+        parent.appendChild(box);
+      }, "mem-pill ghost");
+    pill.title = "Memory used: " + m.content;
+    row.appendChild(pill);
+  });
+  parent.appendChild(row);
+}
+function renderTelemetry(parent, t) {
+  if (!t || !t.model) return;
+  const bits = [t.model + " (" + t.model_role + ", " + t.location + ")",
+    t.latency_ms + "ms"];
+  if (t.total_tokens) bits.push(t.total_tokens + " tokens");
+  if (t.cost_usd) bits.push("$" + Number(t.cost_usd).toFixed(5));
+  const b = t.budgets || {};
+  if (b.total_tokens !== undefined && b.daily_token_budget) {
+    bits.push("today " + b.total_tokens + "/" + b.daily_token_budget +
+      " tokens");
+  }
+  parent.appendChild(el("div", "telemetry", bits.join(" · ")));
+}
+async function loadProactiveCards() {
+  const root = $("proactive-cards");
+  if (!root) return;
+  try {
+    const cards = await api("/api/proactive-cards");
+    clear(root);
+    (cards || []).slice(0, 5).forEach((c) => {
+      const card = el("div", "proactive-card");
+      card.appendChild(el("strong", "", c.title));
+      card.appendChild(el("p", "muted", c.body));
+      const row = el("div", "row");
+      [["Ack", "acked"], ["Dismiss", "dismissed"]].forEach(([label, st]) => {
+        row.appendChild(button(label, async () => {
+          try {
+            await api("/api/proactive-cards/" + c.id + "/ack", "POST",
+              { status: st });
+            card.remove();
+          } catch (e) { reportError(e); }
+        }));
+      });
+      card.appendChild(row);
+      root.appendChild(card);
+    });
+  } catch (e) { /* best-effort */ }
+}
+async function loadDegraded() {
+  try {
+    const d = await api("/api/chat/degraded");
+    const banner = $("degraded-banner");
+    if (d.degraded) {
+      banner.textContent = "Degraded mode: " +
+        (d.emergency_stop ? "emergency stop is on. " :
+         "no model API key configured. ") +
+        "Local commands still work: " + d.local_commands +
+        ". Drafts are preserved.";
+      banner.classList.remove("hidden");
+    } else banner.classList.add("hidden");
+  } catch (e) { /* offline: banner stays as-is */ }
+}
+function renderAttachRow() {
+  const row = $("attach-row");
+  clear(row);
+  pendingAttachments.forEach((a, i) => {
+    const chip = el("span", "attach-chip",
+      "📎 " + a.name + " (" + Math.round(a.size / 1024) + " KiB)" +
+      (a.remote_send ? " · text sent to remote model" :
+       " · metadata only"));
+    chip.appendChild(button("✕", () => {
+      pendingAttachments.splice(i, 1); renderAttachRow();
+    }, "ghost mini"));
+    row.appendChild(chip);
+  });
+}
+async function addFiles(fileList) {
+  const files = Array.from(fileList || []).slice(0, 5);
+  for (const f of files) {
+    if (f.size > 2 * 1024 * 1024) {
+      toast(f.name + " exceeds 2 MiB cap", true); continue;
+    }
+    const isText = f.type.startsWith("text/") ||
+      /\.(txt|md|py|js|ts|json|log|csv)$/i.test(f.name);
+    if (isText) {
+      pendingAttachments.push({ name: f.name, mime: f.type,
+        size: f.size, text: await f.text(), remote_send: true });
+    } else {
+      const buf = new Uint8Array(await f.arrayBuffer());
+      let bin = "";
+      buf.forEach((b) => { bin += String.fromCharCode(b); });
+      pendingAttachments.push({ name: f.name, mime: f.type,
+        size: f.size, data_base64: btoa(bin),
+        remote_send: /\.pdf$/i.test(f.name) });
+    }
+  }
+  pendingAttachments = pendingAttachments.slice(0, 5);
+  renderAttachRow();
+  if (pendingAttachments.length) {
+    toast("Attachment parsed locally; text will be sent to the " +
+          "remote model with your message");
+  }
+}
+
 function renderMessage(role, text, createdAt, opts, parent) {
   opts = opts || {};
   const log = $("chat-log");
@@ -2771,7 +3009,27 @@ function renderMessage(role, text, createdAt, opts, parent) {
       });
     }
   }
+  if (opts.id && role === "user") {
+    actions.appendChild(button("Edit & resend", async () => {
+      const input = $("chat-input");
+      if (!input.value.trim()) {
+        input.value = text; autoExpand(); input.focus();
+        toast("Edit in the composer, then tap Edit & resend again");
+        return;
+      }
+      try {
+        await api("/api/messages/" + opts.id + "/edit-resend", "POST",
+          { text: input.value.trim() });
+        input.value = "";
+        if (convId) openConversation(convId);
+      } catch (e) { reportError(e); }
+    }));
+  }
   body.appendChild(actions);
+  const meta = opts.meta || {};
+  renderToolTraces(body, meta.tool_events || opts.tool_events);
+  renderMemoryPills(body, meta.memories || opts.memories);
+  renderTelemetry(body, meta.telemetry || opts.telemetry);
   wrap.appendChild(body);
   const stick = nearBottom(log);
   (parent || log).appendChild(wrap);
@@ -2807,7 +3065,8 @@ async function loadConvHistory() {
   if (!root) return;
   try {
     const q = ($("conv-search") && $("conv-search").value.trim()) || "";
-    const convs = await api("/api/conversations?limit=50" +
+    const convs = await api("/api/conversations?limit=50&archived=" +
+      (showArchived ? "true" : "false") +
       (q ? "&q=" + encodeURIComponent(q) : ""));
     clear(root);
     if (!Array.isArray(convs) || !convs.length) {
@@ -2829,7 +3088,37 @@ async function loadConvHistory() {
         (c.turns ? " (" + c.turns + " messages)" : "");
       if (c.id === convId) b.setAttribute("aria-current", "true");
       b.setAttribute("role", "listitem");
-      frag.appendChild(b);
+      const row = el("div", "conv-row");
+      row.appendChild(b);
+      const mini = (label, title, fn) => {
+        const m = button(label, fn, "ghost mini");
+        m.title = title; m.setAttribute("aria-label", title + " " + label);
+        row.appendChild(m);
+      };
+      mini(c.pinned ? "📌" : "📍", c.pinned ? "Unpin chat" : "Pin chat",
+        async () => {
+          await api("/api/conversations/" + encodeURIComponent(c.id) +
+            "/flags", "POST", { pinned: !c.pinned });
+          loadConvHistory();
+        });
+      mini(c.archived ? "↩" : "🗄",
+        c.archived ? "Unarchive chat" : "Archive chat", async () => {
+          await api("/api/conversations/" + encodeURIComponent(c.id) +
+            "/flags", "POST", { archived: !c.archived });
+          loadConvHistory();
+        });
+      mini("🗑", "Delete chat", async (e) => {
+        if (e.currentTarget.dataset.armed !== "1") {
+          e.currentTarget.dataset.armed = "1";
+          toast("Tap delete again to confirm");
+          return;
+        }
+        await sensitiveApi("/api/conversations/" +
+          encodeURIComponent(c.id), "DELETE");
+        if (convId === c.id) newChat();
+        loadConvHistory();
+      });
+      frag.appendChild(row);
       return frag;
     });
   } catch (e) { /* history is best-effort; chat still works */ }
@@ -2859,7 +3148,12 @@ function updateContextPill(ctx) {
 }
 
 async function openConversation(id) {
+  const previous = convId;
   saveDraftAndScroll();
+  if (previous && previous !== id) {
+    api("/api/conversations/" + encodeURIComponent(previous) +
+        "/auto-consolidate", "POST", {}).catch(() => {});
+  }
   try {
     const msgs = await api("/api/conversations/" + encodeURIComponent(id) +
       "/messages?limit=200");
@@ -2873,7 +3167,7 @@ async function openConversation(id) {
       renderMessage(m.role === "user" ? "user" : "assistant",
                     m.content, m.created_at,
                     { id: m.id, pinned: !!m.pinned,
-                      feedback: m.feedback_rating }, frag));
+                      feedback: m.feedback_rating, meta: m.meta }, frag));
     log.appendChild(frag);
     if (empty) empty.classList.toggle("hidden", !!(msgs && msgs.length));
     switchTab("chat");
@@ -3243,6 +3537,97 @@ function wireRedesign() {
   if (panel) panel.addEventListener("toggle", () => {
     if (panel.open) loadActivityPanel();
   });
+
+  /* round 2 wiring: attachments, mentions, context, voice PTT */
+  const attachInput = $("attach-input");
+  if (attachInput) attachInput.addEventListener("change", () => {
+    addFiles(attachInput.files); attachInput.value = "";
+  });
+  const composerEl = document.querySelector(".composer");
+  if (composerEl) {
+    ["dragover", "dragenter"].forEach((ev) =>
+      composerEl.addEventListener(ev, (e) => {
+        e.preventDefault(); composerEl.classList.add("dragover");
+      }));
+    ["dragleave", "drop"].forEach((ev) =>
+      composerEl.addEventListener(ev, (e) => {
+        e.preventDefault(); composerEl.classList.remove("dragover");
+        if (ev === "drop") addFiles(e.dataTransfer.files);
+      }));
+  }
+  $("chat-input").addEventListener("paste", (e) => {
+    if (e.clipboardData && e.clipboardData.files.length) {
+      e.preventDefault(); addFiles(e.clipboardData.files);
+    }
+  });
+  let mentionTimer = null;
+  $("chat-input").addEventListener("input", () => {
+    const value = $("chat-input").value;
+    const box = $("mention-box");
+    const match = value.match(/(^|\s)([/@][\w:.-]*)$/);
+    if (!match) { box.classList.add("hidden"); return; }
+    clearTimeout(mentionTimer);
+    mentionTimer = setTimeout(async () => {
+      try {
+        const items = await api("/api/chat/mentions?q=" +
+          encodeURIComponent(match[2]));
+        clear(box);
+        if (!items.length) { box.classList.add("hidden"); return; }
+        items.forEach((item) => {
+          box.appendChild(button(item.label, () => {
+            $("chat-input").value = value.replace(
+              /([/@][\w:.-]*)$/, item.value + " ");
+            box.classList.add("hidden");
+            $("chat-input").focus();
+          }, "ghost"));
+        });
+        box.classList.remove("hidden");
+      } catch (e) { box.classList.add("hidden"); }
+    }, 200);
+  });
+  const compactBtn = $("compact-btn");
+  if (compactBtn) compactBtn.addEventListener("click", async () => {
+    if (!convId) { toast("Open a chat first"); return; }
+    try {
+      const out = await api("/api/conversations/" +
+        encodeURIComponent(convId) + "/compact", "POST", {});
+      updateContextPill(out);
+      toast(out.compacted ? "Context compacted into summary" :
+        (out.note || "Nothing to compact"));
+    } catch (e) { reportError(e); }
+  });
+  const clearPinnedBtn = $("clear-pinned-btn");
+  if (clearPinnedBtn) clearPinnedBtn.addEventListener("click", async () => {
+    if (!convId) { toast("Open a chat first"); return; }
+    try {
+      const out = await api("/api/conversations/" +
+        encodeURIComponent(convId) + "/clear-pinned", "POST", {});
+      toast("Cleared " + out.cleared + " pinned message(s)");
+      openConversation(convId);
+    } catch (e) { reportError(e); }
+  });
+  const archivedBtn = $("archived-btn");
+  if (archivedBtn) archivedBtn.addEventListener("click", () => {
+    showArchived = !showArchived;
+    archivedBtn.textContent = showArchived ? "Active chats" :
+      "Archived chats";
+    loadConvHistory();
+  });
+  const mic = $("mic-btn");
+  if (mic) {
+    mic.title = "Voice input (click to toggle, hold for push-to-talk)";
+    mic.addEventListener("pointerdown", () => {
+      mic.dataset.ptt = "1";
+      setTimeout(() => {
+        if (mic.dataset.ptt === "1" && !listening) toggleMic();
+      }, 350);
+    });
+    ["pointerup", "pointerleave"].forEach((ev) =>
+      mic.addEventListener(ev, () => {
+        if (mic.dataset.ptt === "1" && listening) toggleMic();
+        mic.dataset.ptt = "";
+      }));
+  }
   document.addEventListener("keydown", (e) => {
     const stepupOpen = !$("stepup-overlay").classList.contains("hidden");
     if (e.key === "Escape") {
