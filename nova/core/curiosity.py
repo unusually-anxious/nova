@@ -187,7 +187,7 @@ class CuriosityEngine:
         seeded: dict[str, float] = {}
         for goal in self.db.query(
             "SELECT title FROM goals WHERE status IN ('active','planned') "
-            "ORDER BY priority DESC, created_at ASC LIMIT 5"
+            "ORDER BY priority DESC, created_at ASC, rowid ASC LIMIT 5"
         ):
             try:
                 title = _clean_topic(str(goal["title"]))[:MAX_TOPIC_LENGTH]
@@ -316,7 +316,7 @@ class CuriosityEngine:
     def _declined_questions(self, limit: int = 30) -> list[str]:
         rows = self.db.query(
             "SELECT content FROM proposals WHERE type = 'curiosity' "
-            "AND status = 'declined' ORDER BY decided_at DESC LIMIT ?",
+            "AND status = 'declined' ORDER BY decided_at DESC, rowid DESC LIMIT ?",
             (limit,),
         )
         return [
@@ -327,7 +327,7 @@ class CuriosityEngine:
         vec = embeddings.embed(question)
         for row in self.db.query(
             "SELECT content FROM proposals WHERE type = 'curiosity' "
-            "ORDER BY created_at DESC LIMIT 30"
+            "ORDER BY created_at DESC, rowid DESC LIMIT 30"
         ):
             prior = self._proposal_question(row["content"])
             if prior and embeddings.cosine(vec, embeddings.embed(prior)) > DEDUPE_THRESHOLD:
@@ -471,7 +471,7 @@ class CuriosityEngine:
     def pending_questions(self) -> list[dict]:
         rows = self.db.query(
             "SELECT * FROM proposals WHERE type = 'curiosity' AND status = 'pending' "
-            "ORDER BY created_at DESC"
+            "ORDER BY created_at DESC, rowid DESC"
         )
         out: list[dict] = []
         for row in rows:

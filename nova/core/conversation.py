@@ -140,6 +140,19 @@ class ConversationEngine:
         )
         return int(cur.lastrowid)
 
+    def _emergency_active(self) -> bool:
+        return self.db.get_setting("emergency_stop") == "1"
+
+    def _check_emergency(self) -> None:
+        """Rechecked after every model/tool step, before persisting a
+        reply or running the next tool: the stop may be engaged while a
+        model call or tool is in flight, and the pre-turn check alone
+        would let that turn finish (spend, effects, persisted reply)."""
+        if self._emergency_active():
+            raise PermissionError(
+                "emergency stop is active; chat is blocked until it is "
+                "cleared with step-up authentication")
+
     # -- main turn -------------------------------------------------------
 
     async def handle_user_message(
@@ -152,7 +165,7 @@ class ConversationEngine:
             raise ValueError("message too long")
         cid = self._ensure_conversation(conversation_id)
 
-        if self.db.get_setting("emergency_stop") == "1" and not is_crisis(text):
+        if self._emergency_active() and not is_crisis(text):
             # Emergency stop blocks model spend/memory writes (B6); the
             # explicit override is clearing the stop with step-up. Crisis
             # replies above/below never reach the model and stay available.
@@ -268,6 +281,7 @@ class ConversationEngine:
             result = await self._chat_with_tools(
                 messages, tool_defs, artifacts, tool_events)
         except ModelError as exc:
+            self._check_emergency()
             # Missing credential / budget / provider failure: graceful reply,
             # user turn persisted exactly once, never a bare 500 (H10).
             if isinstance(exc, MissingCredential):
@@ -287,6 +301,7 @@ class ConversationEngine:
                 "crisis": False, "message_id": reply_id, "no_model": True,
                 "model_error": str(exc),
             }
+        self._check_emergency()  # engaged during model/tool steps?
         reply = result["content"]
         if (not reply or not reply.strip()) and tool_events:
             done = [e for e in tool_events if e.get("ok")]
@@ -380,16 +395,22 @@ class ConversationEngine:
         routing) if the provider rejects the tools parameter.
         """
         if not tool_defs:
-            return await self.model.chat(messages)
+            self._check_emergency()
+            result = await self.model.chat(messages)
+            self._check_emergency()
+            return result
         convo = list(messages)
         result = None
         for _round in range(self.MAX_TOOL_ROUNDS + 1):
+            self._check_emergency()  # before each model round
             try:
                 result = await self.model.chat(convo, tools=tool_defs)
             except ModelError as exc:
                 if _round == 0 and _looks_like_tools_rejected(exc):
                     logger.warning("provider rejected tools param: %s", exc)
+                    self._check_emergency()
                     plain = await self.model.chat(convo)
+                    self._check_emergency()
                     note = await self._structured_file_fallback(
                         convo, artifacts, tool_events)
                     if note:
@@ -398,6 +419,7 @@ class ConversationEngine:
                                  + "\n\n" + note}
                     return plain
                 raise
+            self._check_emergency()  # before running any tool it asked for
             calls = result.get("tool_calls") or []
             if not calls:
                 return result
@@ -438,6 +460,7 @@ class ConversationEngine:
                     "content": json.dumps(
                         {"ok": False,
                          "error": f"tool {name!r} is not available in chat"})}
+        self._check_emergency()  # before this (next) tool runs
         try:
             # Chat tool calls are made at the user's explicit request in
             # this conversation: actor="user" (low/medium allowed,
@@ -507,12 +530,14 @@ class ConversationEngine:
             return ""
         path, content = match.group(1), (match.group(2) or "").strip()
         try:
+            self._check_emergency()
             active = self.file_manager.active_project()
             if active is None:
                 created = await self.tool_registry.execute(
                     "user", "create_project", {"name": "Chat Files"},
                     source="conversation")
                 active = created["result"]
+            self._check_emergency()
             outcome = await self.tool_registry.execute(
                 "user", "write_file",
                 {"project_id": active["id"], "path": path,
@@ -526,6 +551,8 @@ class ConversationEngine:
             return (f"(Tool calling was unavailable from the model "
                     f"provider, so I routed this directly: created "
                     f"{path} in project {active.get('name')!r}.)")
+        except PermissionError:
+            raise  # emergency stop: never downgrade to a chat note
         except Exception as exc:  # noqa: BLE001
             logger.exception("structured file fallback failed")
             return f"(I could not create {path}: {exc})"
@@ -545,7 +572,8 @@ class ConversationEngine:
             "(SELECT COUNT(*) FROM messages m WHERE m.conversation_id = c.id) AS turns, "
             "(SELECT content FROM messages m WHERE m.conversation_id = c.id AND m.role='user' "
             " ORDER BY m.id DESC LIMIT 1) AS last_message "
-            "FROM conversations c ORDER BY c.created_at DESC LIMIT ? OFFSET ?",
+            "FROM conversations c ORDER BY c.created_at DESC, c.rowid DESC "
+            "LIMIT ? OFFSET ?",
             (limit, offset),
         )
 
@@ -579,7 +607,7 @@ class ConversationEngine:
         )
 
     async def summarize(self, conversation_id: str) -> str:
-        if self.db.get_setting("emergency_stop") == "1":
+        if self._emergency_active():
             raise PermissionError(
                 "emergency stop is active; summarization is blocked until "
                 "it is cleared with step-up authentication")
@@ -600,6 +628,7 @@ class ConversationEngine:
             max_tokens=600,
         )
         summary = result["content"]
+        self._check_emergency()  # before persisting the summary
         self.db.execute(
             "UPDATE conversations SET summary = ? WHERE id = ?", (summary, conversation_id)
         )

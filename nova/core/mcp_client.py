@@ -205,7 +205,10 @@ class McpClient:
                 # Bound to another (possibly closed) loop; cannot await it here.
                 loop = task.get_loop()
                 if not loop.is_closed():
-                    loop.call_soon_threadsafe(task.cancel)
+                    try:
+                        loop.call_soon_threadsafe(task.cancel)
+                    except RuntimeError:
+                        pass  # loop closed between check and call
                 continue
             task.cancel()
             try:
@@ -438,8 +441,12 @@ class McpClient:
             if loop is self._running_loop():
                 future.set_exception(error)
             elif not loop.is_closed():
-                loop.call_soon_threadsafe(
-                    lambda f=future: None if f.done() else f.set_exception(error))
+                try:
+                    loop.call_soon_threadsafe(
+                        lambda f=future: None if f.done()
+                        else f.set_exception(error))
+                except RuntimeError:
+                    pass  # loop closed between check and call
 
 
 _RESTRICTIVE_SCHEMA = {"type": "object", "additionalProperties": False}
@@ -599,7 +606,13 @@ class McpBridge:
             if client_loop is None or client_loop is running:
                 running.create_task(client.close())
             elif not client_loop.is_closed():
-                asyncio.run_coroutine_threadsafe(client.close(), client_loop)
+                try:
+                    asyncio.run_coroutine_threadsafe(
+                        client.close(), client_loop)
+                except RuntimeError:
+                    # Loop closed between check and call; close inline
+                    # on this loop instead of leaking the client.
+                    running.create_task(client.close())
             else:
                 running.create_task(client.close())
         elif client_loop is not None and not client_loop.is_closed():

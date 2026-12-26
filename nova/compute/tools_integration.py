@@ -28,6 +28,7 @@ import asyncio
 import hashlib
 import inspect
 import json
+import uuid
 from typing import Any, Optional
 
 from nova.core.tools import ToolRegistry, ToolSpec
@@ -106,7 +107,9 @@ _RISK = {
 _IDEMPOTENT = {
     "compute_health": True,
     "compute_fs_read": True,
-    "compute_fs_write": True,    # same path+content, deterministic key
+    # Append mode is NOT idempotent; the spec flag cannot vary by args,
+    # so claim the safe value (recovery must not auto-re-run an append).
+    "compute_fs_write": False,
     "compute_fs_delete": True,   # deleting an absent path is a no-op outcome
     "compute_exec": False,
     "compute_shell": False,
@@ -136,7 +139,25 @@ async def _call_client(client: Any, tool_name: str, params: dict) -> dict:
     clean = {k: v for k, v in params.items() if v is not None}
     wanted: dict = {}
     if tool_name in _MUTATING:
-        wanted["idempotency_key"] = deterministic_idempotency_key(tool_name, clean)
+        # Deterministic keys only where replaying the identical call is
+        # a no-op (overwrite write, delete).  exec/shell/append are
+        # effects: a second identical intent must RE-RUN, so each call
+        # gets a fresh key -- a deterministic key returned the cached
+        # first result forever (stale replay).  Same-intent dedupe is
+        # the registry's job (intent-scoped key), not this layer's.
+        if tool_name == "compute_fs_delete" or (
+                tool_name == "compute_fs_write" and not clean.get("append")):
+            wanted["idempotency_key"] = deterministic_idempotency_key(
+                tool_name, clean)
+        else:
+            wanted["idempotency_key"] = "compute-" + uuid.uuid4().hex
+    timeout = clean.get("timeout_seconds")
+    if isinstance(timeout, (int, float)) and not isinstance(timeout, bool) \
+            and timeout > 0:
+        # Translate to the envelope deadline the agent enforces; the
+        # param itself stays (approval tokens bind exact params, and
+        # the agent also honours timeout_seconds directly).
+        wanted["deadline_ms"] = int(timeout * 1000)
     # approval_token is intentionally not supplied here: approval is the
     # registry's decision, and no token reaches a plain handler.  If a
     # future Core flow mints scoped tokens, pass it through this point.
@@ -237,8 +258,10 @@ def propagate_emergency_stop(registry_or_client: Any,
     if hasattr(obj, "register") and hasattr(obj, "execute"):
         # A ToolRegistry: its emergency_stop() is the Core gate.
         try:
-            obj.emergency_stop()
+            summary = obj.emergency_stop()
             status["registry_stopped"] = True
+            if isinstance(summary, dict):
+                status["registry_summary"] = summary
         except Exception as exc:  # noqa: BLE001
             status["errors"].append(f"registry: {type(exc).__name__}: {exc}")
         if target_client is None:
@@ -257,8 +280,13 @@ def propagate_emergency_stop(registry_or_client: Any,
                     except RuntimeError:
                         asyncio.run(outcome)
                     else:
+                        # Scheduled is not stopped: reporting True here
+                        # claimed success before propagation ran (and
+                        # swallowed its failure).  Report honestly.
                         loop.create_task(outcome)
                         status["client_stop_scheduled"] = True
+                        status["client_stopped"] = False
+                        return status
                 status["client_stopped"] = True
             except Exception as exc:  # noqa: BLE001
                 status["errors"].append(f"client: {type(exc).__name__}: {exc}")

@@ -81,6 +81,9 @@ def main() -> int:
     env = dict(os.environ)
     env["PYTHONPATH"] = str(REPO)
     env["PYTHONUNBUFFERED"] = "1"
+    # Smoke verifies the token-login path; localhost auto-session
+    # would (by design) make unauthenticated settings return 200.
+    env["NOVA_REQUIRE_LOGIN"] = "1"
     if not args.live:
         env.pop("NOVA_API_KEY", None)
     proc = None

@@ -252,7 +252,8 @@ class Runners:
         return self._tool_run(
             "typecheck", "typecheck", [["mypy"]], timeout, path)
 
-    def compile_check(self, path: Optional[str] = None) -> Dict[str, Any]:
+    def compile_check(self, path: Optional[str] = None,
+                      timeout: float = 120) -> Dict[str, Any]:
         root = Path(self.ws.root)
         if path is not None:
             rel = self._jailed_rel(path, "compile_check", must_exist=True)
@@ -273,7 +274,12 @@ class Runners:
                 if len(files) >= _MAX_COMPILE_FILES:
                     break
         errors = []
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        timed_out = False
         for file_path in files:
+            if time.monotonic() >= deadline:
+                timed_out = True
+                break
             try:
                 source = file_path.read_bytes()
                 compile(source, str(file_path), "exec")
@@ -285,13 +291,13 @@ class Runners:
             except (OSError, ValueError) as exc:
                 errors.append({"path": str(file_path), "error": str(exc),
                                "lineno": None})
-        exit_code = 0 if not errors else 1
+        exit_code = 0 if not errors and not timed_out else 1
         excerpt = "\n".join("%s: %s" % (e["path"], e["error"]) for e in errors)
         result = {"kind": "compile", "exit_code": exit_code,
                   "checked": len(files), "errors": errors,
-                  "passed": not errors,
+                  "passed": not errors and not timed_out,
                   "output_excerpt": excerpt[:_EXCERPT_CAP],
-                  "duration": 0.0, "timed_out": False}
+                  "duration": 0.0, "timed_out": timed_out}
         result["evidence_id"] = self._record_evidence(
             "compile",
             "compile_check: %d files, %d errors" % (len(files), len(errors)),

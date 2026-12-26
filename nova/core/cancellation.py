@@ -15,10 +15,13 @@ for such *cooperative* handlers is explicit and observable through the token:
    irreversible/external effect. Once marked, the effect flag can never be
    cleared by ``mark_no_effect()``.
 
-For a cooperative handler, ``handler_started`` alone therefore does *not*
-count as an effect: cancellation before the effect marker is a clean
-cancellation. A handler that performs an effect without marking it violates
-this contract. Handlers that do not accept a token are non-cooperative: once
+Declaring the token alone is *not* proof of no effect: a handler that
+never checkpoints (``checkpoint()``/``mark_no_effect()``) and never marks
+an effect is treated exactly like a non-cooperative handler once started
+(effect may have occurred -> interrupted/verify-first). Only an explicit
+no-effect confirmation makes cancellation clean, and only until
+``mark_effect_started()``. A handler that performs an effect after a
+checkpoint without marking it violates this contract. Handlers that do not accept a token are non-cooperative: once
 started, an effect may have occurred, so cancellation is interrupted /
 verify-first. The registry additionally marks the effect boundary itself for
 MCP dispatch (see ``ToolRegistry._run``), because the MCP handler cannot mark
@@ -134,10 +137,11 @@ class CancellationToken:
                 return True
             if self._no_effect_confirmed:
                 return False
-            if self._cooperative:
-                # Cooperative contract: no effect marker yet means the
-                # handler has not crossed its effect boundary.
-                return False
+            # No explicit no-effect confirmation: started handlers are
+            # assumed effect-capable whether or not they declared the
+            # token. (Previously cooperative=True alone implied clean
+            # cancellation, so a handler that ignored its token and
+            # performed an unmarked effect was recorded cancelled.)
             return self._handler_started
 
     def raise_if_cancelled(self) -> None:

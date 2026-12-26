@@ -54,6 +54,10 @@ PROOT_DISCLOSURE = ("isolation_tier=proot: proot is NOT a security boundary; "
 # and shell-metachar programs are refused unless a single-use step-up
 # approval token is presented (proot: refused outright, see above).
 VM_TIERS = frozenset({IsolationTier.VM, IsolationTier.CLOUD_VM})
+# Bounded in-memory retention for a long-lived agent.  The full audit
+# chain lives in audit_path when configured; audit_log is a window.
+MAX_AUDIT_RECORDS = 10_000
+MAX_RETAINED_OPS = 1_000
 
 
 def _non_vm_disclosure(tier: IsolationTier) -> str:
@@ -98,6 +102,10 @@ class _Op:
     cancel_requested: bool = False
     idempotency_key: Optional[str] = None
     started_at: float = field(default_factory=time.time)
+    # Guards state/result/proc/cancel_requested/thread: the op thread,
+    # cancel, status and emergency-stop all touch these concurrently.
+    lock: threading.Lock = field(default_factory=threading.Lock,
+                                 repr=False, compare=False)
 
 
 def scrub_env(base: Optional[dict] = None) -> dict:
@@ -194,7 +202,8 @@ class Agent:
         self._ops_lock = threading.Lock()
         self._semaphore = threading.BoundedSemaphore(
             max(1, self.limits.max_concurrent_ops))
-        self.audit_log: list = []
+        self.audit_log: list = []  # bounded window, see _audit
+        self._audit_total = 0
         self._audit_lock = threading.Lock()
         self._audit_path = Path(audit_path) if audit_path else None
 
@@ -284,6 +293,9 @@ class Agent:
             record["hash"] = hashlib.sha256(
                 prev.encode("ascii") + blob).hexdigest()
             self.audit_log.append(record)
+            self._audit_total += 1
+            if len(self.audit_log) > MAX_AUDIT_RECORDS:
+                del self.audit_log[:-MAX_AUDIT_RECORDS]
             if self._audit_path is not None:
                 self._audit_path.parent.mkdir(parents=True, exist_ok=True)
                 with open(self._audit_path, "a", encoding="utf-8") as fh:
@@ -339,8 +351,10 @@ class Agent:
         method = request.get("method") or "unknown"
         params = request.get("params") if isinstance(
             request.get("params"), dict) else {}
-        deadline = self._clamp_deadline(request.get("deadline_ms"))
+        deadline = self.limits.default_deadline_ms
         try:
+            deadline = self._clamp_deadline(
+                request.get("deadline_ms"), params)
             validate_envelope(envelope, expect_kind="request")
             if auth_token is not None:
                 self.guard.authenticate(auth_token)
@@ -407,11 +421,38 @@ class Agent:
                     if isinstance(result, dict) else None)
         return response
 
-    def _clamp_deadline(self, requested: Any) -> int:
+    def _clamp_deadline(self, requested: Any,
+                        params: Optional[dict] = None) -> int:
+        # timeout_seconds (tool param) was previously ignored: only the
+        # envelope deadline counted, so a 0.1s request ran to the 30s
+        # default and a 45s request was cut at 30s.  Honour both, take
+        # the tighter, clamp to the agent ceiling.
+        timeout_ms = None
+        if params and params.get("timeout_seconds") is not None:
+            raw = params["timeout_seconds"]
+            if isinstance(raw, bool) or not isinstance(raw, (int, float)) \
+                    or raw != raw or raw in (float("inf"), float("-inf")) \
+                    or raw <= 0:
+                raise ComputeError(
+                    "SCHEMA_INVALID",
+                    "timeout_seconds must be a positive number")
+            timeout_ms = max(1, int(raw * 1000 + 0.999))
         if not isinstance(requested, int) or isinstance(requested, bool) \
                 or requested <= 0:
-            requested = self.limits.default_deadline_ms
+            requested = timeout_ms or self.limits.default_deadline_ms
+        elif timeout_ms is not None:
+            requested = min(requested, timeout_ms)
         return min(requested, self.limits.max_deadline_ms)
+
+    @staticmethod
+    def _int_param(params: dict, name: str, default: int) -> int:
+        value = params.get(name, default)
+        if isinstance(value, bool) or not isinstance(value, int):
+            # int("x")/int(None) leaked as INTERNAL; bad client input
+            # is SCHEMA_INVALID.
+            raise ComputeError("SCHEMA_INVALID",
+                               f"{name} must be an integer")
+        return value
 
     @property
     def _is_vm_tier(self) -> bool:
@@ -462,10 +503,30 @@ class Agent:
     # ------------------------------------------------------------------
     # health / metrics
     # ------------------------------------------------------------------
+    @staticmethod
+    def _op_state(op: _Op) -> str:
+        with op.lock:
+            return op.state
+
+    def _prune_ops_locked(self) -> None:
+        """Evict oldest terminal ops beyond retention (ops lock held).
+
+        In-progress ops are never evicted; status/reconcile for an
+        evicted op honestly report NOT_FOUND/not_seen."""
+        if len(self._ops) <= MAX_RETAINED_OPS:
+            return
+        terminal = sorted(
+            (op for op in self._ops.values()
+             if self._op_state(op) != "in_progress"),
+            key=lambda op: op.started_at)
+        excess = len(self._ops) - MAX_RETAINED_OPS
+        for op in terminal[:excess]:
+            self._ops.pop(op.op_id, None)
+
     def _health_status(self) -> dict:
         with self._ops_lock:
             running = sum(1 for op in self._ops.values()
-                          if op.state == "in_progress")
+                          if self._op_state(op) == "in_progress")
         status = {"status": "ok", "agent_version": AGENT_VERSION,
                   "uptime_s": round(time.time() - self._started_at, 3),
                   "tier": self.tier.value, "running_ops": running,
@@ -481,8 +542,11 @@ class Agent:
         with self._ops_lock:
             by_state: dict = {}
             for op in self._ops.values():
-                by_state[op.state] = by_state.get(op.state, 0) + 1
-        return {"ops_by_state": by_state, "audit_records": len(self.audit_log),
+                state = self._op_state(op)
+                by_state[state] = by_state.get(state, 0) + 1
+        return {"ops_by_state": by_state,
+                "audit_records": self._audit_total,
+                "audit_retained": len(self.audit_log),
                 "uptime_s": round(time.time() - self._started_at, 3),
                 "limits": self.limits.to_dict()}
 
@@ -495,7 +559,10 @@ class Agent:
             raise ComputeError("NOT_FOUND", f"no such path {params.get('path')!r}")
         if not root.is_dir():
             raise ComputeError("SCHEMA_INVALID", "fs.tree path is not a directory")
-        max_depth = min(int(params.get("max_depth", 4)), 10)
+        max_depth = self._int_param(params, "max_depth", 4)
+        if max_depth < 0:
+            raise ComputeError("SCHEMA_INVALID", "max_depth must be >= 0")
+        max_depth = min(max_depth, 10)
         entries: list = []
         truncated = False
 
@@ -527,8 +594,11 @@ class Agent:
             raise ComputeError("NOT_FOUND", f"no such file {params.get('path')!r}")
         if path.is_dir():
             raise ComputeError("SCHEMA_INVALID", "fs.read path is a directory")
-        offset = max(0, int(params.get("offset", 0)))
-        cap = min(int(params.get("max_bytes", self.limits.max_read_bytes)),
+        offset = self._int_param(params, "offset", 0)
+        if offset < 0:
+            raise ComputeError("SCHEMA_INVALID", "offset must be >= 0")
+        cap = min(self._int_param(params, "max_bytes",
+                                  self.limits.max_read_bytes),
                   self.limits.max_read_bytes)
         if cap <= 0:
             raise ComputeError("SCHEMA_INVALID", "max_bytes must be positive")
@@ -551,12 +621,21 @@ class Agent:
         if not isinstance(content, str):
             raise ComputeError("SCHEMA_INVALID", "content must be a string")
         raw = content.encode("utf-8")
+        append = params.get("append", False)
+        if not isinstance(append, bool):
+            raise ComputeError("SCHEMA_INVALID", "append must be a boolean")
         if len(raw) > self.limits.max_write_bytes:
             raise ComputeError("QUOTA_EXCEEDED",
                                f"write of {len(raw)} bytes exceeds cap "
                                f"{self.limits.max_write_bytes}")
         if path.exists() and path.is_dir():
             raise ComputeError("SCHEMA_INVALID", "fs.write path is a directory")
+        if append and path.exists() and \
+                path.stat().st_size + len(raw) > self.limits.max_write_bytes:
+            raise ComputeError(
+                "QUOTA_EXCEEDED",
+                "append would exceed max_write_bytes file cap "
+                f"{self.limits.max_write_bytes}")
         parent = path.parent
         if params.get("create_parents", True):
             parent.mkdir(parents=True, exist_ok=True)
@@ -566,6 +645,16 @@ class Agent:
                           else ".")
         elif not parent.is_dir():
             raise ComputeError("NOT_FOUND", "parent directory does not exist")
+        if append:
+            # append=True was silently ignored (full overwrite).  Append
+            # in place; not atomic like overwrite, fsync before return.
+            with open(path, "ab") as fh:
+                fh.write(raw)
+                fh.flush()
+                os.fsync(fh.fileno())
+            return {"path": self._rel(path), "bytes_written": len(raw),
+                    "appended": True, "size": path.stat().st_size,
+                    "sha256": hashlib.sha256(raw).hexdigest()}
         tmp = parent / f".nova-tmp-{uuid.uuid4().hex}"
         try:
             with open(tmp, "wb") as fh:
@@ -577,6 +666,7 @@ class Agent:
             if tmp.exists():
                 tmp.unlink()
         return {"path": self._rel(path), "bytes_written": len(raw),
+                "appended": False, "size": len(raw),
                 "sha256": hashlib.sha256(raw).hexdigest()}
 
     def _fs_delete(self, params: dict) -> dict:
@@ -633,18 +723,21 @@ class Agent:
                  method="shell.exec" if shell else "proc.exec",
                  mutating=category != "read", category=category or "",
                  idempotency_key=request.get("idempotency_key"))
-        with self._ops_lock:
-            self._ops[op.op_id] = op
         thread = threading.Thread(
             target=self._run_op, args=(op, argv, cwd, deadline_ms, shell),
             daemon=True, name=f"nova-op-{op.op_id[:8]}")
-        op.thread = thread
+        op.thread = thread  # set before publishing: cancel never sees None
+        with self._ops_lock:
+            self._ops[op.op_id] = op
+            self._prune_ops_locked()
         thread.start()
         if params.get("async"):
             return {"op_id": op.op_id, "state": "in_progress",
                     "category": category}
         thread.join()
-        return dict(op.result or {"op_id": op.op_id, "state": op.state})
+        with op.lock:
+            result, state = op.result, op.state
+        return dict(result or {"op_id": op.op_id, "state": state})
 
     def _step_up(self, request: dict, reason: str, params: dict,
                  deadline_ms: int) -> None:
@@ -679,6 +772,16 @@ class Agent:
         is always denied.  The token is consumed exactly once even
         when the program is also unclassified/sensitive.
         """
+        # Grant quota ceiling vs the *classified* category, not the
+        # caller's asserted quota_class (network/sensitive programs
+        # claimed as "build" slipped under a build ceiling).  Checked
+        # before any step-up token is consumed.
+        quota = {"read": "read", "build": "build", "test": "build",
+                 "network": "network", "install": "install",
+                 "sensitive": "sensitive"}.get(category or "", "sensitive")
+        self.guard.check_grant(
+            "proc.exec", job_id=request.get("job_id"),
+            workspace_id=self.workspace_id, quota_class=quota)
         violation = (None if self._is_vm_tier
                      else declared_command_violation(argv))
         if violation is not None and self.tier is IsolationTier.PROOT:
@@ -765,8 +868,10 @@ class Agent:
                 detail = f"program not found: {argv[0]}"
                 proc = None
             if proc is not None:
-                op.proc = proc
-                if op.cancel_requested:
+                with op.lock:
+                    op.proc = proc
+                    cancel = op.cancel_requested
+                if cancel:
                     self._kill_group(proc)
                 readers = [
                     threading.Thread(target=self._pump,
@@ -786,7 +891,9 @@ class Agent:
                     state = "timed_out"
                 for reader in readers:
                     reader.join(timeout=1.0)
-                if op.cancel_requested:
+                with op.lock:
+                    cancel = op.cancel_requested
+                if cancel:
                     state = ("cancelled_clean" if not op.mutating else
                              "interrupted_effect_may_have_occurred")
         except Exception as exc:  # never let the op thread die silently
@@ -796,8 +903,7 @@ class Agent:
             self._semaphore.release()
         stdout, out_trunc = stdout_buf.text()
         stderr, err_trunc = stderr_buf.text()
-        op.state = state
-        op.result = {
+        result = {
             "op_id": op.op_id, "state": state, "exit_code": exit_code,
             "stdout": stdout, "stderr": stderr,
             "stdout_truncated": out_trunc, "stderr_truncated": err_trunc,
@@ -808,6 +914,15 @@ class Agent:
             "duration_ms": int((time.monotonic() - started) * 1000),
             "deadline_ms": deadline_ms,
         }
+        # Terminal state+result publish atomically: status/cancel must
+        # never observe a terminal state with no result (or vice versa),
+        # and a wedged-cancel must not overwrite a real terminal state.
+        with op.lock:
+            if op.state == "in_progress":
+                op.state = state
+                op.result = result
+        with self._ops_lock:
+            self._prune_ops_locked()
 
     @staticmethod
     def _pump(stream, buffer: _BoundedBuffer) -> None:
@@ -862,22 +977,28 @@ class Agent:
         return op
 
     def _cancel_op(self, op: _Op) -> str:
-        if op.state != "in_progress":
-            return op.state  # cancellation is idempotent
-        op.cancel_requested = True
+        with op.lock:
+            if op.state != "in_progress":
+                return op.state  # cancellation is idempotent
+            op.cancel_requested = True
+            thread = op.thread
         # The op thread may not have spawned the process yet; _run_op also
         # checks cancel_requested right after Popen.
+        proc = None
         for _ in range(50):
-            if op.proc is not None or op.state != "in_progress":
+            with op.lock:
+                proc, state = op.proc, op.state
+            if proc is not None or state != "in_progress":
                 break
             time.sleep(0.01)
-        if op.proc is not None:
-            self._kill_group(op.proc)
-        if op.thread is not None:
-            op.thread.join(timeout=3.0)
-        if op.state == "in_progress":  # thread wedged; report honestly
-            op.state = "interrupted_effect_may_have_occurred"
-        return op.state
+        if proc is not None:
+            self._kill_group(proc)
+        if thread is not None:
+            thread.join(timeout=3.0)
+        with op.lock:
+            if op.state == "in_progress":  # wedged; report honestly
+                op.state = "interrupted_effect_may_have_occurred"
+            return op.state
 
     def _op_cancel(self, params: dict) -> dict:
         op = self._get_op(params.get("op_id") or params.get("target_op_id"))
@@ -885,10 +1006,12 @@ class Agent:
 
     def _op_status(self, params: dict) -> dict:
         op = self._get_op(params.get("op_id"))
-        out = {"op_id": op.op_id, "state": op.state, "method": op.method,
+        with op.lock:
+            state, result = op.state, op.result
+        out = {"op_id": op.op_id, "state": state, "method": op.method,
                "category": op.category}
-        if op.result is not None:
-            out["result"] = op.result
+        if result is not None:
+            out["result"] = result
         return out
 
     def _op_reconcile(self, params: dict) -> dict:
@@ -909,20 +1032,22 @@ class Agent:
                                "op.reconcile requires op_id or idempotency_key")
         if op is None:
             return {"state": "not_seen", "evidence": {}}
+        with op.lock:
+            op_state, result = op.state, op.result
         state = {"in_progress": "in_progress", "succeeded": "committed",
                  "failed": "failed", "timed_out": "failed",
                  "policy_denied": "failed",
-                 "cancelled_clean": "failed"}.get(op.state, "unknown")
-        evidence = {"op_id": op.op_id, "op_state": op.state}
-        if op.result:
-            evidence["exit_status"] = op.result.get("exit_code")
+                 "cancelled_clean": "failed"}.get(op_state, "unknown")
+        evidence = {"op_id": op.op_id, "op_state": op_state}
+        if result:
+            evidence["exit_status"] = result.get("exit_code")
         return {"state": state, "evidence": evidence}
 
     def emergency_stop(self) -> dict:
         """Cancel every in-flight op (process-group kill); audited (C.8)."""
         with self._ops_lock:
             running = [op for op in self._ops.values()
-                       if op.state == "in_progress"]
+                       if self._op_state(op) == "in_progress"]
         cancelled = [{"op_id": op.op_id, "state": self._cancel_op(op)}
                      for op in running]
         self._audit("op.cancel", {"emergency_stop": True}, "allowed",

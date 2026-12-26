@@ -254,7 +254,10 @@ class TestTools:
             await task
         assert await asyncio.to_thread(saw_cancel.wait, 5)
         row = db.query_one("SELECT state FROM operations")
-        assert row["state"] == "cancelled"
+        # Batch3: declaring/waiting on the token without checkpoint()/
+        # mark_no_effect() is not proof of no effect, so this is
+        # interrupted (verify-first), not clean-cancelled.
+        assert row["state"] == "interrupted"
         db.close()
 
     async def test_completed_after_cancel_flag_persisted_and_returned(self, tmp_ws):

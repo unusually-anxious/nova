@@ -115,7 +115,9 @@ class DevPaths:
         return PerformanceLedger(self.ledger_db)
 
 
-def _load_json_file(path: Path) -> dict:
+def _load_json_file(path: Path, *, refuse_symlink: bool = False) -> dict:
+    if refuse_symlink and path.is_symlink():
+        return {}  # operator policy config: never follow a link
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
         return data if isinstance(data, dict) else {}
@@ -127,7 +129,8 @@ def routing_config() -> Any:
     """Routing policy from config/model-routing.json, else shipped defaults
     (shadow mode, exploration cap, envelopes from the Phase 6 example)."""
     from nova.coding.routing import RoutingConfig
-    data = _load_json_file(Path("config") / "model-routing.json")
+    data = _load_json_file(Path("config") / "model-routing.json",
+                           refuse_symlink=True)
     if data:
         try:
             return RoutingConfig.from_dict(data)
@@ -157,9 +160,15 @@ def build_worker_loop(core):
 
 
 def trusted_projects() -> list:
-    data = _load_json_file(Path("config") / "coding-loop.json")
+    data = _load_json_file(Path("config") / "coding-loop.json",
+                           refuse_symlink=True)
     policy = data.get("approval_policy") or {}
+    if not isinstance(policy, dict):
+        return []
     projects = policy.get("trusted_projects") or []
+    if isinstance(projects, (str, bytes)) or not isinstance(
+            projects, (list, tuple)):
+        return []  # bare string would iterate into 1-char project ids
     return [str(p) for p in projects if isinstance(p, str)]
 
 
@@ -1135,7 +1144,7 @@ def register_dev_routes(app, *, get_actor, get_core, get_auth, stepup_header,
             raise HTTPException(400, "unknown model %r (known: %s)"
                                 % (body.model, sorted(known)))
         config_path = Path("config") / "model-routing.json"
-        data = _load_json_file(config_path)
+        data = _load_json_file(config_path, refuse_symlink=True)
         if not data:
             data = routing_config().to_dict()
         pins = dict(data.get("pins") or {})

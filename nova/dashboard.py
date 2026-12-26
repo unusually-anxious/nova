@@ -438,7 +438,17 @@ class AgentState:
         async with self._core_lock:
             if self.core is None:
                 core = AgentCore()
-                await core.startup()
+                try:
+                    await core.startup()
+                except BaseException:
+                    # Never leak a partially-started core (background
+                    # tasks / MCP subprocesses / open DB) on failure.
+                    try:
+                        await core.shutdown()
+                    except Exception:  # noqa: BLE001
+                        logger.exception(
+                            "core shutdown after failed startup failed")
+                    raise
                 self.core = core
                 self.auth = AuthorizationService(core.db)
             return self.core
@@ -1038,7 +1048,16 @@ def create_app() -> FastAPI:
     async def lifespan(app: FastAPI):
         # Refcounted so nested TestClients sharing one app do not shut the
         # core down under each other; real uvicorn has exactly one lifespan.
+        # The core starts eagerly here (startup recovery, MCP, background
+        # loops) rather than lazily on the first authenticated request, so
+        # a broken core fails at boot, not on first use. Unauthenticated
+        # /api/health still returns only status+version.
         _STATE._lifespan_refs += 1
+        try:
+            await _STATE.core_instance()
+        except BaseException:
+            _STATE._lifespan_refs -= 1
+            raise
         try:
             yield
         finally:
@@ -1097,8 +1116,9 @@ def create_app() -> FastAPI:
 
     @app.get("/api/health")
     async def health(request: Request):
-        # Must NOT instantiate the core, and must not leak state to
-        # unauthenticated callers (Low). Detail requires a valid session.
+        # Must not leak state to unauthenticated callers (Low); detail
+        # requires a valid session. (The core itself starts eagerly in
+        # lifespan; health never instantiates it.)
         if _STATE.core is None:
             return {"status": "ok", "version": APP_VERSION}
         core = _STATE.core
@@ -1782,7 +1802,11 @@ def create_app() -> FastAPI:
                              core: AgentCore = Depends(get_core),
                              auth: AuthorizationService = Depends(get_auth)):
         auth.check("POST", "security/emergency-stop", actor, _stepup(request), params={})
-        summary = core.tools.emergency_stop()
+        # Propagate to a registered compute backend too, not just the
+        # registry gate (in-flight backend ops kept running otherwise).
+        from nova.compute.tools_integration import propagate_emergency_stop
+        propagation = propagate_emergency_stop(core.tools)
+        summary = propagation.get("registry_summary") or propagation
         core.db.execute("UPDATE sessions SET revoked = 1 WHERE revoked = 0")
         auth.clear_stepups()  # no nonce survives an emergency stop (M1)
         auth.audit(actor["session_hash"], "emergency_stop",
@@ -1792,6 +1816,11 @@ def create_app() -> FastAPI:
         result: dict[str, Any] = {"ok": True}
         if isinstance(summary, dict):
             result.update(summary)
+        result["compute_propagation"] = {
+            k: propagation.get(k) for k in
+            ("registry_stopped", "client_present", "client_stopped",
+             "client_stop_scheduled",
+             "errors") if k in propagation}
         return result
 
     @app.post("/api/security/emergency-stop/clear")

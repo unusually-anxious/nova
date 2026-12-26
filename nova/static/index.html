@@ -515,6 +515,12 @@
         <button id="contradictions-refresh">Refresh</button>
       </div>
       <div class="card">
+        <h3>Pending review</h3>
+        <p class="muted">Quarantined memory candidates, held out of retrieval until you decide. Approving activates the memory; rejecting discards it. Both ask for step-up.</p>
+        <div id="pending-review-list"></div>
+        <button id="pending-review-refresh">Refresh</button>
+      </div>
+      <div class="card">
         <h3>Privacy</h3>
         <div class="row">
           <button id="mem-export-btn">Export active (JSON)</button>
@@ -910,6 +916,7 @@ function showApp() {
   $("login-view").classList.add("hidden");
   $("app-view").classList.remove("hidden");
   loadHealth(); loadBriefing(); loadMemories(); loadContradictions();
+  loadPendingReview();
   loadGoals(); loadProposals(); loadPreferences(); loadReminders();
   loadActivity(); loadOps(); loadTools(); loadPersonality(); loadTopics();
   loadDev();
@@ -1228,6 +1235,38 @@ async function loadContradictions() {
     root.appendChild(d);
   });
 }
+async function loadPendingReview() {
+  const rows = await api("/api/memories/pending-review").catch(() => []);
+  const root = $("pending-review-list");
+  if (!rows.length) { emptyNote(root, "No memories pending review."); return; }
+  clear(root);
+  rows.forEach((m) => {
+    const d = item();
+    /* textContent only (via el/tag/createTextNode): candidate content is
+       model-extracted, untrusted text and must never become markup. */
+    d.append(document.createTextNode(m.content || ""),
+             tag(m.origin || "unknown"), tag(m.kind || "memory"),
+             tag("imp " + m.importance));
+    if (m.evidence) d.appendChild(el("div", "muted", "Evidence: " + m.evidence));
+    d.append(
+      button("Approve", async () => {
+        try {
+          await sensitiveApi("/api/memories/pending-review/" +
+            encodeURIComponent(m.id) + "/approve", "POST");
+          loadPendingReview(); loadMemories(); toast("Memory approved");
+        } catch (e) { reportError(e); }
+      }, "primary"),
+      button("Reject", async (ev) => {
+        if (!inlineConfirm(ev.currentTarget, "Reject? Click again")) return;
+        try {
+          await sensitiveApi("/api/memories/pending-review/" +
+            encodeURIComponent(m.id) + "/reject", "POST");
+          loadPendingReview(); toast("Memory rejected");
+        } catch (e) { reportError(e); }
+      }, "danger"));
+    root.appendChild(d);
+  });
+}
 async function exportMemories() {
   try {
     const data = await sensitiveApi("/api/memories/export", "POST", {});
@@ -1244,7 +1283,8 @@ async function purgeMemories(ev) {
   if (!inlineConfirm(ev && ev.currentTarget, "Hard-delete ALL? Click again")) return;
   try {
     await sensitiveApi("/api/memories", "DELETE");
-    loadMemories(); loadContradictions(); toast("All memories hard-deleted");
+    loadMemories(); loadContradictions(); loadPendingReview();
+    toast("All memories hard-deleted");
   } catch (e) { reportError(e); }
 }
 
@@ -1953,6 +1993,7 @@ $("mem-query").addEventListener("input", loadMemories);
 $("mem-export-btn").addEventListener("click", exportMemories);
 $("mem-purge-btn").addEventListener("click", purgeMemories);
 $("contradictions-refresh").addEventListener("click", loadContradictions);
+$("pending-review-refresh").addEventListener("click", loadPendingReview);
 $("goal-propose-btn").addEventListener("click", proposeGoal);
 $("goals-refresh").addEventListener("click", loadGoals);
 $("proposals-refresh").addEventListener("click", loadProposals);

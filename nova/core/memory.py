@@ -747,7 +747,7 @@ class MemoryStore:
             " FROM memory_contradictions c"
             " JOIN memories e ON e.id = c.existing_memory_id"
             " LEFT JOIN memories cand ON cand.id = c.candidate_memory_id"
-            " WHERE c.status = ? ORDER BY c.created_at", (status,))
+            " WHERE c.status = ? ORDER BY c.created_at, c.rowid", (status,))
 
     def resolve_contradiction(self, contradiction_id: int, accept: bool, *,
                               actor: str | None = None) -> dict:
@@ -890,7 +890,7 @@ class MemoryStore:
             "SELECT m.* FROM memories_fts f JOIN memories m ON m.id = f.rowid "
             "WHERE memories_fts MATCH ? AND m.status = 'active' "
             + assumption_clause +
-            "ORDER BY rank, m.importance DESC LIMIT ?",
+            "ORDER BY rank, m.importance DESC, m.id DESC LIMIT ?",
             (sanitize_fts_query(query), limit),
         )
 
