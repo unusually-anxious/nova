@@ -77,6 +77,11 @@ CREATE TRIGGER IF NOT EXISTS messages_ad AFTER DELETE ON messages BEGIN
   INSERT INTO messages_fts(messages_fts, rowid, content)
   VALUES ('delete', old.id, old.content);
 END;
+CREATE TRIGGER IF NOT EXISTS messages_au AFTER UPDATE OF content ON messages BEGIN
+  INSERT INTO messages_fts(messages_fts, rowid, content)
+  VALUES ('delete', old.id, old.content);
+  INSERT INTO messages_fts(rowid, content) VALUES (new.id, new.content);
+END;
 
 CREATE TABLE IF NOT EXISTS memories(
   id INTEGER PRIMARY KEY,
@@ -103,12 +108,13 @@ WHEN new.status = 'active' BEGIN
 END;
 CREATE TRIGGER IF NOT EXISTS memories_au AFTER UPDATE OF content, status ON memories BEGIN
   INSERT INTO memories_fts(memories_fts, rowid, content)
-  VALUES ('delete', old.id, old.content);
-  INSERT INTO memories_fts(rowid, content) VALUES (new.id, new.content);
+  SELECT 'delete', old.id, old.content WHERE old.status = 'active';
+  INSERT INTO memories_fts(rowid, content)
+  SELECT new.id, new.content WHERE new.status = 'active';
 END;
 CREATE TRIGGER IF NOT EXISTS memories_ad AFTER DELETE ON memories BEGIN
   INSERT INTO memories_fts(memories_fts, rowid, content)
-  VALUES ('delete', old.id, old.content);
+  SELECT 'delete', old.id, old.content WHERE old.status = 'active';
 END;
 CREATE INDEX IF NOT EXISTS idx_memories_status ON memories(status);
 CREATE INDEX IF NOT EXISTS idx_memories_kind ON memories(kind);
@@ -229,7 +235,7 @@ CREATE TABLE IF NOT EXISTS sessions(
 """
 
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 
 class MigrationError(RuntimeError):
@@ -487,8 +493,24 @@ def _migrate_v3_to_v4(conn: sqlite3.Connection) -> None:
         " ON proactive_cards(status, id)")
 
 
+def _migrate_v4_to_v5(conn: sqlite3.Connection) -> None:
+    """Keep messages FTS in sync when content is edited (edit-and-resend)."""
+    conn.execute("DROP TRIGGER IF EXISTS messages_au")
+    conn.execute(
+        """
+        CREATE TRIGGER messages_au AFTER UPDATE OF content ON messages BEGIN
+          INSERT INTO messages_fts(messages_fts, rowid, content)
+          VALUES ('delete', old.id, old.content);
+          INSERT INTO messages_fts(rowid, content)
+          VALUES (new.id, new.content);
+        END
+        """
+    )
+    conn.execute("INSERT INTO messages_fts(messages_fts) VALUES ('rebuild')")
+
+
 _MIGRATIONS = {2: _migrate_v1_to_v2, 3: _migrate_v2_to_v3,
-               4: _migrate_v3_to_v4}
+               4: _migrate_v3_to_v4, 5: _migrate_v4_to_v5}
 
 
 class Database:

@@ -187,4 +187,6 @@ async def test_streaming(tmp_ws):
     async for chunk in mgr.stream_chat([{"role": "user", "content": "hi"}]):
         chunks.append(chunk)
     assert "".join(c["delta"] for c in chunks if "delta" in c) == "Hello"
-    assert chunks[-1] == {"finish": "stop"}
+    assert chunks[-1]["finish"] == "stop"
+    assert chunks[-1]["model"]
+    assert "usage" in chunks[-1]

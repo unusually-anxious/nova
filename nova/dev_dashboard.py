@@ -360,7 +360,7 @@ def compute_backends() -> list:
         {"kind": "cloud-generic", "label": "Cloud VM",
          "tier": "cloud-vm", "status": "not_configured",
          "detail": "Fake-provider adapter only. Real provisioning "
-                   "requires Kai's explicit approval + budget envelope; "
+                   "requires the operator's explicit approval + budget envelope; "
                    "never from this UI."},
         {"kind": "termux", "label": "Termux / Android (M1-M3)",
          "tier": "proot", "status": "unavailable",
@@ -754,7 +754,7 @@ def register_dev_routes(app, *, get_actor, get_core, get_auth, stepup_header,
                 "trusted_projects": trusted_projects(),
                 "sensitive_always_step_up": True,
                 "push_enabled": False, "install_enabled": False,
-                "note": "Kai-approved Phase 3 policy; push/install are "
+                "note": "Approved Phase 3 policy; push/install are "
                         "not registered for loop jobs."},
             "core_autonomy_level": core.config.autonomy_level,
             "emergency_stop": emergency_active(core),
@@ -1108,7 +1108,7 @@ def register_dev_routes(app, *, get_actor, get_core, get_auth, stepup_header,
             "candidates": [c.to_dict() for c in default_candidates()],
             "decisions": decisions,
             "note": "Shadow mode logs would-choose vs actual; active "
-                    "routing is opt-in per task type (Kai decision)."})
+                    "routing is opt-in per task type (operator decision)."})
 
     @app.get("/api/dev/routing/decisions/{decision_id}/explain")
     async def dev_routing_explain(decision_id: str,

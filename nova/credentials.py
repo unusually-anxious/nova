@@ -31,6 +31,25 @@ class MissingCredential(RuntimeError):
     pass
 
 
+def _same_lock_file(first_stat, first_content, other_stat, other_content) -> bool:
+    """True when *other* is the same lock file we inspected earlier.
+
+    Inode reuse after unlink+recreate can make a fresh lock share the
+    stale lock's inode, so identity also requires matching content and
+    mtime.
+    """
+    if first_stat is None or other_stat is None:
+        return False
+    if first_content is None or other_content is None:
+        return False
+    return (
+        (other_stat.st_ino, other_stat.st_dev)
+        == (first_stat.st_ino, first_stat.st_dev)
+        and other_stat.st_mtime == first_stat.st_mtime
+        and other_content == first_content
+    )
+
+
 class SecretStore:
     PBKDF2_ITERATIONS = 200_000
 
@@ -183,20 +202,36 @@ class SecretStore:
                     stale = lock_path.with_name(
                         lock_path.name + f".stale-{os.getpid()}")
                     try:
-                        # Re-stat immediately before renaming and require
-                        # the same inode/device (and still stale): the
-                        # lock we aged may have been released and replaced
-                        # by a competitor's fresh lock since the first stat.
+                        first_content = lock_path.read_bytes()
+                    except OSError:
+                        first_content = None
+                    try:
+                        # Re-check immediately before renaming. Inode/device
+                        # alone is not enough: after unlink+recreate Linux
+                        # may reuse the inode, so a fresh competitor lock
+                        # can look like the stale one we aged. Content and
+                        # mtime identify the file we actually inspected.
                         current = lock_path.stat()
-                        if (current.st_ino, current.st_dev) != \
-                                (first_stat.st_ino, first_stat.st_dev) \
+                        try:
+                            current_content = lock_path.read_bytes()
+                        except OSError:
+                            current_content = None
+                        if not _same_lock_file(
+                                first_stat, first_content, current,
+                                current_content) \
                                 or time.time() - current.st_mtime <= 5.0:
                             pass  # not the stale lock we inspected; wait
                         else:
                             os.rename(lock_path, stale)
                             moved = stale.stat()
-                            if (moved.st_ino, moved.st_dev) != \
-                                    (first_stat.st_ino, first_stat.st_dev):
+                            try:
+                                moved_content = stale.read_bytes()
+                            except OSError:
+                                moved_content = None
+                            if not _same_lock_file(
+                                    first_stat, first_content, moved,
+                                    moved_content) \
+                                    or time.time() - moved.st_mtime <= 5.0:
                                 # Raced despite the recheck: we moved a
                                 # fresh lock. Restore it if the path is
                                 # free; never delete someone else's lock.

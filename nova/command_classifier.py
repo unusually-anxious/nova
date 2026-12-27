@@ -433,7 +433,7 @@ def _network_violation(program: str, args: list) -> Optional[str]:
             return f"{program} with multiple URLs is not a declared read"
         if not re.match(r"^https?://", arg, re.IGNORECASE):
             return f"{program} URL must be http(s)"
-        authority = re.split(r"[/?#]", arg.split("://", 1)[1], 1)[0]
+        authority = re.split(r"[/?#]", arg.split("://", 1)[1], maxsplit=1)[0]
         if "@" in authority:
             return f"{program} URL userinfo can spoof the egress host"
     if urls == 0:

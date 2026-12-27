@@ -341,7 +341,7 @@ class MobileConfig:
         if sensitive:
             _fail(f"{path}.proot_sensitive_ops_enabled",
                   "enabling sensitive ops on proot (M2) requires an "
-                  "explicit Kai decision; it is not a config toggle")
+                  "explicit operator decision; it is not a config toggle")
         disclosure = _bool(data, "tier_disclosure", True, path)
         if not disclosure:
             _fail(f"{path}.tier_disclosure",
@@ -376,7 +376,7 @@ class CloudConfig:
         if approval is not True:
             _fail(f"{path}.approval_required",
                   "cloud approval cannot be disabled; every billable "
-                  "action requires Kai's approval (blueprint 4.7.4)")
+                  "action requires the operator's approval (blueprint 4.7.4)")
         provider = data.get("provider")
         if provider is not None and (not isinstance(provider, str)
                                      or not provider.strip()):

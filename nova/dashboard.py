@@ -830,7 +830,11 @@ class BodySizeLimitMiddleware:
             if not sent:
                 sent = True
                 return {"type": "http.request", "body": body, "more_body": False}
-            return {"type": "http.disconnect"}
+            # After the buffered body is replayed, later receive() calls
+            # must see the real client (SSE disconnect watchers poll this).
+            # Returning a synthetic http.disconnect here aborted streams
+            # under Uvicorn as soon as the response started.
+            return await receive()
 
         await self.app(scope, replay, send)
 
@@ -1638,6 +1642,7 @@ def create_app() -> FastAPI:
                 "ORDER BY id"
             )
         except Exception:
+            logger.exception("listing memory contradictions failed")
             return []
 
     @app.post("/api/memories/contradictions/{contradiction_id}/resolve")
