@@ -38,6 +38,7 @@ from typing import Any, AsyncIterator
 import httpx
 
 from nova.config import AgentConfig
+from nova.credentials import MissingCredential as StoreMissingCredential
 from nova.credentials import SecretStore
 from nova.db import Database
 
@@ -48,8 +49,8 @@ class ModelError(RuntimeError):
     pass
 
 
-class MissingCredential(ModelError):
-    pass
+class MissingCredential(ModelError, StoreMissingCredential):
+    """Chat-facing missing credential; also a store MissingCredential."""
 
 
 class BudgetExceeded(ModelError):
@@ -142,6 +143,12 @@ class ModelManager:
 
     async def aclose(self) -> None:
         await self._client.aclose()
+
+    def _api_key(self) -> str:
+        try:
+            return self.secrets.get_api_key()
+        except StoreMissingCredential as exc:
+            raise MissingCredential(str(exc)) from exc
 
     # -- validation ------------------------------------------------------------
 
@@ -641,7 +648,7 @@ class ModelManager:
         try:
             resp = await self._client.post(
                 "/chat/completions", json=body,
-                headers={"Authorization": f"Bearer {self.secrets.get_api_key()}"})
+                headers={"Authorization": f"Bearer {self._api_key()}"})
         except asyncio.CancelledError:
             attempt.settle(False)
             raise
@@ -733,13 +740,15 @@ class ModelManager:
         self, messages: list[dict], *,
         model: str | None = None, max_tokens: int | None = None,
         temperature: float | None = None,
+        tools: list[dict] | None = None,
     ) -> AsyncIterator[dict]:
-        """Yield {'delta': str} chunks; final chunk carries {'finish': str}.
+        """Yield {'delta': str} chunks; final chunk carries finish/usage/model.
 
         True streaming; falls back to the secondary model if the primary
         fails before the first chunk. Budgets apply per attempt, and every
         attempt settles -- including consumer abandonment (aclose) and
-        cancellation mid-stream.
+        cancellation mid-stream. Optional *tools* are forwarded so streamed
+        chat can use the same tool definitions as the non-streaming path.
         """
         self._validate_request(messages, temperature)
         self._validate_max_tokens(max_tokens)
@@ -761,7 +770,8 @@ class ModelManager:
                 inner = self._stream_once(
                     candidate, messages, max_tokens=max_tokens,
                     temperature=temperature,
-                    include_stream_options=include_stream_options)
+                    include_stream_options=include_stream_options,
+                    tools=tools)
                 try:
                     async for chunk in inner:
                         yielded = True
@@ -795,6 +805,7 @@ class ModelManager:
         self, model: str, messages: list[dict], *,
         max_tokens: int | None, temperature: float | None,
         include_stream_options: bool = True,
+        tools: list[dict] | None = None,
     ) -> AsyncIterator[dict]:
         effective_max = self._validate_max_tokens(max_tokens)
         if model == getattr(self.config, "reasoning_model", None):
@@ -814,16 +825,19 @@ class ModelManager:
             body["stream_options"] = {"include_usage": True}
         if temperature is not None:
             body["temperature"] = temperature
+        if tools:
+            body["tools"] = tools
         finish = None
         completion_text: list[str] = []
         usage: dict = {}
+        tool_acc: dict[int, dict] = {}
         saw_done = False
         last_renew = time.time()
         try:
             async with self._client.stream(
                     "POST", "/chat/completions", json=body,
                     headers={"Authorization":
-                             f"Bearer {self.secrets.get_api_key()}"}) as resp:
+                             f"Bearer {self._api_key()}"}) as resp:
                 if resp.status_code == 429:
                     await resp.aread()
                     attempt.settle(False)
@@ -891,6 +905,12 @@ class ModelManager:
                         if content:
                             completion_text.append(content)
                             yield {"delta": content}
+                    raw_calls = delta.get("tool_calls")
+                    if raw_calls is not None:
+                        if not isinstance(raw_calls, list):
+                            raise ModelError(
+                                f"model {model} returned malformed stream tool_calls")
+                        _merge_stream_tool_calls(tool_acc, raw_calls, model)
                     if choice.get("finish_reason"):
                         finish = choice["finish_reason"] \
                             if isinstance(choice["finish_reason"], str) \
@@ -942,7 +962,17 @@ class ModelManager:
             raise
         info = attempt.settle(True, total, prompt_tokens, completion_tokens,
                               estimated)
-        final: dict[str, Any] = {"finish": finish}
+        final: dict[str, Any] = {
+            "finish": finish,
+            "model": model,
+            "usage": {
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
+                "total_tokens": total,
+            },
+        }
+        if tool_acc:
+            final["tool_calls"] = [tool_acc[i] for i in sorted(tool_acc)]
         if info.get("token_overage") or info.get("successful_overage"):
             final["budget_overage"] = {
                 "token_overage": info["token_overage"],
@@ -965,6 +995,39 @@ class _NonRetryable(Exception):
 
 class _StreamOptionsRejected(Exception):
     """HTTP 400 on a streaming request that sent stream_options."""
+
+
+def _merge_stream_tool_calls(tool_acc: dict[int, dict], deltas: list,
+                             model: str) -> None:
+    """Accumulate OpenAI-style streamed tool_call fragments by index."""
+    for item in deltas:
+        if not isinstance(item, dict):
+            raise ModelError(f"model {model} returned malformed stream tool_call")
+        try:
+            idx = int(item.get("index", 0))
+        except (TypeError, ValueError) as exc:
+            raise ModelError(
+                f"model {model} returned malformed stream tool_call index"
+            ) from exc
+        slot = tool_acc.setdefault(idx, {
+            "id": "", "type": "function",
+            "function": {"name": "", "arguments": ""},
+        })
+        if item.get("id"):
+            slot["id"] = str(item["id"])
+        if item.get("type"):
+            slot["type"] = str(item["type"])
+        fn = item.get("function") or {}
+        if fn and not isinstance(fn, dict):
+            raise ModelError(
+                f"model {model} returned malformed stream tool_call function")
+        if isinstance(fn, dict):
+            if fn.get("name"):
+                slot["function"]["name"] = (
+                    slot["function"]["name"] + str(fn["name"])
+                    if slot["function"]["name"] else str(fn["name"]))
+            if fn.get("arguments"):
+                slot["function"]["arguments"] += str(fn["arguments"])
 
 
 def _parse_retry_after(value: str | None) -> float:

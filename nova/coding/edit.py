@@ -25,6 +25,7 @@ from __future__ import annotations
 import datetime as _dt
 import difflib
 import json
+import logging
 import os
 import re
 import tempfile
@@ -34,6 +35,8 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from nova.coding.workspace import CodingError
 from nova.compute.evidence import FailureRecord
+
+logger = logging.getLogger(__name__)
 
 MAX_FILE_BYTES = 2 * 1024 * 1024
 _DIFF_EXCERPT_CAP = 8000
@@ -377,13 +380,13 @@ class Editor:
                     else:
                         self._atomic_write(resolved, raw)
                 except Exception:
-                    pass
+                    logger.exception("rollback failed for %s", rel)
             manifest["undone"] = True
             manifest["rolled_back"] = True
             try:
                 self._save_manifest(backup_dir, manifest)
             except Exception:
-                pass
+                logger.exception("saving rollback manifest failed")
             raise self._fail(
                 operation,
                 "write failed and originals were rolled back: %s" % exc,

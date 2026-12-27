@@ -647,7 +647,7 @@ class BackendAdapter(abc.ABC):
         """Kai-only exit from quarantine (blueprint 4.5.1)."""
         if actor != "kai":
             raise ComputeError("APPROVAL_REQUIRED",
-                               "quarantine exit is Kai-only")
+                               "quarantine exit is operator-only")
         self._transition(LifecycleState.STOPPED, "exit_quarantine", actor)
 
 

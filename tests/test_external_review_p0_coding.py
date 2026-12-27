@@ -111,8 +111,9 @@ def test_pyproject_metadata_no_license_choice():
     assert "license" not in text.split("[project]")[1].split("[")[0] \
         .replace("no license is declared", "")
     assert "[tool.ruff]" in text and "[tool.mypy]" in text
-    ini = (Path(__file__).parent.parent / "pytest.ini").read_text()
-    assert "faulthandler_timeout = 120" in ini
+    pyproject = (Path(__file__).parent.parent / "pyproject.toml").read_text()
+    assert "faulthandler_timeout = 120" in pyproject
+    assert not (Path(__file__).parent.parent / "pytest.ini").exists()
 
 
 # -- shadow routing / fallback hard constraints ------------------------

@@ -217,7 +217,7 @@ def select_backend(policy: PlacementPolicy | str,
 
     if policy is PlacementPolicy.MANUAL_SELECTION:
         if req.manual_choice is None:
-            reason = "manual selection: no choice supplied; awaiting Kai"
+            reason = "manual selection: no choice supplied; awaiting operator"
         else:
             match = [c for c in eligible if c.name == req.manual_choice]
             if match:

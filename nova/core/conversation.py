@@ -253,7 +253,7 @@ class ConversationEngine:
                      "label": f"@repo:{r['title']}"} for r in rows
                     if q.lstrip("@") in str(r["title"]).lower()]
         except Exception:  # noqa: BLE001
-            pass
+            logger.exception("goal mention lookup failed")
         return out[:20]
 
     async def _slash_command(self, cmd: str, arg: str, cid: str,
@@ -268,7 +268,7 @@ class ConversationEngine:
                 try:
                     usage = fn()
                 except Exception:  # noqa: BLE001
-                    pass
+                    logger.exception("usage summary unavailable for /status")
             reply = (f"Model: {self.config.primary_model} "
                      f"(fallback {self.config.fallback_model}). "
                      f"Emergency stop: "
@@ -476,26 +476,7 @@ class ConversationEngine:
                     "never said."
                 )
         tool_defs = self._chat_tool_definitions()
-        capability_block = ""
-        if tool_defs:
-            names = ", ".join(d["function"]["name"] for d in tool_defs)
-            capability_block = (
-                "\n\nTools available to you in this conversation: "
-                + names + ". You DO have tool access: when the user asks "
-                "you to create, read, edit, list, search, move, delete or "
-                "export files/projects, or to write/read notes, call the "
-                "matching tool instead of describing how it could be done. "
-                "Never claim you have no tools, no filesystem access, or "
-                "that no tool definitions were provided. File tools act "
-                "inside isolated project workspaces: call list_projects "
-                "to find project_ids, create_project first when none "
-                "fits, then write_file etc. with that project_id. Only "
-                "claim a file/project was created after a tool result "
-                "confirms it; report tool errors honestly. Sensitive "
-                "tools (e.g. delete_file) require user approval and may "
-                "return approval_required — tell the user to approve in "
-                "the Approvals section; do not claim completion."
-            )
+        capability_block = self._chat_capability_block(tool_defs)
         skills_block = ""
         provider = getattr(self, "skills_provider", None)
         if callable(provider):
@@ -651,6 +632,28 @@ class ConversationEngine:
     )
     MAX_TOOL_ROUNDS = 6
 
+    def _chat_capability_block(self, tool_defs: list[dict]) -> str:
+        if not tool_defs:
+            return ""
+        names = ", ".join(d["function"]["name"] for d in tool_defs)
+        return (
+            "\n\nTools available to you in this conversation: "
+            + names + ". You DO have tool access: when the user asks "
+            "you to create, read, edit, list, search, move, delete or "
+            "export files/projects, or to write/read notes, call the "
+            "matching tool instead of describing how it could be done. "
+            "Never claim you have no tools, no filesystem access, or "
+            "that no tool definitions were provided. File tools act "
+            "inside isolated project workspaces: call list_projects "
+            "to find project_ids, create_project first when none "
+            "fits, then write_file etc. with that project_id. Only "
+            "claim a file/project was created after a tool result "
+            "confirms it; report tool errors honestly. Sensitive "
+            "tools (e.g. delete_file) require user approval and may "
+            "return approval_required — tell the user to approve in "
+            "the Approvals section; do not claim completion."
+        )
+
     def _chat_tool_definitions(self) -> list[dict]:
         registry = self.tool_registry
         if registry is None:
@@ -676,11 +679,13 @@ class ConversationEngine:
         return defs
 
     async def _chat_with_tools(self, messages, tool_defs, artifacts,
-                               tool_events):
+                               tool_events, initial_result=None):
         """Bounded tool loop: model -> tool calls -> registry -> results.
 
         Falls back to a plain completion (plus structured file-intent
         routing) if the provider rejects the tools parameter.
+        *initial_result* continues a turn whose first model round already
+        streamed tool calls.
         """
         if not tool_defs:
             self._check_emergency()
@@ -695,7 +700,10 @@ class ConversationEngine:
         for _round in range(self.MAX_TOOL_ROUNDS + 1):
             self._check_emergency()  # before each model round
             try:
-                result = await self.model.chat(convo, tools=tool_defs)
+                if _round == 0 and initial_result is not None:
+                    result = initial_result
+                else:
+                    result = await self.model.chat(convo, tools=tool_defs)
             except ModelError as exc:
                 if _round == 0 and _looks_like_tools_rejected(exc):
                     logger.warning("provider rejected tools param: %s", exc)
@@ -1344,27 +1352,17 @@ class ConversationEngine:
                                   attachments=None):
         """Yield SSE-ready dicts: status/delta/done/error.
 
-        Real token streaming via model.stream_chat for ordinary chat.
-        Explicit tool/file intent uses the bounded tool loop (tools
-        cannot run mid-token-stream) and emits status + final reply.
+        Ordinary chat streams tokens. When chat tools are available they
+        are offered on the streamed first round (same definitions as the
+        non-streaming path). Tool calls cannot run mid-token-stream, so a
+        tool-calling first round continues through the bounded tool loop
+        and emits status + the final reply.
         """
         if attachments or parse_slash(text):
             out = await self.handle_user_message(
                 text, conversation_id, incognito=incognito,
                 ephemeral_history=ephemeral_history,
                 attachments=attachments)
-            yield {"type": "delta", "delta": out["reply"]}
-            yield {"type": "done", **out}
-            return
-        tool_like = bool(re.search(
-            r"\b(create|write|edit|delete|move|rename|export|list|read|"
-            r"search)\b[^.]{0,40}\b(file|project|note|folder|zip)\b",
-            text, re.IGNORECASE))
-        if tool_like and self._chat_tool_definitions():
-            yield {"type": "status", "status": "Using tools"}
-            out = await self.handle_user_message(
-                text, conversation_id, incognito=incognito,
-                ephemeral_history=ephemeral_history)
             yield {"type": "delta", "delta": out["reply"]}
             yield {"type": "done", **out}
             return
@@ -1380,7 +1378,7 @@ class ConversationEngine:
             yield {"type": "delta", "delta": out["reply"]}
             yield {"type": "done", **out}
             return
-        if self.db.get_setting("emergency_stop") == "1":
+        if self._emergency_active():
             yield {"type": "error",
                    "error": "emergency stop is active; chat is blocked"}
             return
@@ -1395,6 +1393,8 @@ class ConversationEngine:
         if custom:
             system += ("\n\nStanding custom instructions from the user:\n"
                        + _escape_untrusted(custom, 4000))
+        tool_defs = self._chat_tool_definitions()
+        system += self._chat_capability_block(tool_defs)
         provider = getattr(self, "skills_provider", None)
         if callable(provider):
             try:
@@ -1438,13 +1438,36 @@ class ConversationEngine:
         yield {"type": "status", "status": "Thinking",
                "conversation_id": cid}
         parts: list[str] = []
+        stream_model = None
+        stream_usage: dict = {}
+        stream_tool_calls: list = []
+        stream_finish = None
         try:
-            async for chunk in self.model.stream_chat(messages):
+            stream_kwargs = {"tools": tool_defs} if tool_defs else {}
+            async for chunk in self.model.stream_chat(messages, **stream_kwargs):
+                if self._emergency_active():
+                    yield {"type": "error",
+                           "error": "emergency stop is active; chat is blocked",
+                           "partial": "".join(parts)}
+                    return
                 delta = chunk.get("delta") or ""
                 if delta:
                     parts.append(delta)
                     yield {"type": "delta", "delta": delta}
+                if chunk.get("model"):
+                    stream_model = chunk.get("model")
+                if isinstance(chunk.get("usage"), dict):
+                    stream_usage = chunk["usage"]
+                if chunk.get("tool_calls"):
+                    stream_tool_calls = chunk["tool_calls"]
+                if chunk.get("finish") is not None:
+                    stream_finish = chunk.get("finish")
         except ModelError as exc:
+            if self._emergency_active():
+                yield {"type": "error",
+                       "error": "emergency stop is active; chat is blocked",
+                       "partial": "".join(parts)}
+                return
             if parts:
                 reply = "".join(parts)
             else:
@@ -1460,11 +1483,94 @@ class ConversationEngine:
             if not incognito:
                 self._add_message(cid, "assistant", reply, emotion)
             return
+        except PermissionError as exc:
+            yield {"type": "error", "error": str(exc),
+                   "partial": "".join(parts)}
+            return
+        if self._emergency_active():
+            yield {"type": "error",
+                   "error": "emergency stop is active; chat is blocked",
+                   "partial": "".join(parts)}
+            return
+        artifacts: list[dict] = []
+        tool_events: list[dict] = []
+        if stream_tool_calls and tool_defs:
+            yield {"type": "status", "status": "Using tools"}
+            try:
+                result = await self._chat_with_tools(
+                    messages, tool_defs, artifacts, tool_events,
+                    initial_result={
+                        "content": "".join(parts),
+                        "tool_calls": stream_tool_calls,
+                        "finish": stream_finish,
+                        "usage": stream_usage,
+                        "model": stream_model or self.config.primary_model,
+                    })
+            except PermissionError as exc:
+                yield {"type": "error", "error": str(exc)}
+                return
+            except ModelError as exc:
+                yield {"type": "error", "error": str(exc),
+                       "partial": "".join(parts)}
+                return
+            if self._emergency_active():
+                yield {"type": "error",
+                       "error": "emergency stop is active; chat is blocked"}
+                return
+            reply = (result.get("content") or "").strip()
+            if (not reply) and tool_events:
+                done_ok = [e for e in tool_events if e.get("ok")]
+                if done_ok:
+                    reply = "Done: " + "; ".join(
+                        f"{e['tool']} succeeded" for e in done_ok) + "."
+            if not reply:
+                reply = ("I couldn't generate a reply just now — the model "
+                         "returned an empty response. Your message is saved; "
+                         "please try again.")
+            stream_model = result.get("model") or stream_model
+            stream_usage = result.get("usage") or stream_usage
+            telemetry = self._telemetry(
+                {"model": stream_model or self.config.primary_model,
+                 "usage": stream_usage}, _started)
+            memory_pills = [{"id": m.get("id"), "content": str(
+                m.get("content") or "")[:300], "origin": m.get("origin"),
+                "confidence": m.get("confidence")} for m in retrieved]
+            approvals = [{"op_id": e["approval_required"], "tool": e["tool"]}
+                         for e in tool_events if e.get("approval_required")]
+            reply_id = None
+            if not incognito:
+                reply_id = self._add_message(
+                    cid, "assistant", reply, emotion,
+                    {"telemetry": telemetry, "memories": memory_pills,
+                     "tool_events": tool_events, "approvals": approvals})
+                self.db.execute(
+                    "UPDATE conversations SET updated_at = ? WHERE id = ?",
+                    (_now(), cid))
+                await self._emit(cid, user_id, reply_id, crisis=False)
+            done = {"type": "done", "conversation_id": cid, "reply": reply,
+                    "emotion": emotion, "crisis": False,
+                    "message_id": reply_id, "incognito": incognito,
+                    "ai_generated": True, "telemetry": telemetry,
+                    "memories": memory_pills, "approvals": approvals,
+                    "model": stream_model,
+                    "context": self.context_status(cid) if not incognito else
+                        {"total_messages": len(ephemeral_history or []) + 2,
+                         "window": self.config.context_messages,
+                         "truncated": False, "pinned": 0}}
+            if artifacts:
+                done["artifacts"] = artifacts
+            if tool_events:
+                done["tool_events"] = tool_events
+            if not parts:
+                yield {"type": "delta", "delta": reply}
+            yield done
+            return
         reply = "".join(parts).strip() or (
             "I couldn't generate a reply just now — the model returned "
             "an empty response. Your message is saved; please try again.")
         telemetry = self._telemetry(
-            {"model": self.config.primary_model, "usage": {}}, _started)
+            {"model": stream_model or self.config.primary_model,
+             "usage": stream_usage}, _started)
         memory_pills = [{"id": m.get("id"), "content": str(
             m.get("content") or "")[:300], "origin": m.get("origin"),
             "confidence": m.get("confidence")} for m in retrieved]
@@ -1482,6 +1588,7 @@ class ConversationEngine:
                "message_id": reply_id, "incognito": incognito,
                "ai_generated": True, "telemetry": telemetry,
                "memories": memory_pills,
+               "model": stream_model,
                "context": self.context_status(cid) if not incognito else
                    {"total_messages": len(ephemeral_history or []) + 2,
                     "window": self.config.context_messages,

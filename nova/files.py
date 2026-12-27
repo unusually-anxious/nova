@@ -100,6 +100,41 @@ def _validate_rel_path(path: Any) -> str:
     return PurePosixPath(text).as_posix()
 
 
+def _read_zip_entry_bounded(archive: zipfile.ZipFile, info: zipfile.ZipInfo,
+                           remaining: int) -> bytes:
+    """Decompress one ZIP entry without trusting the header size alone.
+
+    ``ZipFile.read`` can honour a lying ``file_size``, but a crafted
+    archive may still expand past the declared size on some runtimes.
+    Read in chunks, count actual bytes, and refuse anything past the
+    remaining uncompressed budget or a suspicious compression ratio.
+    """
+    if remaining <= 0:
+        raise FileError("archive uncompressed size exceeds limit "
+                        f"({MAX_ZIP_UNCOMPRESSED} bytes)")
+    chunks: list[bytes] = []
+    got = 0
+    with archive.open(info, "r") as fh:
+        while True:
+            chunk = fh.read(64 * 1024)
+            if not chunk:
+                break
+            got += len(chunk)
+            if got > remaining:
+                raise FileError("archive uncompressed size exceeds limit "
+                                f"({MAX_ZIP_UNCOMPRESSED} bytes)")
+            chunks.append(chunk)
+    payload = b"".join(chunks)
+    if info.file_size and len(payload) != info.file_size:
+        raise FileError("entry size mismatch")
+    compressed = max(info.compress_size, 1)
+    if (info.compress_size and len(payload) / compressed > MAX_ZIP_RATIO
+            and len(payload) > 1024 * 1024):
+        raise FileError(
+            f"suspicious compression ratio (archive bomb?): {info.filename}")
+    return payload
+
+
 def _atomic_write(path: Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.parent / f".{path.name}.tmp-{uuid.uuid4().hex[:10]}"
@@ -614,7 +649,7 @@ class FileManager:
         infos = archive.infolist()
         if len(infos) > MAX_ZIP_ENTRIES:
             raise FileError(f"archive has too many entries (limit {MAX_ZIP_ENTRIES})")
-        total = sum(i.file_size for i in infos)
+        total = sum(max(0, i.file_size) for i in infos)
         if total > MAX_ZIP_UNCOMPRESSED:
             raise FileError("archive uncompressed size exceeds limit "
                             f"({MAX_ZIP_UNCOMPRESSED} bytes)")
@@ -649,14 +684,20 @@ class FileManager:
                     for i, r in plan]
         proj = self.create_project(name or "Imported project")
         written, failed = [], []
+        extracted = 0
         for info, rel in plan:
             try:
-                payload = archive.read(info)
-                if len(payload) != info.file_size:
-                    raise FileError("entry size mismatch")
+                remaining = MAX_ZIP_UNCOMPRESSED - extracted
+                payload = _read_zip_entry_bounded(archive, info, remaining)
+                extracted += len(payload)
                 target = self._resolve_checked(proj["id"], rel, "import")
                 _atomic_write(target, payload)
                 written.append(rel)
+            except FileError as exc:
+                if "uncompressed size exceeds" in str(exc) \
+                        or "archive bomb" in str(exc):
+                    raise
+                failed.append({"path": rel, "error": str(exc)})
             except Exception as exc:
                 failed.append({"path": rel, "error": str(exc)})
         self._audit("import_zip", {"project": proj["id"],
