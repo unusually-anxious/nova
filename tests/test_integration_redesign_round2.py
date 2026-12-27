@@ -44,13 +44,19 @@ def test_attachment_button_in_composer_controls_row():
     controls = HTML.split('class="composer-controls"', 1)[1]
     controls = controls.split('id="attach-row"', 1)[0]
     assert 'for="attach-input"' in controls
+    assert 'id="plus-btn"' in controls
+    assert 'id="model-btn"' in controls
     assert 'id="mic-btn"' in controls
     assert 'id="send-btn"' in controls
     assert 'id="voice-autosend"' in HTML
-    # Attach sits left of the field; mic and send sit on the right.
-    assert controls.index('for="attach-input"') < controls.index('id="chat-input"')
-    assert controls.index('id="chat-input"') < controls.index('id="mic-btn"')
+    # Plus sits left of the field; model, mic, and send sit on the right.
+    assert controls.index('id="plus-btn"') < controls.index('id="chat-input"')
+    assert controls.index('id="chat-input"') < controls.index('id="model-btn"')
+    assert controls.index('id="model-btn"') < controls.index('id="mic-btn"')
     assert controls.index('id="mic-btn"') < controls.index('id="send-btn"')
+    assert "Upload a file" in HTML
+    assert "Upload an image" in HTML
+    assert "Take a picture" in HTML
     assert 'id="incognito-toggle"' not in controls
     assert "Speak replies" not in controls
 

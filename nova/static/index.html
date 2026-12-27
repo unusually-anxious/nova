@@ -641,13 +641,21 @@
   .composer-controls { display: flex; align-items: flex-end; gap: 4px; width: 100%;
        flex-wrap: nowrap; min-height: 44px; }
   .composer-controls #chat-input { flex: 1; min-width: 0; }
-  .composer-more-wrap { position: relative; flex: 0 0 auto; }
-  .composer-more { position: absolute; right: 0; bottom: calc(100% + 8px); z-index: 30;
+  .composer-menu-wrap { position: relative; flex: 0 0 auto; }
+  .composer-menu { position: absolute; left: 0; bottom: calc(100% + 8px); z-index: 30;
        min-width: 200px; padding: 8px; background: var(--elevated);
        border: 1px solid var(--line); border-radius: 14px; box-shadow: var(--shadow);
-       display: flex; flex-direction: column; gap: 6px; }
-  .composer-more[hidden] { display: none !important; }
-  .composer-more .chip-toggle { width: 100%; justify-content: flex-start; }
+       display: flex; flex-direction: column; gap: 4px; }
+  .composer-menu.model-menu { left: auto; right: 0; min-width: 240px; }
+  .composer-menu[hidden] { display: none !important; }
+  .composer-menu button { text-align: left; min-height: 40px; background: transparent;
+       border: none; }
+  .composer-menu button.active { color: var(--accent); background: var(--surface); }
+  .composer-menu-label { font-size: 12px; color: var(--dim); padding: 6px 10px 2px; }
+  .composer-menu-note { margin: 4px 10px 6px; font-size: 12px; }
+  .model-btn { max-width: 132px; min-height: 36px; padding: 4px 10px; border-radius: 99px;
+       background: var(--elevated); border: 1px solid var(--line); color: var(--text);
+       font-size: 12.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   #send-btn, #stop-btn { background: var(--accent); color: var(--accent-ink); border: none; }
   #stop-btn { background: var(--text); color: var(--bg); }
   .composer-hint { justify-content: center; min-height: 0; padding-top: 4px; }
@@ -678,6 +686,7 @@
     .chat-wrap { max-width: 100%; padding: 0 10px; }
     .composer { border-radius: 24px; max-width: 100%; }
     .composer-controls { gap: 2px; }
+    .model-btn { max-width: 88px; padding: 4px 8px; }
     .composer-zone { padding-bottom: calc(8px + env(safe-area-inset-bottom)); }
     .msg.user .msg-body { max-width: 86%; }
     .main-col, .shell, #app-view { max-width: 100vw; overflow-x: hidden; }
@@ -821,10 +830,31 @@
         <div class="composer-zone">
           <div class="composer">
             <div class="composer-controls">
-              <label class="icon-btn ghost" for="attach-input" title="Attach files" aria-label="Attach files" style="cursor:pointer"><svg class="icon" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="m21.4 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg></label>
+              <div class="composer-menu-wrap">
+                <button type="button" class="icon-btn ghost" id="plus-btn" title="Add to chat" aria-label="Add to chat" aria-haspopup="menu" aria-controls="plus-menu" aria-expanded="false"><svg class="icon" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M12 5v14M5 12h14"/></svg></button>
+                <div class="composer-menu" id="plus-menu" hidden role="menu" aria-label="Add to chat">
+                  <button type="button" class="ghost" id="upload-file-btn" role="menuitem">Upload a file</button>
+                  <button type="button" class="ghost" id="upload-image-btn" role="menuitem">Upload an image</button>
+                  <button type="button" class="ghost" id="take-picture-btn" role="menuitem">Take a picture</button>
+                </div>
+              </div>
+              <label class="sr-only" for="attach-input">Attach files</label>
               <input type="file" id="attach-input" class="hidden" multiple accept=".txt,.md,.py,.js,.ts,.json,.log,.csv,.pdf,image/*">
+              <input type="file" id="attach-image-input" class="hidden" multiple accept="image/*">
+              <input type="file" id="attach-camera-input" class="hidden" accept="image/*" capture="environment">
               <label class="sr-only" for="chat-input">Message NOVA</label>
               <textarea id="chat-input" rows="1" placeholder="Message NOVA…" aria-describedby="composer-keys" enterkeyhint="send" autocomplete="off"></textarea>
+              <div class="composer-menu-wrap">
+                <button type="button" class="model-btn" id="model-btn" title="Choose model and thinking" aria-label="Choose model and thinking" aria-haspopup="menu" aria-controls="model-menu" aria-expanded="false"><span id="model-btn-label">Model</span></button>
+                <div class="composer-menu model-menu" id="model-menu" hidden role="menu" aria-label="Model and thinking">
+                  <div class="composer-menu-label">Model</div>
+                  <div id="model-options"></div>
+                  <div class="composer-menu-label">Thinking</div>
+                  <button type="button" class="ghost" id="thinking-off-btn" role="menuitem">Off</button>
+                  <button type="button" class="ghost" id="thinking-on-btn" role="menuitem">On</button>
+                  <p class="muted composer-menu-note">Thinking on uses NOVA’s reasoning model for this chat.</p>
+                </div>
+              </div>
               <button class="icon-btn ghost" id="mic-btn" title="Voice input" aria-label="Voice input" aria-pressed="false"><svg class="icon" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3"/></svg></button>
               <button class="icon-btn hidden" id="stop-btn" title="Stop waiting for this reply (the server may still finish and save it)" aria-label="Stop waiting for reply"><svg class="icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><rect x="7" y="7" width="10" height="10" rx="2" fill="currentColor" stroke="none"/></svg></button>
               <button class="icon-btn" id="send-btn" title="Send message" aria-label="Send message" aria-keyshortcuts="Enter"><svg class="icon" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M12 19V5M6 11l6-6 6 6"/></svg></button>
@@ -1217,6 +1247,9 @@ let eventsSource = null;
 let recognition = null;
 let listening = false;
 let pendingAttachments = [];
+let chatModel = null;
+let chatThinking = false;
+let supportedChatModels = [];
 let showArchived = false;
 
 function el(tag, className, text) {
@@ -1595,6 +1628,68 @@ document.querySelectorAll("[data-tab]").forEach((btn) => {
 
 /* ---- health & status ---- */
 let healthTimer = null;
+function shortModelName(name) {
+  if (!name) return "Model";
+  return String(name).replace(/-Flash$/i, "").replace(/-V[\d.]+/i, "");
+}
+function rememberSupportedModels(settings) {
+  const names = [
+    settings.primary_model, settings.fallback_model,
+    settings.reasoning_model, settings.structured_model,
+  ].filter(Boolean);
+  supportedChatModels = Array.from(new Set(names));
+  if (!chatModel) chatModel = settings.primary_model || null;
+  renderModelMenu();
+  updateModelButton();
+}
+function updateModelButton() {
+  const label = $("model-btn-label");
+  const btn = $("model-btn");
+  if (!label || !btn) return;
+  const name = chatModel || "Model";
+  label.textContent = shortModelName(name) + (chatThinking ? " · Think" : "");
+  btn.title = name + (chatThinking ? " · thinking on" : " · thinking off");
+}
+function renderModelMenu() {
+  const root = $("model-options");
+  if (!root) return;
+  clear(root);
+  (supportedChatModels.length ? supportedChatModels : [chatModel || "Model"])
+    .forEach((name) => {
+      const b = button(name, () => {
+        chatModel = name;
+        updateModelButton();
+        renderModelMenu();
+        closeComposerMenus();
+      }, "ghost" + (name === chatModel ? " active" : ""));
+      b.setAttribute("role", "menuitem");
+      root.appendChild(b);
+    });
+  const off = $("thinking-off-btn");
+  const on = $("thinking-on-btn");
+  if (off) off.classList.toggle("active", !chatThinking);
+  if (on) on.classList.toggle("active", !!chatThinking);
+}
+function closeComposerMenus() {
+  ["plus-menu", "model-menu"].forEach((id) => {
+    const menu = $(id);
+    if (menu) menu.hidden = true;
+  });
+  const plus = $("plus-btn");
+  const model = $("model-btn");
+  if (plus) plus.setAttribute("aria-expanded", "false");
+  if (model) model.setAttribute("aria-expanded", "false");
+}
+function toggleComposerMenu(menuId, btnId) {
+  const menu = $(menuId);
+  const btn = $(btnId);
+  if (!menu || !btn) return;
+  const opening = menu.hidden;
+  closeComposerMenus();
+  menu.hidden = !opening;
+  btn.setAttribute("aria-expanded", String(opening));
+}
+
 async function loadHealth() {
   let h;
   try { h = await api("/api/health"); }
@@ -1620,8 +1715,9 @@ async function loadHealth() {
   api("/api/settings").then((s) => {
     if (s && s.primary_model) {
       const pill = $("status-model-name");
-      pill.textContent = s.primary_model;
+      pill.textContent = chatModel || s.primary_model;
       pill.classList.remove("hidden");
+      rememberSupportedModels(s);
     }
   }).catch(() => {});
 }
@@ -1698,7 +1794,9 @@ async function sendChat() {
   const body = { message: text, conversation_id: convId,
                  incognito: !!incognito,
                  ephemeral_history: incognito ? incognitoHistory : [],
-                 attachments: pendingAttachments };
+                 attachments: pendingAttachments,
+                 model: chatModel || undefined,
+                 thinking: !!chatThinking };
   pendingAttachments = []; renderAttachRow();
   let bubble = null, acc = "", finalOut = null;
   try {
@@ -4132,6 +4230,52 @@ function wireRedesign() {
   const attachInput = $("attach-input");
   if (attachInput) attachInput.addEventListener("change", () => {
     addFiles(attachInput.files); attachInput.value = "";
+  });
+  ["attach-image-input", "attach-camera-input"].forEach((id) => {
+    const input = $(id);
+    if (input) input.addEventListener("change", () => {
+      addFiles(input.files); input.value = "";
+    });
+  });
+  const plusBtn = $("plus-btn");
+  if (plusBtn) plusBtn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    toggleComposerMenu("plus-menu", "plus-btn");
+  });
+  const modelBtn = $("model-btn");
+  if (modelBtn) modelBtn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    toggleComposerMenu("model-menu", "model-btn");
+  });
+  const uploadFile = $("upload-file-btn");
+  if (uploadFile) uploadFile.addEventListener("click", () => {
+    closeComposerMenus();
+    if (attachInput) attachInput.click();
+  });
+  const uploadImage = $("upload-image-btn");
+  if (uploadImage) uploadImage.addEventListener("click", () => {
+    closeComposerMenus();
+    const input = $("attach-image-input");
+    if (input) input.click();
+  });
+  const takePicture = $("take-picture-btn");
+  if (takePicture) takePicture.addEventListener("click", () => {
+    closeComposerMenus();
+    const input = $("attach-camera-input");
+    if (input) input.click();
+  });
+  const thinkingOff = $("thinking-off-btn");
+  if (thinkingOff) thinkingOff.addEventListener("click", () => {
+    chatThinking = false; updateModelButton(); renderModelMenu();
+    closeComposerMenus();
+  });
+  const thinkingOn = $("thinking-on-btn");
+  if (thinkingOn) thinkingOn.addEventListener("click", () => {
+    chatThinking = true; updateModelButton(); renderModelMenu();
+    closeComposerMenus();
+  });
+  document.addEventListener("click", (e) => {
+    if (!e.target.closest(".composer-menu-wrap")) closeComposerMenus();
   });
   const composerEl = document.querySelector(".composer");
   if (composerEl) {

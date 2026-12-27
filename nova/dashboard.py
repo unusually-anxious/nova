@@ -853,6 +853,8 @@ class ChatBody(BaseModel):
     incognito: bool = False
     ephemeral_history: list[dict] = Field(default_factory=list, max_length=100)
     attachments: list[dict] = Field(default_factory=list, max_length=5)
+    model: str | None = Field(default=None, max_length=120)
+    thinking: bool = False
 
 
 class RenameBody(BaseModel):
@@ -1330,7 +1332,8 @@ def create_app() -> FastAPI:
                 body.message, body.conversation_id,
                 incognito=body.incognito,
                 ephemeral_history=body.ephemeral_history,
-                attachments=body.attachments)
+                attachments=body.attachments,
+                model=body.model, thinking=body.thinking)
             generated = None
             if not body.incognito and not result.get("artifacts"):
                 from nova.file_dashboard import maybe_generate_from_chat
@@ -1386,7 +1389,8 @@ def create_app() -> FastAPI:
                         body.message, body.conversation_id,
                         incognito=body.incognito,
                         ephemeral_history=body.ephemeral_history,
-                        attachments=body.attachments):
+                        attachments=body.attachments,
+                        model=body.model, thinking=body.thinking):
                     yield {"event": event.get("type", "message"),
                            "data": _json.dumps(event, default=str)}
             except Exception as exc:  # noqa: BLE001

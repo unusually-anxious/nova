@@ -337,7 +337,10 @@ class ConversationEngine:
         ephemeral_history: list[dict] | None = None,
         _regenerate: bool = False,
         attachments: list[dict] | None = None,
+        model: str | None = None,
+        thinking: bool = False,
     ) -> dict:
+        self.resolve_chat_model(model, thinking)
         text = text.strip()
         if not text:
             raise ValueError("message must not be empty")
@@ -512,7 +515,8 @@ class ConversationEngine:
         tool_events: list[dict] = []
         try:
             result = await self._chat_with_tools(
-                messages, tool_defs, artifacts, tool_events)
+                messages, tool_defs, artifacts, tool_events,
+                model=self.resolve_chat_model(model, thinking))
         except ModelError as exc:
             self._check_emergency()
             # Missing credential / budget / provider failure: graceful reply,
@@ -678,8 +682,33 @@ class ConversationEngine:
             }})
         return defs
 
+    def supported_chat_models(self) -> list[str]:
+        names = [
+            self.config.primary_model,
+            self.config.fallback_model,
+            getattr(self.config, "reasoning_model", None),
+            getattr(self.config, "structured_model", None),
+        ]
+        return list(dict.fromkeys(name for name in names if name))
+
+    def resolve_chat_model(self, model: str | None, thinking: bool) -> str:
+        """Pick the model for one chat turn.
+
+        Thinking on uses the configured reasoning model, which is the
+        model NOVA already treats as the thinking/reasoning path.
+        Thinking off uses the requested supported model, or the primary.
+        """
+        allowed = set(self.supported_chat_models())
+        if model and model not in allowed:
+            raise ValueError("model is not one of NOVA's configured models")
+        if thinking:
+            return getattr(self.config, "reasoning_model", None) or (
+                model or self.config.primary_model)
+        return model or self.config.primary_model
+
     async def _chat_with_tools(self, messages, tool_defs, artifacts,
-                               tool_events, initial_result=None):
+                               tool_events, initial_result=None,
+                               model=None):
         """Bounded tool loop: model -> tool calls -> registry -> results.
 
         Falls back to a plain completion (plus structured file-intent
@@ -689,7 +718,7 @@ class ConversationEngine:
         """
         if not tool_defs:
             self._check_emergency()
-            result = await self.model.chat(messages)
+            result = await self.model.chat(messages, model=model)
             self._check_emergency()
             return result
         convo = list(messages)
@@ -703,12 +732,13 @@ class ConversationEngine:
                 if _round == 0 and initial_result is not None:
                     result = initial_result
                 else:
-                    result = await self.model.chat(convo, tools=tool_defs)
+                    result = await self.model.chat(
+                        convo, tools=tool_defs, model=model)
             except ModelError as exc:
                 if _round == 0 and _looks_like_tools_rejected(exc):
                     logger.warning("provider rejected tools param: %s", exc)
                     self._check_emergency()
-                    plain = await self.model.chat(convo)
+                    plain = await self.model.chat(convo, model=model)
                     self._check_emergency()
                     note = await self._structured_file_fallback(
                         convo, artifacts, tool_events)
@@ -1349,7 +1379,10 @@ class ConversationEngine:
                                   conversation_id: str | None = None, *,
                                   incognito: bool = False,
                                   ephemeral_history=None,
-                                  attachments=None):
+                                  attachments=None,
+                                  model: str | None = None,
+                                  thinking: bool = False):
+        self.resolve_chat_model(model, thinking)
         """Yield SSE-ready dicts: status/delta/done/error.
 
         Ordinary chat streams tokens. When chat tools are available they
@@ -1362,7 +1395,7 @@ class ConversationEngine:
             out = await self.handle_user_message(
                 text, conversation_id, incognito=incognito,
                 ephemeral_history=ephemeral_history,
-                attachments=attachments)
+                attachments=attachments, model=model, thinking=thinking)
             yield {"type": "delta", "delta": out["reply"]}
             yield {"type": "done", **out}
             return
@@ -1374,7 +1407,8 @@ class ConversationEngine:
             cid = self._ensure_conversation(conversation_id)
         if is_crisis(text):
             out = await self.handle_user_message(
-                text, cid, incognito=incognito)
+                text, cid, incognito=incognito,
+                model=model, thinking=thinking)
             yield {"type": "delta", "delta": out["reply"]}
             yield {"type": "done", **out}
             return
@@ -1443,7 +1477,9 @@ class ConversationEngine:
         stream_tool_calls: list = []
         stream_finish = None
         try:
+            chosen = self.resolve_chat_model(model, thinking)
             stream_kwargs = {"tools": tool_defs} if tool_defs else {}
+            stream_kwargs["model"] = chosen
             async for chunk in self.model.stream_chat(messages, **stream_kwargs):
                 if self._emergency_active():
                     yield {"type": "error",
@@ -1474,7 +1510,8 @@ class ConversationEngine:
                 out = await self.handle_user_message(
                     text, cid, incognito=incognito,
                     ephemeral_history=ephemeral_history,
-                    _regenerate=not incognito)
+                    _regenerate=not incognito,
+                    model=model, thinking=thinking)
                 yield {"type": "delta", "delta": out["reply"]}
                 yield {"type": "done", **out}
                 return
@@ -1499,6 +1536,7 @@ class ConversationEngine:
             try:
                 result = await self._chat_with_tools(
                     messages, tool_defs, artifacts, tool_events,
+                    model=chosen,
                     initial_result={
                         "content": "".join(parts),
                         "tool_calls": stream_tool_calls,

@@ -78,6 +78,29 @@ def test_brand_mark_is_supernova_not_four_point_sparkle():
     assert "#F7FBFF" in favicon
 
 
+def test_chat_model_and_thinking_resolve_to_supported_models():
+    from nova.config import AgentConfig
+    from nova.core.conversation import ConversationEngine
+
+    class _Cfg:
+        primary_model = "DeepSeek-V4.1-Flash"
+        fallback_model = "GLM-5.3-Flash"
+        reasoning_model = "GLM-5.3-Flash"
+        structured_model = "DeepSeek-V4.1-Flash"
+
+    engine = ConversationEngine.__new__(ConversationEngine)
+    engine.config = _Cfg()
+    assert engine.resolve_chat_model(None, False) == "DeepSeek-V4.1-Flash"
+    assert engine.resolve_chat_model("GLM-5.3-Flash", False) == "GLM-5.3-Flash"
+    assert engine.resolve_chat_model("DeepSeek-V4.1-Flash", True) == "GLM-5.3-Flash"
+    try:
+        engine.resolve_chat_model("not-a-nova-model", False)
+        raise AssertionError("unknown model should be rejected")
+    except ValueError:
+        pass
+    assert AgentConfig().reasoning_model == "GLM-5.3-Flash"
+
+
 def test_sidebar_is_conversation_history_not_section_catalog():
     sidebar = HTML.split('id="sidebar"', 1)[1].split('id="scrim"', 1)[0]
     assert 'id="new-chat-btn"' in sidebar
