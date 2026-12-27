@@ -182,21 +182,28 @@ class SecretStore:
                 if age > 5.0 and first_stat is not None:
                     stale = lock_path.with_name(
                         lock_path.name + f".stale-{os.getpid()}")
+                    # Identity beyond inode/device: filesystems (ext4/
+                    # tmpfs on CI runners) routinely REUSE the inode of
+                    # a just-unlinked lock for the competitor's fresh
+                    # lock, so inode equality does not prove sameness.
+                    # mtime/size distinguish a fresh replacement.
+                    def _identity(st):
+                        return (st.st_ino, st.st_dev, st.st_mtime_ns,
+                                st.st_size)
                     try:
                         # Re-stat immediately before renaming and require
-                        # the same inode/device (and still stale): the
-                        # lock we aged may have been released and replaced
-                        # by a competitor's fresh lock since the first stat.
+                        # the same identity (and still stale): the lock
+                        # we aged may have been released and replaced by
+                        # a competitor's fresh lock since the first stat.
                         current = lock_path.stat()
-                        if (current.st_ino, current.st_dev) != \
-                                (first_stat.st_ino, first_stat.st_dev) \
+                        if _identity(current) != _identity(first_stat) \
                                 or time.time() - current.st_mtime <= 5.0:
                             pass  # not the stale lock we inspected; wait
                         else:
                             os.rename(lock_path, stale)
                             moved = stale.stat()
-                            if (moved.st_ino, moved.st_dev) != \
-                                    (first_stat.st_ino, first_stat.st_dev):
+                            if _identity(moved) != _identity(first_stat) \
+                                    or time.time() - moved.st_mtime <= 5.0:
                                 # Raced despite the recheck: we moved a
                                 # fresh lock. Restore it if the path is
                                 # free; never delete someone else's lock.
