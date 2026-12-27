@@ -65,6 +65,19 @@ if (lfEvents[0].delta !== "Hi" || lfEvents[1].reply !== "Hi") process.exit(4);
     assert proc.returncode == 0, proc.stderr or proc.stdout
 
 
+def test_brand_mark_is_supernova_not_four_point_sparkle():
+    assert "M12 2.5 14.6 9.4 21.5 12" not in HTML
+    assert "M12 2 L14.5 9.5 L22 12" not in HTML
+    assert "function supernovaMark" in HTML
+    assert 'data-nova-mark="24"' in HTML
+    assert 'href="/favicon.svg"' in HTML
+    favicon = (Path(dashboard_module.__file__).parent
+               / "static" / "favicon.svg").read_text(encoding="utf-8")
+    assert "stroke-linecap" in favicon
+    assert "#6EA8FE" in favicon
+    assert "#F7FBFF" in favicon
+
+
 def test_sidebar_is_conversation_history_not_section_catalog():
     sidebar = HTML.split('id="sidebar"', 1)[1].split('id="scrim"', 1)[0]
     assert 'id="new-chat-btn"' in sidebar

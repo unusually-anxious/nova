@@ -1198,6 +1198,12 @@ def create_app() -> FastAPI:
     async def index():
         return FileResponse(static_dir / "index.html")
 
+    @app.get("/favicon.svg")
+    @app.get("/favicon.ico")
+    async def favicon():
+        return FileResponse(static_dir / "favicon.svg",
+                            media_type="image/svg+xml")
+
     @app.get("/api/health")
     async def health(request: Request):
         # Must not leak state to unauthenticated callers (Low); detail
