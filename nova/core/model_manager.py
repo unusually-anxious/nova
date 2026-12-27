@@ -765,13 +765,15 @@ class ModelManager:
             # Some providers reject stream_options with HTTP 400: retry
             # the same model exactly once without it before giving up /
             # falling back. Each attempt reserves and settles separately.
-            for include_stream_options in (True, False):
+            variants = ((True, True), (False, True), (False, False)) \
+                if tools else ((True, False), (False, False))
+            for include_stream_options, send_tools in variants:
                 yielded = False
                 inner = self._stream_once(
                     candidate, messages, max_tokens=max_tokens,
                     temperature=temperature,
                     include_stream_options=include_stream_options,
-                    tools=tools)
+                    tools=tools if send_tools else None)
                 try:
                     async for chunk in inner:
                         yielded = True
@@ -784,6 +786,14 @@ class ModelManager:
                     logger.warning(
                         "stream model %s rejected stream_options (400); "
                         "retrying once without it", candidate)
+                    continue
+                except _ToolsRejected as exc:
+                    last_error = exc
+                    if yielded:
+                        raise ModelError(str(exc)) from exc
+                    logger.warning(
+                        "stream model %s rejected tools (400); "
+                        "retrying once without tools", candidate)
                     continue
                 except (BudgetExceeded, MissingCredential,
                         InvalidModelRequest):
@@ -848,6 +858,9 @@ class ModelManager:
                     if resp.status_code == 400 and include_stream_options:
                         raise _StreamOptionsRejected(
                             f"model {model} HTTP 400 with stream_options")
+                    if resp.status_code == 400 and tools:
+                        raise _ToolsRejected(
+                            f"model {model} HTTP 400 with tools")
                     if 400 <= resp.status_code < 500 and resp.status_code != 408:
                         raise _NonRetryable(
                             f"model {model} HTTP {resp.status_code} (not retryable)")
@@ -995,6 +1008,10 @@ class _NonRetryable(Exception):
 
 class _StreamOptionsRejected(Exception):
     """HTTP 400 on a streaming request that sent stream_options."""
+
+
+class _ToolsRejected(Exception):
+    """HTTP 400 on a streaming request that sent tools."""
 
 
 def _merge_stream_tool_calls(tool_acc: dict[int, dict], deltas: list,
