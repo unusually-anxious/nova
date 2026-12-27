@@ -821,10 +821,40 @@ class ToolRegistry:
                 raise OperationCancelled("emergency stop before execution",
                                          effect_may_have_occurred=False)
             timeout = self._timeout_for(spec)
+            # Shield the handler task: asyncio.wait_for cancellation
+            # semantics differ across Python versions (pre-3.12 wait_for
+            # discards a result the handler returns after catching
+            # CancelledError, and can hang awaiting it — CI 3.11 marked
+            # a completed op 'interrupted', 3.10 hung). With a shield we
+            # decide deterministically: emergency-stop cancellation
+            # wakes the handler, then we give it a bounded grace to
+            # report its truthful outcome (done vs cancelled).
+            handler_task = asyncio.ensure_future(
+                self._run(spec, args, token))
             try:
-                result = await asyncio.wait_for(
-                    self._run(spec, args, token), timeout=timeout)
+                try:
+                    result = await asyncio.wait_for(
+                        asyncio.shield(handler_task), timeout=timeout)
+                except asyncio.CancelledError:
+                    handler_task.cancel()
+                    if not token.is_cancelled():
+                        handler_task.add_done_callback(
+                            lambda t: None if t.cancelled()
+                            else t.exception())
+                        raise  # caller cancelled; propagate as before
+                    try:
+                        result = await asyncio.wait_for(
+                            asyncio.shield(handler_task), timeout=5.0)
+                    except (asyncio.CancelledError,
+                            asyncio.TimeoutError, TimeoutError):
+                        # Handler truly cancelled, or ignored the
+                        # cancellation past the grace bound: abandoned,
+                        # effect may have occurred -> interrupted below.
+                        raise asyncio.CancelledError from None
             except (asyncio.TimeoutError, TimeoutError) as exc:
+                handler_task.cancel()
+                handler_task.add_done_callback(
+                    lambda t: None if t.cancelled() else t.exception())
                 token.cancel("tool execution timeout")
                 abandoned = token.handler_started and not token.handler_finished
                 return await self._finish_interrupted(
