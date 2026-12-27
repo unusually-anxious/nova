@@ -146,6 +146,50 @@ class TestCredentials:
             store.ensure_dashboard_token()
         assert lock.read_text() == "fresh-lock"
 
+    def test_stale_lock_inode_reuse_fresh_lock_restored(
+            self, tmp_path, monkeypatch):
+        """CI regression: runner filesystems reuse the unlinked stale
+        lock's inode for the competitor's fresh lock, so inode equality
+        alone misidentified the fresh lock as stale and deleted it
+        (FileNotFoundError at lock.read_text() on all CI versions).
+        Simulate reuse by forcing the moved file's stat inode/device
+        to the stale lock's while keeping its fresh mtime/size."""
+        store = SecretStore(tmp_path / "config" / "secrets.json")
+        store.secrets_path.parent.mkdir(parents=True)
+        lock = store.secrets_path.with_name("secrets.json.lock")
+        lock.write_text("stale")
+        old = time.time() - 60
+        os.utime(lock, (old, old))
+        stale_stat = lock.stat()
+        real_rename = os.rename
+        real_stat = Path.stat
+        raced = {"done": False}
+
+        def racing_rename(src, dst):
+            if not raced["done"]:
+                raced["done"] = True
+                Path(src).unlink()
+                Path(src).write_text("fresh-lock")
+                store.secrets_path.write_text(json.dumps(
+                    {"dashboard_token_hash": "ab" * 32,
+                     "dashboard_token_salt": "00" * 16}))
+            return real_rename(src, dst)
+
+        def reuse_stat(self, *args, **kwargs):
+            result = real_stat(self, *args, **kwargs)
+            if ".stale-" in self.name:
+                return SimpleNamespace(
+                    st_ino=stale_stat.st_ino, st_dev=stale_stat.st_dev,
+                    st_mtime=result.st_mtime,
+                    st_mtime_ns=result.st_mtime_ns, st_size=result.st_size)
+            return result
+
+        monkeypatch.setattr(os, "rename", racing_rename)
+        monkeypatch.setattr(Path, "stat", reuse_stat)
+        with pytest.raises(RuntimeError, match="already exists"):
+            store.ensure_dashboard_token()
+        assert lock.read_text() == "fresh-lock"
+
 
 # -- 2 memory --------------------------------------------------------------------
 
