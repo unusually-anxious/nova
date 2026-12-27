@@ -935,7 +935,7 @@
         <button id="contradictions-refresh">Refresh</button>
       </div>
       <div class="card">
-        <h3>Waiting for review</h3>
+        <h3>Pending review</h3>
         <p class="muted">These memories are held until you decide. Approving saves them; rejecting discards them. Both ask you to confirm.</p>
         <div id="pending-review-list"></div>
         <button id="pending-review-refresh">Refresh</button>
@@ -1353,7 +1353,7 @@ async function withLoading(btn, fn) {
     btn.classList.remove("is-loading"); btn.removeAttribute("aria-busy"); } }
 }
 
-/* Supernova brand mark: white-blue core, uneven rays, tip dots, loose sparks. */
+/* Supernova brand mark: tapered near-black rays, tip dots, loose sparks, white center. */
 function supernovaMark(size) {
   const ns = "http://www.w3.org/2000/svg";
   const svg = document.createElementNS(ns, "svg");
@@ -1361,27 +1361,29 @@ function supernovaMark(size) {
   svg.setAttribute("width", String(size || 24));
   svg.setAttribute("height", String(size || 24));
   svg.setAttribute("viewBox", "0 0 32 32");
+  svg.setAttribute("shape-rendering", "geometricPrecision");
   svg.setAttribute("aria-hidden", "true");
   svg.setAttribute("focusable", "false");
-  const rays = [
-    [16, 3.1], [25.9, 7.2], [28.7, 16.6], [23.6, 27.3],
-    [12.1, 28.9], [4.1, 23.8], [3.3, 12.4], [8.4, 5.2],
-    [21.4, 4.6], [27.6, 21.8],
-  ];
-  rays.forEach(([x, y], i) => {
-    const line = document.createElementNS(ns, "line");
-    line.setAttribute("x1", "16");
-    line.setAttribute("y1", "16");
-    line.setAttribute("x2", String(x));
-    line.setAttribute("y2", String(y));
-    line.setAttribute("stroke", i % 2 ? "#3A4250" : "#2C333D");
-    line.setAttribute("stroke-width", i < 8 ? "1.45" : "1.15");
-    line.setAttribute("stroke-linecap", "round");
-    svg.appendChild(line);
+  [
+    "17.02,12.80 16.09,3.10 15.91,3.10 14.97,12.80",
+    "19.07,14.64 25.96,7.27 25.84,7.13 17.71,13.11",
+    "19.15,17.17 28.70,16.69 28.70,16.51 19.24,15.13",
+    "16.94,19.23 23.53,27.35 23.67,27.25 18.64,18.08",
+    "14.09,18.77 12.01,28.87 12.19,28.93 16.06,19.36",
+    "12.76,16.90 4.05,23.72 4.15,23.88 13.89,18.61",
+    "13.20,14.14 3.32,12.31 3.28,12.49 12.64,16.11",
+    "15.00,12.79 8.47,5.15 8.33,5.25 13.32,13.97",
+    "18.07,13.44 21.48,4.64 21.32,4.56 16.67,12.78",
+    "18.52,18.12 27.56,21.88 27.64,21.72 19.21,16.74",
+  ].forEach((points) => {
+    const ray = document.createElementNS(ns, "polygon");
+    ray.setAttribute("points", points);
+    ray.setAttribute("fill", "#1A1F26");
+    svg.appendChild(ray);
   });
-  [[16, 3.1, 1.2, "#1C2128"], [25.9, 7.2, 1.05, "#3A4250"],
-   [23.6, 27.3, 1.15, "#1C2128"], [4.1, 23.8, 1.05, "#3A4250"],
-   [3.3, 12.4, 1.0, "#1C2128"], [8.4, 5.2, 0.95, "#3A4250"]
+  [[16, 3.1, 1.02, "#1A1F26"], [25.9, 7.2, 0.89, "#1A1F26"],
+   [23.6, 27.3, 0.98, "#1A1F26"], [4.1, 23.8, 0.89, "#1A1F26"],
+   [3.3, 12.4, 0.85, "#1A1F26"], [8.4, 5.2, 0.81, "#1A1F26"]
   ].forEach(([cx, cy, r, fill]) => {
     const dot = document.createElementNS(ns, "circle");
     dot.setAttribute("cx", String(cx));
@@ -1390,8 +1392,8 @@ function supernovaMark(size) {
     dot.setAttribute("fill", fill);
     svg.appendChild(dot);
   });
-  [[6.1, 4.2, 0.72, "#4B5563"], [28.5, 5.1, 0.66, "#1C2128"],
-   [28.9, 27.7, 0.72, "#4B5563"], [5.3, 28.3, 0.6, "#3A4250"]
+  [[6.1, 4.2, 0.72, "#2C333D"], [28.5, 5.1, 0.66, "#2C333D"],
+   [28.9, 27.7, 0.72, "#2C333D"], [5.3, 28.3, 0.60, "#2C333D"]
   ].forEach(([cx, cy, r, fill]) => {
     const spark = document.createElementNS(ns, "circle");
     spark.setAttribute("cx", String(cx));
@@ -1403,13 +1405,13 @@ function supernovaMark(size) {
   const halo = document.createElementNS(ns, "circle");
   halo.setAttribute("cx", "16");
   halo.setAttribute("cy", "16");
-  halo.setAttribute("r", "4.35");
-  halo.setAttribute("fill", "#2F343A");
+  halo.setAttribute("r", "4.15");
+  halo.setAttribute("fill", "#1A1F26");
   svg.appendChild(halo);
   const core = document.createElementNS(ns, "circle");
   core.setAttribute("cx", "16");
   core.setAttribute("cy", "16");
-  core.setAttribute("r", "2.35");
+  core.setAttribute("r", "2.15");
   core.setAttribute("fill", "#FFFFFF");
   svg.appendChild(core);
   return svg;

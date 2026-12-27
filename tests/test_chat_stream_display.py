@@ -73,10 +73,14 @@ def test_brand_mark_is_supernova_not_four_point_sparkle():
     assert 'href="/favicon.svg"' in HTML
     favicon = (Path(dashboard_module.__file__).parent
                / "static" / "favicon.svg").read_text(encoding="utf-8")
-    assert "stroke-linecap" in favicon
-    assert "#2C333D" in favicon
+    assert "<polygon " in favicon
+    assert "#1A1F26" in favicon
     assert "#FFFFFF" in favicon
+    assert "stroke-linecap" not in favicon
     assert "#6EA8FE" not in favicon
+    assert '"#1A1F26"' in HTML
+    assert "17.02,12.80 16.09,3.10" in HTML
+    assert 'setAttribute("stroke-linecap", "round")' not in HTML.split("function supernovaMark", 1)[1].split("function hydrateNovaMarks", 1)[0]
 
 
 def test_chat_model_and_thinking_resolve_to_supported_models():
