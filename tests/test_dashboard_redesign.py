@@ -59,10 +59,12 @@ LEGACY_IDS = {
 
 class TestDesignSystem:
     def test_palette_and_tokens(self):
-        for token in ("#090D16", "#111827", "#151C2C", "#1C2638",
-                      "#6EA8FE", "#F1F5F9", "#94A3B8", "#263247",
-                      "#34D399"):
+        for token in ("#F4F5F7", "#ECEEF1", "#FFFFFF", "#E6E8EC",
+                      "#2F343A", "#1C2128", "#4B5563", "#D5D9E0",
+                      "#0F7A4A"):
             assert token in HTML, token
+        assert "#090D16" not in HTML
+        assert "radial-gradient" not in HTML
 
     def test_no_oversized_blue_bubbles(self):
         assert ".bubble.user" not in HTML

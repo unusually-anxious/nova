@@ -256,6 +256,27 @@ class ConversationEngine:
             logger.exception("goal mention lookup failed")
         return out[:20]
 
+    def _format_status_reply(self, usage: dict) -> str:
+        """Human-readable /status text. Never dump the raw usage mapping."""
+        lines = [
+            f"Model: {self.config.primary_model}.",
+            f"Fallback: {self.config.fallback_model}.",
+            "Emergency stop: "
+            + ("on." if self._emergency_active() else "off."),
+        ]
+        if not isinstance(usage, dict) or not usage:
+            lines.append("Usage today: unavailable.")
+            return "\n".join(lines)
+        calls = usage.get("successful_requests", usage.get("calls_today", 0))
+        call_limit = (usage.get("daily_successful_model_calls")
+                      or usage.get("daily_budget") or "unlimited")
+        tokens = usage.get("total_tokens", 0)
+        token_limit = usage.get("daily_token_budget") or "unlimited"
+        lines.append(
+            f"Today: {calls} of {call_limit} model calls, "
+            f"{tokens} of {token_limit} tokens.")
+        return "\n".join(lines)
+
     async def _slash_command(self, cmd: str, arg: str, cid: str,
                              incognito: bool) -> dict:
         """Deterministic local commands: no model spend, offline-safe."""
@@ -269,11 +290,7 @@ class ConversationEngine:
                     usage = fn()
                 except Exception:  # noqa: BLE001
                     logger.exception("usage summary unavailable for /status")
-            reply = (f"Model: {self.config.primary_model} "
-                     f"(fallback {self.config.fallback_model}). "
-                     f"Emergency stop: "
-                     f"{'ON' if self._emergency_active() else 'off'}. "
-                     f"Usage today: {usage or 'unavailable'}.")
+            reply = self._format_status_reply(usage)
         elif cmd == "stop":
             self.db.set_setting("emergency_stop", "1")
             reply = ("Emergency stop engaged locally. Model spend and "

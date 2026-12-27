@@ -142,17 +142,24 @@ class SecretStore:
 
     # -- API key ------------------------------------------------------------
 
+    def _configured_api_key(self) -> str:
+        env = str(os.environ.get("NOVA_API_KEY") or "").strip()
+        if env:
+            return env
+        stored = self._read().get("api_key")
+        return str(stored).strip() if stored else ""
+
     def has_api_key(self) -> bool:
-        return bool(os.environ.get("NOVA_API_KEY")) or bool(self._read().get("api_key"))
+        return bool(self._configured_api_key())
 
     def get_api_key(self) -> str:
-        key = os.environ.get("NOVA_API_KEY") or self._read().get("api_key")
+        key = self._configured_api_key()
         if not key:
             raise MissingCredential(
                 "No AMD API key configured. Set NOVA_API_KEY or put "
                 '{"api_key": "..."} in config/secrets.json.'
             )
-        return str(key)
+        return key
 
     # -- dashboard token ----------------------------------------------------
 
