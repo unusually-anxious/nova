@@ -1528,7 +1528,13 @@ class ConversationEngine:
                          "returned an empty response. Your message is saved; "
                          "please try again.")
             stream_model = result.get("model") or stream_model
-            stream_usage = result.get("usage") or stream_usage
+            _ru = result.get("usage") or {}
+            stream_usage = {
+                k: (stream_usage.get(k, 0) if isinstance(
+                    stream_usage.get(k), (int, float)) else 0)
+                + (_ru.get(k, 0) if isinstance(
+                    _ru.get(k), (int, float)) else 0)
+                for k in set(stream_usage) | set(_ru)} or stream_usage
             telemetry = self._telemetry(
                 {"model": stream_model or self.config.primary_model,
                  "usage": stream_usage}, _started)

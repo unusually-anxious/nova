@@ -109,7 +109,7 @@ def _read_zip_entry_bounded(archive: zipfile.ZipFile, info: zipfile.ZipInfo,
     Read in chunks, count actual bytes, and refuse anything past the
     remaining uncompressed budget or a suspicious compression ratio.
     """
-    if remaining <= 0:
+    if remaining < 0 or (remaining == 0 and info.file_size > 0):
         raise FileError("archive uncompressed size exceeds limit "
                         f"({MAX_ZIP_UNCOMPRESSED} bytes)")
     chunks: list[bytes] = []
