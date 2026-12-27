@@ -15,11 +15,11 @@ HTML = (Path(dashboard_module.__file__).parent
         / "static" / "index.html").read_text(encoding="utf-8")
 
 PALETTE = {
-    "bg": "#090D16", "sidebar": "#111827", "surface": "#151C2C",
-    "elevated": "#1C2638", "accent": "#6EA8FE", "accent_ink": "#0A1428",
-    "text": "#F1F5F9", "dim": "#94A3B8", "line": "#263247",
-    "line_strong": "#526C96", "ok": "#34D399", "warn": "#FBBF24",
-    "bad": "#F87171", "hover": "#22304A",
+    "bg": "#F4F5F7", "sidebar": "#ECEEF1", "surface": "#FFFFFF",
+    "elevated": "#E6E8EC", "accent": "#2F343A", "accent_ink": "#FFFFFF",
+    "text": "#1C2128", "dim": "#4B5563", "line": "#D5D9E0",
+    "line_strong": "#6B7280", "ok": "#0F7A4A", "warn": "#8A5A00",
+    "bad": "#B42318", "hover": "#DDE1E6",
 }
 
 
@@ -54,7 +54,7 @@ class TestContrastAA:
         # WCAG 1.4.11: 3:1 for UI component boundaries.
         assert _ratio("line_strong", "bg") >= 3.0
         assert _ratio("line_strong", "surface") >= 3.0
-        assert "--line-strong: #526C96" in HTML
+        assert "--line-strong: #6B7280" in HTML
         assert "border: 1px solid var(--line-strong)" in HTML
 
 

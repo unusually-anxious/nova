@@ -28,6 +28,13 @@ def test_api_key_from_file(secrets_file):
     assert store.get_api_key() == "file-key-456"
 
 
+def test_blank_api_key_is_not_configured(secrets_file, monkeypatch):
+    monkeypatch.setenv("NOVA_API_KEY", "   ")
+    secrets_file.write_text('{"api_key": "  "}')
+    store = SecretStore(secrets_file)
+    assert not store.has_api_key()
+
+
 def test_env_takes_precedence(secrets_file, monkeypatch):
     secrets_file.write_text('{"api_key": "file-key"}')
     monkeypatch.setenv("NOVA_API_KEY", "env-key")
