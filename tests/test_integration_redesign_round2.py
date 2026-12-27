@@ -42,11 +42,17 @@ def test_redesign_and_round2_ids_coexist():
 
 def test_attachment_button_in_composer_controls_row():
     controls = HTML.split('class="composer-controls"', 1)[1]
-    controls = controls.split("</div>", 1)[0]
+    controls = controls.split('id="attach-row"', 1)[0]
     assert 'for="attach-input"' in controls
     assert 'id="mic-btn"' in controls
     assert 'id="send-btn"' in controls
-    assert 'id="voice-autosend"' in controls
+    assert 'id="voice-autosend"' in HTML
+    # Attach sits left of the field; mic and send sit on the right.
+    assert controls.index('for="attach-input"') < controls.index('id="chat-input"')
+    assert controls.index('id="chat-input"') < controls.index('id="mic-btn"')
+    assert controls.index('id="mic-btn"') < controls.index('id="send-btn"')
+    assert 'id="incognito-toggle"' not in controls
+    assert "Speak replies" not in controls
 
 
 def test_context_actions_in_overflow_menu():

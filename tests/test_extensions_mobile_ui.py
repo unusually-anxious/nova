@@ -238,7 +238,8 @@ class TestMobileUi:
 
 
     def test_desktop_layout_preserved_breakpoint_only(self):
-        # Kai approved desktop screenshot: adaptations are mobile-only.
+        # Breakpoints remain; conversation-first layout applies on desktop too.
         assert "@media (min-width: 861px)" in HTML
-        assert "Desktop layout preserved exactly" in HTML
         assert "@media (max-width: 860px)" in HTML
+        assert 'id="new-chat-btn"' in HTML
+        assert 'id="conv-history"' in HTML
