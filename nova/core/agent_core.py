@@ -113,6 +113,7 @@ class AgentCore:
         self.autonomy = DeliberationEngine(self.db, self.config, self.tools,
                                            self.model)
         self.conversation.goal_proposer = self.autonomy.propose_goal
+        self.conversation.emergency_stop = self.emergency_stop
         self.scheduler = Scheduler(self.db)
         self.curiosity = CuriosityEngine(self.db, self.config, self.memory,
                                          self.model)
@@ -358,6 +359,8 @@ class AgentCore:
         status = propagate_emergency_stop(self.tools)
         summary = dict(status.get("registry_summary") or {})
         summary["compute_propagation"] = status
+        # Match the dashboard stop: no session survives an emergency.
+        self.db.execute("UPDATE sessions SET revoked = 1 WHERE revoked = 0")
         return summary
 
     async def shutdown(self) -> None:

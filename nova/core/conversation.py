@@ -119,6 +119,9 @@ class ConversationEngine:
         # may create a goal *proposal* on explicit execution intent;
         # approval (step-up) still gates execution. None = disabled.
         self.goal_proposer = None
+        # Wired by AgentCore to AgentCore.emergency_stop so /stop cancels
+        # in-flight operations the same way the dashboard stop does.
+        self.emergency_stop = None
         # Wired by AgentCore after the ToolRegistry + FileManager exist.
         # Chat passes real tool definitions to the model and executes
         # tool calls through the registry boundary (risk/approval
@@ -275,10 +278,20 @@ class ConversationEngine:
                      f"{'ON' if self._emergency_active() else 'off'}. "
                      f"Usage today: {usage or 'unavailable'}.")
         elif cmd == "stop":
-            self.db.set_setting("emergency_stop", "1")
-            reply = ("Emergency stop engaged locally. Model spend and "
-                     "tool execution are blocked until cleared with "
-                     "step-up in Settings/Security.")
+            if callable(self.emergency_stop):
+                self.emergency_stop()
+            elif self.tool_registry is not None:
+                from nova.compute.tools_integration import (
+                    propagate_emergency_stop)
+                propagate_emergency_stop(self.tool_registry)
+                self.db.execute(
+                    "UPDATE sessions SET revoked = 1 WHERE revoked = 0")
+            else:
+                self.db.set_setting("emergency_stop", "1")
+            reply = ("Emergency stop engaged locally. Running work was "
+                     "cancelled, and model spend plus tool execution stay "
+                     "blocked until the stop is cleared with step-up in "
+                     "Settings/Security.")
         elif cmd == "remember":
             if not arg:
                 reply = "Usage: /remember <fact to store>"
@@ -562,7 +575,10 @@ class ConversationEngine:
         if self.goal_proposer is not None and not incognito:
             from nova.core.intent import detect_execution_intent
             intent = detect_execution_intent(text)
-            if intent:
+            # Chat tools already ran this turn: filing a goal would
+            # repeat the same work after approval. Prefer not filing.
+            chat_already_acted = bool(tool_events)
+            if intent and not chat_already_acted:
                 try:
                     goal_proposal = self.goal_proposer(
                         intent["title"],
@@ -576,9 +592,9 @@ class ConversationEngine:
                         "\n\nI've created a goal proposal for this "
                         f"({goal_proposal['title']!r}). It will not run "
                         "until you approve it in Goals (step-up "
-                        "confirmation); after approval it enters the "
-                        "autonomy loop, and sensitive steps still "
-                        "require their own approval.")
+                        "confirmation); after approval it is planned and "
+                        "enters the autonomy loop, and sensitive steps "
+                        "still require their own approval.")
         telemetry = self._telemetry(result, started)
         memory_pills = [{"id": m.get("id"), "content": str(
             m.get("content") or "")[:300], "origin": m.get("origin"),

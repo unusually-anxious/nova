@@ -812,7 +812,7 @@
     </section>
 
     <section id="tab-goals" class="hidden page" aria-label="Goals">
-      <h2>Goals</h2><p class="lede">Propose goals, approve them, and let NOVA plan the work.</p>
+      <h2>Goals</h2><p class="lede">Propose goals and approve them. Approval plans the work so it can enter the autonomy loop.</p>
       <div class="card">
         <h3>New goal proposal</h3>
         <div class="row"><input id="goal-title" aria-label="Goal title" placeholder="title"></div>
@@ -1042,10 +1042,11 @@
             <option value="1">1 — Assisted</option>
             <option value="2">2 — Supervised</option>
             <option value="3">3 — Autonomous</option>
-            <option value="4">4 — Experimental</option>
+            <option value="4">4 — Autonomous (same gates as 3)</option>
           </select>
           <button class="primary" id="autonomy-apply-btn">Apply</button>
         </div>
+        <p class="muted">Levels 3 and 4 use the same tool gates. Sensitive tools always need approval. Level 4 does not grant extra permissions.</p>
       </div>
       <div class="card">
         <h3>Custom instructions</h3>
@@ -1869,7 +1870,7 @@ async function loadGoals() {
   rows.forEach((g) => {
     const d = item();
     d.append(el("b", "", g.title),
-             tag(g.status, g.status === "active" ? "ok" : ""),
+             tag(g.status, g.status === "active" || g.status === "planned" || g.status === "done" ? "ok" : ""),
              el("div", "muted", g.description || ""));
     if (g.status === "proposed") {
       d.append(
@@ -1879,6 +1880,19 @@ async function loadGoals() {
     if (g.status === "active") {
       d.appendChild(button("Plan with model", () => planGoal(g.id)));
     }
+    if (g.status === "planned" || g.status === "active") {
+      d.appendChild(button("Replan", () => replanGoal(g.id)));
+    }
+    (g.tasks || []).forEach((t) => {
+      const row = el("div", "muted",
+        (t.status || "?") + " · " + (t.description || t.id) +
+        (t.tool_name ? " · " + t.tool_name : "") +
+        (t.result ? " · " + String(t.result).slice(0, 160) : ""));
+      d.appendChild(row);
+      if (t.status === "need_user_input" && t.tool_name) {
+        d.appendChild(button("Retry task", () => retryTask(t.id)));
+      }
+    });
     root.appendChild(d);
   });
 }
@@ -1901,6 +1915,20 @@ async function planGoal(id) {
   try {
     const out = await sensitiveApi("/api/goals/" + encodeURIComponent(id) + "/plan", "POST");
     toast(out.tasks.length + " tasks planned");
+    loadGoals();
+  } catch (e) { reportError(e); }
+}
+async function replanGoal(id) {
+  try {
+    const out = await sensitiveApi("/api/goals/" + encodeURIComponent(id) + "/replan", "POST");
+    toast(out.tasks.length + " tasks replanned");
+    loadGoals();
+  } catch (e) { reportError(e); }
+}
+async function retryTask(id) {
+  try {
+    await sensitiveApi("/api/tasks/" + encodeURIComponent(id) + "/retry", "POST");
+    toast("Task queued to retry");
     loadGoals();
   } catch (e) { reportError(e); }
 }
@@ -3541,7 +3569,7 @@ async function loadOverview(force) {
   }).catch(() => emptyNote(convBody, "Conversations unavailable."));
 
   api("/api/goals").then((goals) => {
-    const active = (goals || []).filter((g) => g.status === "active");
+    const active = (goals || []).filter((g) => g.status === "active" || g.status === "planned");
     if (!active.length) {
       statLine(goalsBody, "0", (goals || []).length
         ? "No active goals (" + goals.length + " total)" : "No goals yet");
