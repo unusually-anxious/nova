@@ -45,7 +45,8 @@ def _same_lock_file(first_stat, first_content, other_stat, other_content) -> boo
     return (
         (other_stat.st_ino, other_stat.st_dev)
         == (first_stat.st_ino, first_stat.st_dev)
-        and other_stat.st_mtime == first_stat.st_mtime
+        and other_stat.st_mtime_ns == first_stat.st_mtime_ns
+        and other_stat.st_size == first_stat.st_size
         and other_content == first_content
     )
 

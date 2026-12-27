@@ -87,6 +87,34 @@ async def test_completed_after_cancel_flag_persisted_and_duplicate(reg):
     assert dup["result"] == {"sent": True}
 
 
+async def test_completed_after_cancel_deterministic_repeated(reg):
+    """CI regression (3.11 interrupted!=done, 3.10 hang): pre-3.12
+    wait_for discarded/hung on a handler result returned after
+    catching CancelledError. The shield+grace path must resolve
+    'done' deterministically, every time, without hanging."""
+    registry, db, _ = reg
+    for i in range(5):
+        started = asyncio.Event()
+
+        async def stubborn(cancellation_token=None, _started=started):
+            cancellation_token.mark_effect_started()
+            _started.set()
+            try:
+                await asyncio.sleep(10)
+            except asyncio.CancelledError:
+                return {"sent": True}
+
+        _add_tool(registry, f"stubborn{i}", stubborn)
+        task = asyncio.create_task(registry.execute(
+            "user", f"stubborn{i}", {}, intent_id=f"s{i}"))
+        await asyncio.wait_for(started.wait(), timeout=5)
+        registry.emergency_stop()
+        result = await asyncio.wait_for(task, timeout=5)
+        assert result["state"] == "done"
+        assert result["completed_after_cancel_request"] is True
+        registry.clear_emergency_stop()
+
+
 @pytest.mark.parametrize("payload", [
     {"_nova_lease": {"kind": "execution", "owner": "x",
                      "expires_at": 9999999999, "previous_outcome": "evil"}},

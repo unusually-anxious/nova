@@ -147,7 +147,7 @@ def test_uvicorn_chat_stream_completes(tmp_path, monkeypatch):
         stub = SlowStreamModel()
         core.conversation.model.stream_chat = stub.stream_chat
         core.conversation.model.chat = stub.chat
-        with httpx.Client(timeout=10.0) as client:
+        with httpx.Client(timeout=10.0, trust_env=False) as client:
             health = client.get(f"http://127.0.0.1:{port}/api/health")
             assert health.status_code == 200
             with client.stream(
