@@ -11,9 +11,14 @@ from __future__ import annotations
 
 import datetime as dt
 import re
+import socket
+import threading
+import time
 from pathlib import Path
 
+import httpx
 import pytest
+import uvicorn
 from fastapi.testclient import TestClient
 
 import nova.dashboard as dashboard_module
@@ -59,6 +64,12 @@ def _stepup(client, method: str, resource: str, params=None,
 
 def _core():
     return dashboard_module._STATE.core
+
+
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
 
 
 class TestCookieOnlyLogin:
@@ -561,18 +572,48 @@ class TestFrontendStatic:
         assert 'id="stepup-token" type="password"' in html
         assert "textContent" in html
 
-    def test_sse_connected_event_and_auth(self, client):
-        assert client.get("/api/events").status_code == 401
-        _login(client)
-        with client.stream("GET", "/api/events") as resp:
-            assert resp.status_code == 200
-            lines = []
-            for line in resp.iter_lines():
-                if line:
-                    lines.append(line)
-                if any("connected" in item for item in lines):
-                    break
-            assert any("connected" in item for item in lines)
+    def test_sse_connected_event_and_auth(self, tmp_ws, seeded_secrets, monkeypatch):
+        # Python 3.10 resolves Starlette 1.7, whose TestClient waits for the
+        # full ASGI body. /api/events stays open, so client.stream() hangs.
+        # A real Uvicorn server streams incrementally and keeps the
+        # unbuffered SSE path under test. NOVA_REQUIRE_LOGIN=1 keeps the
+        # unauthenticated 401 check on loopback.
+        monkeypatch.setenv("NOVA_REQUIRE_LOGIN", "1")
+        monkeypatch.setattr(dashboard_module, "_STATE", AgentState())
+        app = create_app()
+        port = _free_port()
+        config = uvicorn.Config(app, host="127.0.0.1", port=port,
+                                log_level="warning")
+        server = uvicorn.Server(config)
+        thread = threading.Thread(target=server.run, daemon=True)
+        thread.start()
+        try:
+            deadline = time.monotonic() + 8
+            while time.monotonic() < deadline and not server.started:
+                time.sleep(0.05)
+            assert server.started
+            while (time.monotonic() < deadline
+                   and dashboard_module._STATE.core is None):
+                time.sleep(0.05)
+            assert dashboard_module._STATE.core is not None
+            base = f"http://127.0.0.1:{port}"
+            with httpx.Client(timeout=10.0, trust_env=False) as http:
+                assert http.get(f"{base}/api/events").status_code == 401
+                login = http.post(f"{base}/api/login",
+                                  json={"token": DASHBOARD_TOKEN})
+                assert login.status_code == 200, login.text
+                with http.stream("GET", f"{base}/api/events") as resp:
+                    assert resp.status_code == 200
+                    lines = []
+                    for line in resp.iter_lines():
+                        if line:
+                            lines.append(line)
+                        if any("connected" in item for item in lines):
+                            break
+                    assert any("connected" in item for item in lines)
+        finally:
+            server.should_exit = True
+            thread.join(timeout=5)
 
 
 class TestStepupExpiryAndOpsDecline:
