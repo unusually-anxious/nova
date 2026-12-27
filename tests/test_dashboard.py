@@ -275,16 +275,16 @@ class TestGoalsAndOps:
                           params={"approved": True})
         approved = client.post(f"/api/goals/{goal['goal_id']}/approve", headers=stepped,
                                json={"approved": True}).json()
-        assert approved["status"] == "active"
+        # Approval plans the goal so it can enter the autonomy loop.
+        assert approved["status"] == "planned"
+        assert len(approved.get("tasks") or []) == 1
+        listed = client.get("/api/goals", headers=headers).json()
+        match = next(g for g in listed if g["id"] == goal["goal_id"])
+        assert match["status"] == "planned"
+        assert match["tasks"] and match["tasks"][0]["status"]
         # Planning spends model budget + creates tasks: step-up required.
         assert client.post(f"/api/goals/{goal['goal_id']}/plan",
                            headers=headers).status_code == 403
-        stepped = _stepup(client, headers, "POST",
-                          f"/api/goals/{goal['goal_id']}/plan")
-        # No API key: planning falls back to a single task.
-        planned = client.post(f"/api/goals/{goal['goal_id']}/plan",
-                              headers=stepped).json()
-        assert len(planned["tasks"]) == 1
 
     def test_goal_proposal_logged_for_user(self, client):
         headers = _login(client)

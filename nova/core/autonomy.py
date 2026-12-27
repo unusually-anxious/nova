@@ -130,12 +130,23 @@ class DeliberationEngine:
                    offset: int = 0) -> list[dict]:
         limit = max(1, min(int(limit), 500)); offset = max(0, int(offset))
         if status:
-            return self.db.query(
+            goals = self.db.query(
                 "SELECT * FROM goals WHERE status = ? ORDER BY priority DESC, "
                 "created_at, rowid LIMIT ? OFFSET ?", (status, limit, offset))
+        else:
+            goals = self.db.query(
+                "SELECT * FROM goals ORDER BY priority DESC, created_at, rowid "
+                "LIMIT ? OFFSET ?", (limit, offset))
+        for goal in goals:
+            goal["tasks"] = self.list_tasks(goal["id"])
+        return goals
+
+    def list_tasks(self, goal_id: str) -> list[dict]:
         return self.db.query(
-            "SELECT * FROM goals ORDER BY priority DESC, created_at, rowid "
-            "LIMIT ? OFFSET ?", (limit, offset))
+            "SELECT id, goal_id, description, tool_name, tool_args_json, "
+            "status, attempts, result, created_at, updated_at FROM tasks "
+            "WHERE goal_id = ? ORDER BY created_at, rowid",
+            (goal_id,))
 
     def approve_goal(self, goal_id: str, approved: bool = True) -> dict:
         status = "active" if approved else "abandoned"
@@ -207,7 +218,91 @@ class DeliberationEngine:
                 created.append(self.add_task(
                     step["description"], step.get("tool_name"),
                     step.get("args") or {}, goal_id=goal_id))
+        for task in created:
+            if task.get("status") == "need_user_input":
+                self._escalate(
+                    {"id": task["task_id"], "goal_id": goal_id,
+                     "description": task["description"]},
+                    task.get("result") or "planned step needs user input")
         return created
+
+    async def plan_unplanned_goals(self) -> list[dict]:
+        """Plan approved goals that still have no tasks.
+
+        Used after approval and at the start of an autonomy cycle so a
+        forgotten Plan click cannot leave consented work idle. Planning
+        still refuses emergency stop and only touches ``active`` goals.
+        """
+        planned = []
+        for goal in self.db.query(
+                "SELECT g.id FROM goals g WHERE g.status = 'active' "
+                "AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.goal_id = g.id) "
+                "ORDER BY g.priority DESC, g.created_at, g.rowid"):
+            try:
+                tasks = await self.plan_goal(goal["id"])
+            except (PermissionError, ValueError) as exc:
+                logger.warning("could not plan goal %s: %s", goal["id"], exc)
+                continue
+            planned.append({"goal_id": goal["id"], "tasks": tasks})
+        return planned
+
+    async def replan_goal(self, goal_id: str) -> list[dict]:
+        """Cancel unfinished tasks and plan the goal again."""
+        if self.db.get_setting("emergency_stop") == "1":
+            raise PermissionError(
+                "emergency stop is active; goal planning (model spend) is "
+                "blocked until it is cleared with step-up authentication")
+        goal = self.db.query_one(
+            "SELECT * FROM goals WHERE id = ? AND status IN ('active','planned')",
+            (goal_id,))
+        if not goal:
+            raise ValueError(f"no active or planned goal {goal_id!r}")
+        busy = self.db.query_one(
+            "SELECT id, status FROM tasks WHERE goal_id = ? "
+            "AND status IN ('running','blocked') LIMIT 1", (goal_id,))
+        if busy:
+            raise ValueError(
+                f"task {busy['id']!r} is {busy['status']}; wait for it to "
+                "finish or decide its approval before replanning, so an "
+                "in-flight operation cannot execute a cancelled step")
+        with self.db.tx():
+            self.db.execute(
+                "UPDATE tasks SET status = 'cancelled', result = ?, updated_at = ? "
+                "WHERE goal_id = ? AND status NOT IN ('done','cancelled')",
+                ("cancelled for replan", _now(), goal_id))
+            self.db.execute(
+                "UPDATE goals SET status = 'active', updated_at = ? WHERE id = ?",
+                (_now(), goal_id))
+            self.db.execute(
+                "UPDATE proposals SET status = 'declined', decided_at = ?, "
+                "decision = 'declined' WHERE type = 'goal' AND status = 'pending' "
+                "AND CASE WHEN json_valid(content) THEN "
+                "json_extract(content, '$.goal_id') END = ?",
+                (_now(), goal_id))
+        return await self.plan_goal(goal_id)
+
+    def retry_task(self, task_id: str) -> dict:
+        """Return a stuck task to pending so the autonomy loop can retry it."""
+        task = self.db.query_one("SELECT * FROM tasks WHERE id = ?", (task_id,))
+        if not task:
+            raise ValueError(f"no task {task_id!r}")
+        if task["status"] not in ("need_user_input", "cancelled"):
+            raise ValueError(
+                f"task {task_id!r} is {task['status']!r}; only stuck tasks "
+                "can be retried")
+        if not task.get("tool_name"):
+            raise ValueError(
+                "unstructured task cannot be retried; replan the goal instead")
+        self.db.execute(
+            "UPDATE tasks SET status = 'pending', attempts = 0, result = ?,"
+            " updated_at = ? WHERE id = ?",
+            ("retried by user", _now(), task_id))
+        if task.get("goal_id"):
+            self.db.execute(
+                "UPDATE goals SET status = 'planned', updated_at = ? "
+                "WHERE id = ? AND status IN ('planned','done','abandoned')",
+                (_now(), task["goal_id"]))
+        return {"task_id": task_id, "status": "pending"}
 
     async def _model_steps(self, title: str, description: str) -> list[dict]:
         tool_catalog = []
@@ -393,6 +488,16 @@ class DeliberationEngine:
             {"task": t, "stage": "scored"} for t in scored]
         return {"queued": queued, "skipped": skipped}
 
+    def _goal_head_ids(self) -> dict[str, str]:
+        """First unfinished task of each goal, in plan order."""
+        heads: dict[str, str] = {}
+        for row in self.db.query(
+                "SELECT id, goal_id FROM tasks WHERE goal_id IS NOT NULL "
+                "AND status NOT IN ('done','cancelled') "
+                "ORDER BY created_at, rowid"):
+            heads.setdefault(row["goal_id"], row["id"])
+        return heads
+
     # -- execution cycle --------------------------------------------------------
 
     @staticmethod
@@ -479,18 +584,145 @@ class DeliberationEngine:
                     (f"approval {op['state']}", _now(), task["id"]))
         return done
 
+    def _mark_goal_progress(self, goal_id: str | None) -> None:
+        """Mark a goal done when every task finished successfully."""
+        if not goal_id:
+            return
+        rows = self.db.query(
+            "SELECT status, result FROM tasks WHERE goal_id = ?", (goal_id,))
+        rows = [r for r in rows if not (
+            r["status"] == "cancelled"
+            and r.get("result") == "cancelled for replan")]
+        if not rows:
+            return
+        statuses = {row["status"] for row in rows}
+        if statuses <= {"done"}:
+            self.db.execute(
+                "UPDATE goals SET status = 'done', updated_at = ? "
+                "WHERE id = ? AND status IN ('active','planned')",
+                (_now(), goal_id))
+        elif statuses <= {"done", "cancelled"} and "cancelled" in statuses \
+                and not (statuses & {"pending", "running", "blocked",
+                                     "need_user_input", "queued", "failed"}):
+            self.db.execute(
+                "UPDATE goals SET status = 'abandoned', updated_at = ? "
+                "WHERE id = ? AND status IN ('active','planned')",
+                (_now(), goal_id))
+
+    def decide_goal_proposal(self, proposal_id: str, accept: bool) -> dict:
+        """Resolve a goal escalation or stale-goal review.
+
+        Accept retries the stuck task (or keeps a stale goal alive).
+        Decline cancels the stuck task (or abandons a stale goal).
+        Trait proposals must not enter this path.
+        """
+        if not isinstance(accept, bool):
+            raise ValueError("accept must be a boolean")
+        row = self.db.query_one(
+            "SELECT * FROM proposals WHERE id = ? AND type = 'goal'",
+            (proposal_id,))
+        if row is None or row["status"] != "pending":
+            raise ValueError(f"no pending goal proposal {proposal_id!r}")
+        try:
+            content = json.loads(row["content"])
+        except (json.JSONDecodeError, TypeError) as exc:
+            raise ValueError(
+                f"goal proposal {proposal_id!r} has corrupt content") from exc
+        if not isinstance(content, dict):
+            raise ValueError(
+                f"goal proposal {proposal_id!r} has corrupt content")
+        status = "accepted" if accept else "declined"
+        task_id = content.get("task_id")
+        goal_id = content.get("goal_id")
+        with self.db.tx():
+            cur = self.db.execute(
+                "UPDATE proposals SET status = ?, decided_at = ?, decision = ? "
+                "WHERE id = ? AND type = 'goal' AND status = 'pending'",
+                (status, _now(), status, proposal_id))
+            if cur.rowcount != 1:
+                raise ValueError(f"no pending goal proposal {proposal_id!r}")
+            if task_id:
+                if accept:
+                    task = self.db.query_one(
+                        "SELECT * FROM tasks WHERE id = ?", (task_id,))
+                    if task and task["status"] in (
+                            "need_user_input", "cancelled"):
+                        if task.get("tool_name"):
+                            self.db.execute(
+                                "UPDATE tasks SET status = 'pending', "
+                                "attempts = 0, result = ?, updated_at = ? "
+                                "WHERE id = ?",
+                                ("escalation accepted; retry queued",
+                                 _now(), task_id))
+                        else:
+                            self.db.execute(
+                                "UPDATE tasks SET result = ?, updated_at = ? "
+                                "WHERE id = ?",
+                                ("escalation accepted; replan the goal to "
+                                 "replace this unstructured step",
+                                 _now(), task_id))
+                else:
+                    self.db.execute(
+                        "UPDATE tasks SET status = 'cancelled', result = ?,"
+                        " updated_at = ? WHERE id = ? AND status IN "
+                        "('need_user_input','blocked','pending')",
+                        ("escalation declined", _now(), task_id))
+            elif goal_id:
+                if accept:
+                    self.db.execute(
+                        "UPDATE goals SET updated_at = ? WHERE id = ? "
+                        "AND status IN ('active','planned')",
+                        (_now(), goal_id))
+                else:
+                    self.db.execute(
+                        "UPDATE goals SET status = 'abandoned', updated_at = ? "
+                        "WHERE id = ? AND status IN ('active','planned')",
+                        (_now(), goal_id))
+                    self.db.execute(
+                        "UPDATE tasks SET status = 'cancelled', result = ?,"
+                        " updated_at = ? WHERE goal_id = ? AND status NOT IN "
+                        "('done','cancelled')",
+                        ("goal abandoned after stale review", _now(), goal_id))
+            self.db.execute(
+                "INSERT INTO decision_log(actor, action, detail, created_at) "
+                "VALUES('user','goal_proposal_decision',?,?)",
+                (f"{proposal_id} -> {status}", _now()))
+        if task_id and not accept:
+            task = self.db.query_one(
+                "SELECT goal_id FROM tasks WHERE id = ?", (task_id,))
+            if task:
+                self._mark_goal_progress(task.get("goal_id"))
+        return {"proposal": proposal_id, "status": status,
+                "task_id": task_id, "goal_id": goal_id}
+
     async def run_cycle(self, explicit_only: bool = False) -> dict:
         """Execute as much of the plan as the autonomy budget allows.
 
-        Independent task failures never starve later tasks; disabled tools
-        do not burn attempts; cancellation restores the claimed task.
+        Later steps of the same goal wait when an earlier step fails, is
+        blocked, or needs approval. Unrelated goals stay independent.
+        Disabled tools do not burn attempts; cancellation restores the
+        claimed task.
         """
-        self.recover_running_tasks()
+        recovered = self.recover_running_tasks()
         executed = self._reconcile_blocked()
+        for item in recovered + executed:
+            self._mark_goal_progress(item.get("goal_id"))
+        if self.db.get_setting("emergency_stop") != "1" \
+                and self.config.autonomy_level >= 1 \
+                and not in_quiet_hours(self.config):
+            await self.plan_unplanned_goals()
         plan = self.deliberate(explicit_only=explicit_only)
         blocked = []
+        paused_goals: set[str] = set()
         for item in plan["queued"]:
             task = item["task"]
+            goal_id = task.get("goal_id")
+            if goal_id and goal_id in paused_goals:
+                blocked.append({**task, "reason": "waiting_on_earlier_step"})
+                continue
+            if goal_id and self._goal_head_ids().get(goal_id) != task["id"]:
+                blocked.append({**task, "reason": "waiting_on_earlier_step"})
+                continue
             tool_name = task.get("tool_name")
             if not tool_name:
                 # Legacy/unstructured: never execute description as tool.
@@ -504,6 +736,8 @@ class DeliberationEngine:
                 self._escalate(task, "unstructured task needs a structured "
                                      "tool call or user input")
                 blocked.append({**task, "reason": "need_user_input"})
+                if goal_id:
+                    paused_goals.add(goal_id)
                 continue
             # Explicitly disabled tools: skip without burning an attempt.
             # (No permission row = never enabled; execution boundary decides.)
@@ -512,6 +746,8 @@ class DeliberationEngine:
                 (tool_name,))
             if perm is not None and not perm["allowed"]:
                 blocked.append({**task, "reason": "tool_disabled"})
+                if goal_id:
+                    paused_goals.add(goal_id)
                 continue
             try:
                 args = json.loads(task.get("tool_args_json") or "{}")
@@ -525,6 +761,8 @@ class DeliberationEngine:
                     (f"invalid structured task: {exc}", _now(), task["id"]))
                 if cur.rowcount == 1:
                     blocked.append({**task, "reason": str(exc)})
+                    if goal_id:
+                        paused_goals.add(goal_id)
                 continue
             attempts = int(task["attempts"] or 0)
             if attempts >= _MAX_ATTEMPTS:
@@ -535,6 +773,8 @@ class DeliberationEngine:
                     continue
                 self._escalate(task, "max attempts reached")
                 blocked.append({**task, "reason": "need_user_input"})
+                if goal_id:
+                    paused_goals.add(goal_id)
                 continue
             # Stable intent: retries/approvals for one task share one op.
             intent = f"task:{task['id']}"
@@ -585,6 +825,8 @@ class DeliberationEngine:
                      _now(), task["id"]))
                 blocked.append({**task, "reason": "awaiting_approval",
                                 "op_id": exc.op_id})
+                if goal_id:
+                    paused_goals.add(goal_id)
                 continue
             except (EmergencyStopped, PermissionDenied) as exc:
                 self.db.execute(
@@ -592,6 +834,8 @@ class DeliberationEngine:
                     " result = ?, updated_at = ? WHERE id = ? AND status = 'running'",
                     (attempts, str(exc), _now(), task["id"]))
                 blocked.append({**task, "reason": str(exc)})
+                if goal_id:
+                    paused_goals.add(goal_id)
                 if isinstance(exc, EmergencyStopped):
                     break
                 continue
@@ -605,6 +849,8 @@ class DeliberationEngine:
                 if cur.rowcount == 1 and status == "need_user_input":
                     self._escalate(task, str(exc))
                 blocked.append({**task, "reason": str(exc)})
+                if goal_id:
+                    paused_goals.add(goal_id)
                 continue  # independent tasks still get their turn (B10)
             if result.get("state") == "done":
                 self.db.execute(
@@ -613,6 +859,7 @@ class DeliberationEngine:
                     (json.dumps(result.get("result"), default=str),
                      _now(), task["id"]))
                 executed.append({**task, "result": result.get("result")})
+                self._mark_goal_progress(goal_id)
             elif result.get("state") in ("cancelled", "interrupted"):
                 status = "need_user_input" if result["state"] == "interrupted" \
                     else "pending"
@@ -622,6 +869,8 @@ class DeliberationEngine:
                     (status, attempts, f"operation {result['state']}",
                      _now(), task["id"]))
                 blocked.append({**task, "reason": result["state"]})
+                if goal_id:
+                    paused_goals.add(goal_id)
                 if self.db.get_setting("emergency_stop") == "1":
                     break
                 continue
@@ -632,6 +881,8 @@ class DeliberationEngine:
                     (attempts, f"operation {result.get('state')}",
                      _now(), task["id"]))
                 blocked.append({**task, "reason": str(result.get("state"))})
+                if goal_id:
+                    paused_goals.add(goal_id)
         return {"executed": executed, "blocked": blocked,
                 "skipped": plan["skipped"]}
 

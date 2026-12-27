@@ -149,6 +149,7 @@ class TestRound2:
         assert "DeepSeek" in out["reply"]
         out = await conv.handle_user_message("/stop")
         assert db.get_setting("emergency_stop") == "1"
+        assert "cancelled" in out["reply"].lower() or "Running work" in out["reply"]
         out = await conv.handle_user_message("/help")  # still local
         assert out["local_command"] == "help"
 

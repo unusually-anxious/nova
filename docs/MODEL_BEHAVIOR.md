@@ -41,12 +41,14 @@ honesty for sensitive actions.
 ## Chat → goal proposals
 
 Explicit execution intent in chat ("complete all five challenges
-now", "please fix the login bug") creates a **goal proposal** —
-never silent execution. The reply states the proposal exists and
-that it will not run until approved in Goals (step-up); after
-approval it enters the autonomy loop, and sensitive steps still
-require their own approval. Questions/discussion create nothing.
-Repeat requests deduplicate against the pending proposal.
+now", "please fix the login bug") creates a **goal proposal** when
+chat did not already run tools for that turn. If chat already
+executed the work, no duplicate goal is filed. The reply states the
+proposal exists and that it will not run until approved in Goals
+(step-up); after approval the goal is planned and enters the
+autonomy loop, and sensitive steps still require their own
+approval. Questions/discussion create nothing. Repeat requests
+deduplicate against the pending proposal.
 
 ## Localhost sign-in
 

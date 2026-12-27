@@ -505,19 +505,45 @@ class ToolRegistry:
         if risk_class == "sensitive":
             return "approval"
         if risk_class == "medium":
+            # Levels 3 and 4 share this gate. Level 4 grants no extra
+            # permission and never auto-runs sensitive tools.
             return "allow" if level >= 3 else "approval"
         return "allow" if level >= 2 else "approval"
+
+    def _local_day_start_utc(self) -> str:
+        """UTC instant of local midnight in the configured timezone.
+
+        The daily autonomous-action budget follows the operator's local
+        day, matching quiet hours. An invalid timezone fails closed by
+        using a far-future start so no further autonomous actions count
+        as still inside yesterday's leftover window.
+        """
+        tz_name = getattr(self.config, "timezone", "UTC") or "UTC"
+        try:
+            from nova.timezones import resolve_timezone
+            tz = resolve_timezone(tz_name)
+        except Exception:  # noqa: BLE001
+            logger.error(
+                "invalid timezone %r; autonomous budget day cannot be "
+                "resolved, treating budget as exhausted", tz_name)
+            return "9999-12-31T00:00:00+00:00"
+        now_local = _dt.datetime.now(tz)
+        start_local = now_local.replace(
+            hour=0, minute=0, second=0, microsecond=0)
+        return start_local.astimezone(_dt.timezone.utc).isoformat(
+            timespec="seconds")
 
     def _autonomous_actions_today(self, conn=None, exclude_op_id=None) -> int:
         """Agent attempts today, in *every* state.
 
         Failed, cancelled and awaiting-approval attempts count: they consumed
         an autonomous decision, and ignoring them let 5 executions through a
-        budget of 1 by failing/queueing each time.
+        budget of 1 by failing/queueing each time. The day boundary is local
+        midnight in the configured timezone.
         """
         sql = ("SELECT COUNT(*) AS n FROM operations WHERE actor = 'agent' "
                "AND created_at >= ?")
-        params: list = [_now()[:10]]
+        params: list = [self._local_day_start_utc()]
         if exclude_op_id is not None:
             sql += " AND id != ?"
             params.append(exclude_op_id)
