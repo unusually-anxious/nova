@@ -48,13 +48,14 @@ class IsolationTier(str, enum.Enum):
     """Ordered strongest-first; policy may set a floor (no silent downgrade)."""
     VM = "vm"                    # local hypervisor VM
     CLOUD_VM = "cloud-vm"        # provider VM
+    SANDBOX = "sandbox"          # bubblewrap namespaces (Linux A1)
     CONTAINER = "container"      # inside-VM test env only, not outer boundary
     PROOT = "proot"              # Termux M2: NOT a security boundary
     NONE = "none"
 
     @property
     def rank(self) -> int:
-        return {"vm": 4, "cloud-vm": 4, "container": 2,
+        return {"vm": 4, "cloud-vm": 4, "sandbox": 3, "container": 2,
                 "proot": 1, "none": 0}[self.value]
 
 
