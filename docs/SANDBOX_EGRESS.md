@@ -37,3 +37,17 @@ No bubblewrap on Android: NOVA stays proot/gate tier there, disclosed, sensitive
 - Hard egress enforcement in allowlisted mode (netns + veth/nftables or pasta/slirp user networking) to close the raw-socket bypass.
 - Sandbox for MCP servers and custom-tool command execution.
 - Real QEMU/VirtualBox/Windows/Termux verification of tier labels end-to-end.
+
+## Chat execution tools (run_command / run_tests)
+
+Chat previously had file/project/note tools only, so NOVA could write
+code but not run it or show real test output. `nova/exec_tools.py`
+registers `run_command` (argv list, no shell) and `run_tests`
+(pytest) as medium-risk chat tools bound to a FileManager project
+workspace: shared declared-command classifier (shells, `python -c`,
+installers, network and sensitive commands refused — their existing
+approval/egress paths are not loosened), jailed cwd, secret-scrubbed
+env, timeout with process-group kill, capped stdout/stderr with
+truncation disclosed, A1 sandbox + netns-blocked egress when
+bubblewrap is available, honest gate-only labelling otherwise
+(Termux). Results return the real exit code and output to the model.

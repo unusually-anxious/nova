@@ -71,6 +71,11 @@ class AgentCore:
         Path(self.config.data_dir).mkdir(parents=True, exist_ok=True)
 
         self.db = Database(self.config.db_path)
+        # Termux diagnosis: if history "is not saving", the first
+        # question is which DB file this process opened (launch cwd
+        # can select a different base dir).  Log it once at startup.
+        logger.info("NOVA database: %s (base_dir=%s)",
+                    self.config.db_path, self.base_dir)
         # Persisted autonomy level (dashboard PATCH) wins over the file, so
         # lowering it for safety survives restarts (review M8).
         persisted = self.db.get_setting("autonomy_level")
@@ -101,6 +106,8 @@ class AgentCore:
         from nova.files import FileManager, register_file_tools
         self.files = FileManager(Path(self.config.data_dir) / "files")
         register_file_tools(self.tools, self.files)
+        from nova.exec_tools import register_execution_tools
+        register_execution_tools(self.tools, self.files)
         # F-B7 actor authentication: one server-side authority for the
         # tool registry, memory boundaries, and conversation.  Secret
         # lives in the data dir (0600), never in model/tool context.

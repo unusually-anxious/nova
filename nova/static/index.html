@@ -1747,14 +1747,27 @@ async function loadHealth() {
 }
 
 /* ---- chat ---- */
+let restoreInFlight = null;
 async function restoreConversation() {
   // No web-storage persistence (security policy): recover the most
   // recent conversation from the server so a page refresh does not
   // silently start a new conversation and lose context.
+  // Guard against concurrent calls (showApp can fire twice): two
+  // racing restores both clear+append and duplicate every message.
+  if (restoreInFlight) return restoreInFlight;
+  restoreInFlight = (async () => {
   try {
     if (!convId) {
-      const convs = await api("/api/conversations?limit=1");
-      if (Array.isArray(convs) && convs.length && convs[0].id) convId = convs[0].id;
+      // Sidebar order is pinned-first; restore wants most recent
+      // activity regardless of pin, so fetch a window and pick by
+      // updated_at/created_at.
+      const convs = await api("/api/conversations?limit=50");
+      if (Array.isArray(convs) && convs.length) {
+        const recent = convs.slice().sort((a, b) =>
+          String(b.updated_at || b.created_at || "").localeCompare(
+            String(a.updated_at || a.created_at || "")))[0];
+        if (recent && recent.id) convId = recent.id;
+      }
     }
     if (!convId) return;
     const msgs = await api("/api/conversations/" + encodeURIComponent(convId) + "/messages?limit=200");
@@ -1763,7 +1776,12 @@ async function restoreConversation() {
     const empty = $("chat-empty"); clear(log);
     if (empty) log.appendChild(empty);
     const frag = document.createDocumentFragment();
+    const seenIds = new Set();
     for (const m of msgs) {
+      if (m.id != null) {
+        if (seenIds.has(m.id)) continue;
+        seenIds.add(m.id);
+      }
       renderMessage(m.role === "user" ? "user" : "assistant",
                     m.content, m.created_at,
                     { id: m.id, pinned: !!m.pinned,
@@ -1773,7 +1791,10 @@ async function restoreConversation() {
     if (empty) empty.classList.add("hidden");
     scrollChat(true);
     loadConvHistory();
-  } catch (e) { convId = null; }
+  } catch (e) { /* keep convId: a transient fetch failure must not
+                   silently switch the next send to a new chat */ }
+  })();
+  try { await restoreInFlight; } finally { restoreInFlight = null; }
 }
 
 /* SSE frames may end with CRLF, LF, or CR. sse-starlette defaults to
