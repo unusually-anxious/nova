@@ -150,7 +150,7 @@ PLAN_FIX = json.dumps({"plan": {
 
 
 def _make_loop(base: Path, replies, *, trusted=("proj",), budget=None,
-               max_iterations=6, verification=False):
+               max_iterations=6, verification=False, default_autonomy=3):
     from nova.coding.jobs import JobStore
     from nova.coding.loop import CodingLoop
     from nova.coding.model_client import JobBudget, StructuredModelClient
@@ -162,7 +162,8 @@ def _make_loop(base: Path, replies, *, trusted=("proj",), budget=None,
     client = StructuredModelClient(backend, budget=budget or JobBudget())
     loop = CodingLoop(
         store, client,
-        policy=ApprovalPolicy(trusted_projects=tuple(trusted)),
+        policy=ApprovalPolicy(default_autonomy=default_autonomy,
+                              trusted_projects=tuple(trusted)),
         state_root=base / "state", max_iterations=max_iterations,
         verification_enabled=verification)
     return loop, store, backend
@@ -604,9 +605,11 @@ def _b3():
     for _ in range(50):
         tracker.record_outcome("other", True)
     after = policy.resolve("other")
+    # Default autonomy is 3 (Kai loosening); near-miss ids still do
+    # not earn trusted status, and success streaks never grant it.
     ok = results["'proj'"] == (3, True) and all(
-        v == (2, False) for k, v in results.items() if k != "'proj'") \
-        and after.autonomy_level == 2 and not after.trusted
+        v == (3, False) for k, v in results.items() if k != "'proj'") \
+        and after.autonomy_level == 3 and not after.trusted
     return ok, f"resolutions={results} after_50_successes={after}"
 
 
@@ -789,7 +792,7 @@ def _b8():
        "policy decisions low/medium/sensitive/unknown at autonomy 2")
 def _b9():
     from nova.coding.policy import ApprovalPolicy
-    eff = ApprovalPolicy().resolve("untrusted")
+    eff = ApprovalPolicy(default_autonomy=2).resolve("untrusted")
     decisions = {risk: eff.decision(risk) for risk in (
         "low", "medium", "sensitive", "critical", "", None, 3)}
     ok = decisions == {"low": "allow", "medium": "approval",
@@ -2180,12 +2183,12 @@ def _g10():
         base = Path(td)
         repo = _repo(base / "repo")
         loop, store, _backend = _make_loop(
-            base, [PLAN_FIX], trusted=())
+            base, [PLAN_FIX], trusted=(), default_autonomy=2)
         job = loop.submit("fix subtract_numbers", repo, project_id="other")
         paused = asyncio.run(loop.run(job.id))
         store.close()  # kill while parked
 
-        loop2, store2, _backend2 = _make_loop(base, [], trusted=())
+        loop2, store2, _backend2 = _make_loop(base, [], trusted=(), default_autonomy=2)
         resumed = asyncio.run(loop2.approve(job.id))
         if resumed.state == "awaiting_approval":
             resumed = asyncio.run(loop2.approve(job.id))

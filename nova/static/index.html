@@ -1726,7 +1726,9 @@ async function loadHealth() {
     if (!agentBusy) setAgentStatus("ready", "Ready");
     return;
   }
-  $("status-autonomy").textContent = "Autonomy L" + h.autonomy_level;
+  $("status-autonomy").textContent = "Autonomy L" + h.autonomy_level +
+    (h.isolation ? " · " + h.isolation.label : "");
+  if (h.isolation) $("status-autonomy").title = h.isolation.detail;
   $("status-model").textContent = h.model_configured ? "Model ready" : "No API key";
   $("status-model").style.color = h.model_configured ? "var(--ok)" : "var(--warn)";
   $("status-stop").classList.toggle("hidden", !h.emergency_stop);
@@ -2418,10 +2420,12 @@ async function loadOps() {
         d.appendChild(tag(op.risk_class,
           op.risk_class === "sensitive" ? "bad" : "warn"));
       }
+      if (op.approval_category) d.appendChild(tag(op.approval_category));
       if (op.actor) d.appendChild(tag("actor: " + op.actor));
       if (op.source) d.appendChild(tag("source: " + op.source));
       const age = formatAge(op);
       if (age) d.appendChild(tag(age));
+      if (op.approval_summary) d.append(el("p", "", op.approval_summary));
       d.append(el("pre", "", op.args_json || ""),
         button("Approve", async () => {
           try {
@@ -2438,6 +2442,37 @@ async function loadOps() {
       approvals.appendChild(d);
     });
   }
+  if (data.batch_eligible_ids && data.batch_eligible_ids.length > 1) {
+    const b = item();
+    b.append(el("b", "", "Batch approval"),
+      el("p", "", data.batch_eligible_ids.length +
+        " non-sensitive operations can be approved together. " +
+        "Sensitive/network/install operations are never batched."),
+      button("Approve batch", async () => {
+        try {
+          await sensitiveApi("/api/operations/approve-batch", "POST",
+            { op_ids: data.batch_eligible_ids,
+              plan_hash: data.batch_plan_hash });
+          loadOps();
+        } catch (e) { reportError(e); }
+      }));
+    approvals.appendChild(b);
+  }
+  ["medium", "build", "test", "read"].forEach((cat) => {
+    const active = (data.session_approvals || []).some((x) => x.category === cat);
+    const b = item();
+    b.append(el("span", "", "Session approval: " + cat + (active ? " (active)" : "")),
+      button(active ? "Revoke" : "Allow this session", async () => {
+        try {
+          await sensitiveApi(active
+            ? "/api/operations/session-approvals/revoke"
+            : "/api/operations/session-approvals", "POST",
+            { category: cat, ttl_seconds: 14400 });
+          loadOps();
+        } catch (e) { reportError(e); }
+      }));
+    approvals.appendChild(b);
+  });
   const reviews = $("review-list");
   if (!data.needs_review.length) {
     emptyNote(reviews, "Nothing needs review.");

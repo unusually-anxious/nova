@@ -51,3 +51,36 @@ env, timeout with process-group kill, capped stdout/stderr with
 truncation disclosed, A1 sandbox + netns-blocked egress when
 bubblewrap is available, honest gate-only labelling otherwise
 (Termux). Results return the real exit code and output to the model.
+
+## Loosened guardrails (Kai, 2026-12-31) — hard limits kept
+
+- **Autonomy 3 (trusted) by default** in `AgentConfig`, `config/app.json`
+  and the coding approval policy. A persisted dashboard setting still
+  wins over the default; the dashboard status pill shows the current
+  level and isolation tier, and Kai can lower it in Settings.
+  Sensitive operations still require step-up/per-action approval at
+  every level.
+- **Chat network/install with approval:** `run_command` with a declared
+  network read (`curl`/`wget` single http(s) URL) or a strict
+  `pip install <PyPI specs>` queues as sensitive with exact argv,
+  category and egress implications shown in Approvals. No approval =
+  no run; approval is bound to the exact queued argv/project.
+  Pip installs land in project-local `.nova_packages`, never
+  system-wide. If `egress_allowlist` is configured in
+  `config/app.json`, hosts must match it even when approved (and the
+  allowlist proxy enforces proxy-aware tools in the sandbox);
+  unconfigured, the exact-argv approval authorises that host and the
+  result labels egress `approved-egress`.
+- **Fewer prompts:** non-sensitive queued operations can be
+  batch-approved (bound to a plan hash of the exact op set + args;
+  sensitive/network/install refuse the whole batch), and Kai can
+  grant session-scoped approval for `low`/`medium`/`read`/`build`/
+  `test` categories (in-memory, expiring, revocable, audited).
+  Sensitive, network, install, destructive, push and system-install
+  categories can never be session- or batch-approved.
+- **Unchanged hard limits:** sandbox/egress defaults and honest tier
+  labels (Termux dashboard shows "Gate only — NOT a sandbox"; autonomy
+  is not forced down there), F-B7 actor tokens, audit log,
+  delete/purge/push/system-install per-action approval, no fabricated
+  evidence, emergency stop / `/stop`, localhost no sign-in/popups,
+  non-loopback login/step-up.

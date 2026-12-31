@@ -23,6 +23,7 @@ import os
 import secrets
 from pathlib import Path
 from typing import Any, Optional, Union
+import contextvars
 
 PathLike = Union[str, "os.PathLike[str]"]
 
@@ -187,4 +188,54 @@ __all__ = [
     "validate_ceiling", "validate_workspace_id",
     "default_approval_key_path", "load_or_create_approval_key",
     "sign_payload", "verify_payload",
+    "set_approved_operation", "clear_approved_operation", "approved_for",
+    "approved_operation_args",
 ]
+
+
+# ----------------------------------------------------------------------
+# Approved-operation context (chat network/install, 2026-12-31)
+# ----------------------------------------------------------------------
+# Set ONLY by ToolRegistry.approve_operation around handler execution,
+# bound to the exact {tool_name, args} hash queued for approval.  A
+# handler that needs per-action approval (network/install) checks this
+# hash against its own exact parameters; direct/model calls have no
+# context and are refused.  ContextVar so concurrent approvals in
+# other tasks/threads cannot leak into this execution.
+_approved_op_hash: contextvars.ContextVar = contextvars.ContextVar(
+    "nova_approved_op_hash", default=None)
+
+
+def set_approved_operation(tool_name: str, args: dict):
+    """Mark this execution as Kai-approved for exact tool+args."""
+    return _approved_op_hash.set((
+        canonical_params_hash({"tool_name": tool_name, "args": args}),
+        tool_name, canonical_json(args)))
+
+
+def clear_approved_operation(token) -> None:
+    _approved_op_hash.reset(token)
+
+
+def approved_for(tool_name: str, args: dict) -> bool:
+    current = _approved_op_hash.get()
+    if not current:
+        return False
+    try:
+        expected = canonical_params_hash(
+            {"tool_name": tool_name, "args": args})
+    except ApprovalBindingError:
+        return False
+    return hmac.compare_digest(current[0], expected)
+
+
+def approved_operation_args(tool_name: str):
+    """Exact approved args dict for *tool_name*, or None.
+
+    Lets a handler verify the exact argv Kai approved even when
+    optional arguments were omitted at queue time.
+    """
+    current = _approved_op_hash.get()
+    if not current or current[1] != tool_name:
+        return None
+    return json.loads(current[2])

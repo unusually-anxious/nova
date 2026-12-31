@@ -1,7 +1,7 @@
 {
   "_comment": "NOVA v1.2 Phase 3 coding-loop example. Approved approval policy: autonomy 2 default, trusted-project 3, sensitive always step-up, push/install off. No secrets in this file.",
   "approval_policy": {
-    "default_autonomy": 2,
+    "default_autonomy": 3,
     "install_enabled": false,
     "push_enabled": false,
     "sensitive_always_step_up": true,

@@ -239,6 +239,10 @@ class AuthorizationService:
         elif method == "POST" and len(parts) == 3 and parts[0] == "operations" \
                 and parts[2] in ("approve", "decline", "resolve"):
             sensitive = True
+        elif method == "POST" and r in (
+                "operations/approve-batch", "operations/session-approvals",
+                "operations/session-approvals/revoke"):
+            sensitive = True  # batch/session approval grants
         elif method == "POST" and len(parts) == 3 and parts[0] == "proposals" \
                 and parts[2] == "decide":
             sensitive = True  # trait proposals change personality
@@ -1036,6 +1040,18 @@ class ToolPermBody(BaseModel):
     allowed: bool
 
 
+class BatchApproveBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    op_ids: list[str] = Field(min_length=1, max_length=50)
+    plan_hash: str = Field(min_length=64, max_length=64)
+
+
+class SessionApprovalBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    category: str = Field(min_length=1, max_length=32)
+    ttl_seconds: float = Field(default=4 * 3600.0, gt=0, le=12 * 3600.0)
+
+
 class ResolveBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
     resolution: str = Field(min_length=1, max_length=64)
@@ -1063,6 +1079,27 @@ class CuriosityTopicBody(BaseModel):
 class ContradictionResolveBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
     accept: bool
+
+
+def _isolation_disclosure() -> dict:
+    """Honest isolation tier for the dashboard (Termux = gate-only)."""
+    try:
+        from nova.compute.sandbox import policy_from_env, sandbox_available
+        policy = policy_from_env()
+        available = sandbox_available()
+    except Exception:  # noqa: BLE001 - disclosure must never break health
+        policy, available = "auto", False
+    if available and policy != "off":
+        return {"tier": "sandbox", "gate_not_sandbox": False,
+                "label": "Sandbox (bubblewrap)",
+                "detail": "Commands run in bubblewrap namespaces; "
+                          "network blocked unless per-action approved."}
+    return {"tier": "gate-only", "gate_not_sandbox": True,
+            "label": "Gate only — NOT a sandbox",
+            "detail": "No OS sandbox on this host (e.g. Termux): "
+                      "commands run as your user with host network "
+                      "when approved. Classification gate + approvals "
+                      "+ audit only."}
 
 
 def _emergency_active(core) -> bool:
@@ -1241,6 +1278,7 @@ def create_app() -> FastAPI:
             "initialized": True,
             "version": APP_VERSION,
             "autonomy_level": core.config.autonomy_level,
+            "isolation": _isolation_disclosure(),
             "model_configured": core.secrets.has_api_key(),
             "emergency_stop": _emergency_active(core),
         }
@@ -1845,6 +1883,8 @@ def create_app() -> FastAPI:
     async def get_settings(actor: dict = Depends(get_actor),
                            core: AgentCore = Depends(get_core)):
         return {**core.config.to_dict(),
+                "isolation": _isolation_disclosure(),
+                "session_approvals": core.tools.list_session_approvals(),
                 "auto_session": bool(actor.get("auto_session"))}
 
     @app.patch("/api/settings")
@@ -2156,10 +2196,16 @@ def create_app() -> FastAPI:
             created = _parse_ts(op.get("created_at"))
             if created is not None and "age_seconds" not in op:
                 op["age_seconds"] = max(0, int((now - created).total_seconds()))
+        eligible = [o["id"] for o in awaiting if o.get("batch_eligible")]
         return {
             "awaiting_approval": [_redact_op(o) for o in awaiting[:100]],
             "needs_review": [_redact_op(o) for o in
                              core.tools.operations_needing_review()[:100]],
+            "batch_eligible_ids": eligible,
+            "batch_plan_hash": (core.tools.pending_batch_hash(eligible)
+                                if eligible else None),
+            "session_approvals": core.tools.list_session_approvals(),
+            "isolation": _isolation_disclosure(),
         }
 
     @app.post("/api/operations/{op_id}/approve")
@@ -2170,6 +2216,38 @@ def create_app() -> FastAPI:
         auth.check("POST", f"operations/{op_id}/approve", actor, _stepup(request),
                    params={})  # op_id in resource; args pinned in core
         return await core.tools.approve_operation(op_id)
+
+    @app.post("/api/operations/approve-batch")
+    async def approve_batch(body: BatchApproveBody, request: Request,
+                            actor: dict = Depends(get_actor),
+                            core: AgentCore = Depends(get_core),
+                            auth: AuthorizationService = Depends(get_auth)):
+        auth.check("POST", "operations/approve-batch", actor,
+                   _stepup(request), params=_params(body))
+        _require_not_emergency(core, "batch approval")
+        return await core.tools.approve_batch(body.op_ids, body.plan_hash)
+
+    @app.post("/api/operations/session-approvals")
+    async def grant_session_approval(body: SessionApprovalBody,
+                                     request: Request,
+                                     actor: dict = Depends(get_actor),
+                                     core: AgentCore = Depends(get_core),
+                                     auth: AuthorizationService = Depends(get_auth)):
+        auth.check("POST", "operations/session-approvals", actor,
+                   _stepup(request), params=_params(body))
+        _require_not_emergency(core, "session approval grant")
+        return core.tools.grant_session_approval(body.category,
+                                                 body.ttl_seconds)
+
+    @app.post("/api/operations/session-approvals/revoke")
+    async def revoke_session_approval(body: SessionApprovalBody,
+                                      request: Request,
+                                      actor: dict = Depends(get_actor),
+                                      core: AgentCore = Depends(get_core),
+                                      auth: AuthorizationService = Depends(get_auth)):
+        auth.check("POST", "operations/session-approvals/revoke", actor,
+                   _stepup(request), params=_params(body))
+        return core.tools.revoke_session_approval(body.category)
 
     @app.post("/api/operations/{op_id}/decline")
     async def decline_operation(op_id: str, request: Request,

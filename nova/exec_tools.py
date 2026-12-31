@@ -6,10 +6,15 @@ tools close that gap through the existing boundaries, inventing no
 new policy:
 
 * argv-only, classified by ``nova.command_classifier`` (the single
-  shared declared-command gate).  Shells, inline code (``python -c``),
-  installers, network programs and sensitive commands (e.g.
-  ``git push``) are refused here -- network/sensitive keep their
-  existing approval/egress paths, they are not loosened for chat.
+  shared declared-command gate).  Shells, inline code (``python -c``)
+  and sensitive commands (e.g. ``git push``) are refused here.
+  Network (curl/wget declared reads) and pip-install commands are
+  allowed ONLY with Kai's explicit per-action approval of the exact
+  argv (Kai 2026-12-31 loosening): they queue as sensitive, the
+  approval shows argv/category/egress implications, no approval =
+  no run, and they can never be session- or batch-approved.  Pip
+  installs land in the project-local ``.nova_packages`` directory,
+  never system-wide.  A configured egress allowlist still applies.
 * cwd jailed inside the FileManager project workspace.
 * A1 sandbox when available (``NOVA_SANDBOX`` policy, default auto):
   bubblewrap namespaces, workspace-only writes, network namespace
@@ -27,6 +32,7 @@ new policy:
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -38,7 +44,9 @@ from pathlib import Path
 from nova.coding.workspace import neutralise_git_argv, scrubbed_env
 from nova.command_classifier import classify_declared
 from nova.compute.sandbox import apply_policy, policy_from_env
+from nova.core.tools import ToolError as _ToolError
 from nova.files import FileError
+from urllib.parse import urlparse
 
 MAX_TIMEOUT_SECONDS = 180.0
 DEFAULT_TIMEOUT_SECONDS = 120.0
@@ -47,7 +55,7 @@ _CAPTURE_CAP = 262144       # bytes retained per stream while running
 _KILL_AFTER_BYTES = 8 * 1024 * 1024  # flood guard per stream
 
 
-class ExecToolError(RuntimeError):
+class ExecToolError(_ToolError):
     pass
 
 
@@ -122,11 +130,80 @@ def _decode_tail(sink: dict) -> tuple[str, bool]:
     return text[-_OUTPUT_CAP:], truncated
 
 
+_PIP_SPEC_RE = re.compile(
+    r"^[A-Za-z0-9][A-Za-z0-9_.-]*(\[[A-Za-z0-9_,.-]+\])?"
+    r"((===?|>=?|<=?|~=|!=)[A-Za-z0-9_.+!*-]+)?$")
+_PIP_HOSTS = ("pypi.org", "files.pythonhosted.org")
+
+
+def parse_pip_install(argv):
+    """Package specs for a strict pip-install argv, else None.
+
+    Only ``pip install <spec>...`` / ``python -m pip install <spec>...``
+    with plain PyPI specs: no URLs, VCS, local paths, requirement
+    files, index overrides or other flags (egress stays PyPI-only).
+    """
+    if not isinstance(argv, (list, tuple)) or not argv:
+        return None
+    argv = [str(a) for a in argv]
+    if argv[0] in ("pip", "pip3") and len(argv) > 2 and argv[1] == "install":
+        specs = argv[2:]
+    elif argv[0] in ("python", "python3") and len(argv) > 4 and \
+            argv[1:4] == ["-m", "pip", "install"]:
+        specs = argv[4:]
+    else:
+        return None
+    specs = [x for x in specs if x != "--no-cache-dir"]
+    if not specs or len(specs) > 20:
+        return None
+    if not all(_PIP_SPEC_RE.match(x) for x in specs):
+        return None
+    return specs
+
+
+def classify_chat_command(argv):
+    """(category, summary, hosts) for chat exec approval display.
+
+    category: read|build|test|network|install|sensitive|None.
+    """
+    if not isinstance(argv, (list, tuple)) or not argv:
+        return None, "invalid argv", ()
+    argv = [str(a) for a in argv]
+    specs = parse_pip_install(argv)
+    if specs is not None:
+        return ("install",
+                "INSTALL: pip install " + " ".join(specs) +
+                " into project-local .nova_packages (not system-wide); "
+                "network egress to pypi.org/files.pythonhosted.org; "
+                "downloaded package code will run on import",
+                _PIP_HOSTS)
+    cls = classify_declared(argv)
+    if cls.category == "network" and cls.violation is None:
+        url = next((a for a in argv[1:] if a.startswith(("http://", "https://"))), "")
+        host = (urlparse(url).hostname or "").lower()
+        return ("network",
+                f"NETWORK: {cls.program} GET {url} (egress to {host}); "
+                "response body returned to the model",
+                (host,) if host else ())
+    return cls.category, "", ()
+
+
+def _dynamic_risk(args: dict):
+    category, summary, _hosts = classify_chat_command(args.get("argv") or [])
+    if category in ("network", "install"):
+        return "sensitive", category, summary
+    if category in ("read", "build", "test"):
+        return "medium", category, ""
+    return None
+
+
 class ExecutionTools:
     """Bound to one FileManager; projects are the workspace jail."""
 
-    def __init__(self, manager) -> None:
+    def __init__(self, manager, egress_allowlist=()) -> None:
         self.manager = manager
+        self.egress_allowlist = tuple(
+            str(h).lower() for h in (egress_allowlist or ()))
 
     # -- internals ------------------------------------------------------
     def _workspace_cwd(self, project_id: str, cwd: str | None):
@@ -164,20 +241,50 @@ class ExecutionTools:
                 or not all(isinstance(a, str) and a for a in argv):
             raise ExecToolError("argv must be a non-empty list of strings")
         argv = [str(a) for a in argv]
+        category, summary, hosts = classify_chat_command(argv)
+        specs = parse_pip_install(argv)
         cls = classify_declared(argv)
-        if cls.violation is not None:
+        approved = False
+        if category in ("network", "install"):
+            # Per-action approval bound to the exact queued args.
+            from nova.approval_binding import approved_operation_args
+            approved_args = approved_operation_args("run_command")
+            if not approved_args or \
+                    [str(a) for a in approved_args.get("argv") or []] != argv or \
+                    approved_args.get("project_id") != project_id:
+                raise ExecToolError(
+                    f"{category} command requires Kai's explicit "
+                    "per-action approval of the exact argv; it has "
+                    "been queued for approval and will not run "
+                    "without it. " + summary)
+            approved = True
+            if self.egress_allowlist:
+                from nova.compute.egress_proxy import host_allowed
+                denied = [h for h in hosts
+                          if not host_allowed(h, self.egress_allowlist)]
+                if denied:
+                    raise ExecToolError(
+                        f"egress to {denied} is not in the configured "
+                        f"allowlist {list(self.egress_allowlist)}; "
+                        "approval does not override the allowlist")
+        elif cls.violation is not None:
             raise ExecToolError(
                 "declared-command gate refused "
                 f"{argv[0]!r}: {cls.violation}")
-        if cls.category in ("network", "sensitive", None):
+        elif cls.category in ("sensitive", None):
             raise ExecToolError(
                 f"program {cls.program!r} category {cls.category!r} is "
-                "not runnable from chat execution (network egress and "
-                "sensitive commands keep their existing approval/"
-                "allowlist paths; they are not loosened here)")
+                "not runnable from chat execution (sensitive commands "
+                "keep their existing approval paths)")
         ws, root, run_cwd = self._workspace_cwd(project_id, cwd)
         program = cls.program
-        if program in ("python", "python3"):
+        if specs is not None:
+            target = root / ".nova_packages"
+            resolved = [sys.executable, "-m", "pip", "install",
+                        "--no-cache-dir", "--disable-pip-version-check",
+                        "--target", str(target)] + specs
+            program = "pip"
+        elif program in ("python", "python3"):
             resolved = [sys.executable] + argv[1:]
         elif program == "pytest":
             resolved = [sys.executable, "-m", "pytest"] + argv[1:]
@@ -194,20 +301,37 @@ class ExecutionTools:
         env["PYTHONDONTWRITEBYTECODE"] = "1"
         env["PYTHONNOUSERSITE"] = "1"
         env["PIP_DISABLE_PIP_VERSION_CHECK"] = "1"
+        env["PYTHONPATH"] = os.pathsep.join(
+            ["/workspace/.nova_packages", ".nova_packages",
+             env.get("PYTHONPATH", "")]).strip(os.pathsep)
+        proxy = None
+        proxy_url = None
+        if approved and self.egress_allowlist:
+            from nova.compute.egress_proxy import EgressProxy
+            proxy = EgressProxy(self.egress_allowlist)
+            proxy_url = proxy.start()
         try:
             wrapped = apply_policy(policy_from_env(), resolved, root,
-                                   run_cwd, env)
+                                   run_cwd, env, network=approved,
+                                   proxy_url=proxy_url)
         except RuntimeError as exc:
+            if proxy is not None:
+                proxy.stop()
             raise ExecToolError(str(exc)) from exc
         start = time.monotonic()
-        proc, out_sink, err_sink, timed_out = _run_capped(
-            wrapped.argv, wrapped.cwd, wrapped.env, timeout)
+        try:
+            proc, out_sink, err_sink, timed_out = _run_capped(
+                wrapped.argv, wrapped.cwd, wrapped.env, timeout)
+        finally:
+            if proxy is not None:
+                proxy.stop()
         duration = round(time.monotonic() - start, 3)
         stdout, out_trunc = _decode_tail(out_sink)
         stderr, err_trunc = _decode_tail(err_sink)
         result = {
             "argv": argv,
-            "category": cls.category,
+            "category": category or cls.category,
+            "approved_per_action": approved,
             "exit_code": None if timed_out else proc.returncode,
             "stdout": stdout,
             "stderr": stderr,
@@ -224,6 +348,12 @@ class ExecutionTools:
             "sandbox_disclosure": wrapped.disclosure,
             "gate_not_sandbox": wrapped.tier != "sandbox",
         }
+        if approved and wrapped.tier == "sandbox" and not proxy_url:
+            result["egress_mode"] = "approved-egress"
+            result["sandbox_disclosure"] += (
+                "; egress approved per-action for exact argv "
+                f"({category}, hosts={list(hosts)}); no allowlist "
+                "configured, raw egress not proxy-filtered")
         self.manager._audit("run_command", {
             "project": project_id, "argv": argv,
             "exit_code": result["exit_code"], "timed_out": timed_out,
@@ -257,7 +387,7 @@ def register_execution_tools(registry, manager) -> list[str]:
     """Register run_command/run_tests on the ToolRegistry boundary."""
     from nova.core.tools import ToolSpec
 
-    tools = ExecutionTools(manager)
+    tools = ExecutionTools(manager, egress_allowlist=getattr(registry.config, "egress_allowlist", ()))
     s = {"type": "string"}
     specs = [
         ToolSpec(
@@ -267,12 +397,16 @@ def register_execution_tools(registry, manager) -> list[str]:
             "shell: e.g. [\"python3\", \"app.py\", \"list\"], "
             "[\"pytest\", \"-q\"], [\"git\", \"status\"]. Allowlisted "
             "programs only (python3 script, pytest, ruff/flake8/mypy, "
-            "git read/build, echo/pwd); shells, python -c, installers, "
-            "network and sensitive commands are refused. Runs in the "
+            "git read/build, echo/pwd); shells, python -c and "
+            "sensitive commands are refused. Network (curl/wget GET) "
+            "and pip install are allowed ONLY after user per-action "
+            "approval of the exact argv (approval_required result; "
+            "tell the user to approve, do not claim it ran). Runs in the "
             "A1 sandbox when available (network blocked), otherwise "
             "labelled gate-only. Use this to run and demo code and to "
             "show the user real output; never fabricate output.",
             tools.run_command, risk_class="medium",
+            dynamic_risk=_dynamic_risk,
             timeout_seconds=MAX_TIMEOUT_SECONDS + 30,
             input_schema={
                 "type": "object",
@@ -321,4 +455,5 @@ def register_execution_tools(registry, manager) -> list[str]:
 
 
 __all__ = ["ExecutionTools", "ExecToolError", "register_execution_tools",
-           "MAX_TIMEOUT_SECONDS"]
+           "MAX_TIMEOUT_SECONDS", "classify_chat_command",
+           "parse_pip_install"]

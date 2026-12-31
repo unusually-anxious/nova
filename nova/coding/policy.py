@@ -2,7 +2,7 @@
 
 Kai-approved policy, encoded as data + a pure decision function:
 
-- default autonomy 2, trusted-project autonomy 3;
+- default autonomy 3 (trusted, Kai 2026-12-31), trusted-project autonomy 3;
 - sensitive operations ALWAYS step up to explicit approval, at any
   autonomy level (this is mandatory: it cannot be configured off);
 - ``coding_git_push`` and ``coding_deps_install`` are disabled by
@@ -147,7 +147,7 @@ class ApprovalPolicy:
     adds to it automatically (see :class:`EarnedTrustTracker`).
     """
 
-    default_autonomy: int = 2
+    default_autonomy: int = 3
     trusted_autonomy: int = 3
     sensitive_always_step_up: bool = True
     push_enabled: bool = False

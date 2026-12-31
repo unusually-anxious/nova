@@ -7,7 +7,7 @@
             "coding_git_push",
             "coding_deps_install"
         ],
-        "default_autonomy_level": 2,
+        "default_autonomy_level": 3,
         "per_project_overrides_recorded": true,
         "sensitive_always_approval": true,
         "trusted_project_autonomy_level": 3

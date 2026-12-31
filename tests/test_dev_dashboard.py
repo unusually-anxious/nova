@@ -208,7 +208,7 @@ class TestJobs:
             "project_id": "demo"})
         assert resp.status_code == 201, resp.text
         job = resp.json()
-        assert job["state"] == "queued" and job["autonomy_level"] == 2
+        assert job["state"] == "queued" and job["autonomy_level"] == 3
         cancelled = client.post(f"/api/dev/jobs/{job['id']}/cancel")
         assert cancelled.status_code == 200
         assert cancelled.json()["state"] == "cancelled"
@@ -299,7 +299,7 @@ class TestCuration:
         approvals = client.get("/api/dev/approvals").json()
         assert approvals["operations"] == []
         policy = client.get("/api/dev/policy").json()
-        assert policy["approval_policy"]["default_autonomy"] == 2
+        assert policy["approval_policy"]["default_autonomy"] == 3
         assert policy["approval_policy"]["push_enabled"] is False
 
     def test_routing_shadow_decisions_explain_and_pin(self, client):
