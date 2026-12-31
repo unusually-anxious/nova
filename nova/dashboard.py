@@ -243,8 +243,11 @@ class AuthorizationService:
                 and parts[2] == "decide":
             sensitive = True  # trait proposals change personality
         elif method == "POST" and len(parts) == 3 and parts[0] == "goals" \
-                and parts[2] in ("approve", "plan"):
+                and parts[2] in ("approve", "plan", "replan"):
             sensitive = True  # plan = model spend + task creation (B7)
+        elif method == "POST" and len(parts) == 3 and parts[0] == "tasks" \
+                and parts[2] == "retry":
+            sensitive = True
         elif method == "POST" and len(parts) == 3 and parts[0] == "memories" \
                 and parts[2] == "supersede":
             sensitive = True
@@ -1867,7 +1870,17 @@ def create_app() -> FastAPI:
         auth.check("POST", f"goals/{goal_id}/approve", actor, _stepup(request),
                    params=_params(body))
         _require_not_emergency(core, "goal approval")
-        return core.autonomy.approve_goal(goal_id, body.approved)
+        result = core.autonomy.approve_goal(goal_id, body.approved)
+        # Approval already required step-up. Planning here does not skip
+        # the tool gate: it only creates tasks the autonomy loop may run
+        # under the current autonomy level, quiet hours, and approvals.
+        if body.approved:
+            try:
+                tasks = await core.autonomy.plan_goal(goal_id)
+                result = {**result, "status": "planned", "tasks": tasks}
+            except (PermissionError, ValueError) as exc:
+                result = {**result, "plan_error": str(exc)}
+        return result
 
     @app.post("/api/goals/{goal_id}/plan")
     async def plan_goal(goal_id: str, request: Request,
@@ -1878,6 +1891,26 @@ def create_app() -> FastAPI:
         auth.check("POST", f"goals/{goal_id}/plan", actor, _stepup(request), params={})
         _require_not_emergency(core, "goal planning (model spend)")
         return {"tasks": await core.autonomy.plan_goal(goal_id)}
+
+    @app.post("/api/goals/{goal_id}/replan")
+    async def replan_goal(goal_id: str, request: Request,
+                          actor: dict = Depends(get_actor),
+                          core: AgentCore = Depends(get_core),
+                          auth: AuthorizationService = Depends(get_auth)):
+        auth.check("POST", f"goals/{goal_id}/replan", actor, _stepup(request),
+                   params={})
+        _require_not_emergency(core, "goal planning (model spend)")
+        return {"tasks": await core.autonomy.replan_goal(goal_id)}
+
+    @app.post("/api/tasks/{task_id}/retry")
+    async def retry_task(task_id: str, request: Request,
+                         actor: dict = Depends(get_actor),
+                         core: AgentCore = Depends(get_core),
+                         auth: AuthorizationService = Depends(get_auth)):
+        auth.check("POST", f"tasks/{task_id}/retry", actor, _stepup(request),
+                   params={})
+        _require_not_emergency(core, "task retry")
+        return core.autonomy.retry_task(task_id)
 
     @app.post("/api/autonomy/run-cycle")
     async def run_cycle(request: Request, actor: dict = Depends(get_actor),
@@ -1908,6 +1941,10 @@ def create_app() -> FastAPI:
         auth.check("POST", f"proposals/{proposal_id}/decide", actor, _stepup(request),
                    params=_params(body))
         _require_not_emergency(core, "proposal decisions")
+        row = core.db.query_one(
+            "SELECT type FROM proposals WHERE id = ?", (proposal_id,))
+        if row and row["type"] == "goal":
+            return core.autonomy.decide_goal_proposal(proposal_id, body.accept)
         return core.learning.decide_proposal(proposal_id, body.accept, actor="user")
 
     @app.get("/api/preferences")
