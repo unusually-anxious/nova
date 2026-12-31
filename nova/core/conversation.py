@@ -149,12 +149,22 @@ class ConversationEngine:
 
     def _add_message(self, cid: str, role: str, content: str,
                      emotion: str | None, meta: dict | None = None) -> int:
+        now = _now()
         cur = self.db.execute(
             "INSERT INTO messages(conversation_id, role, content, emotion, "
             "created_at, meta) VALUES(?,?,?,?,?,?)",
-            (cid, role, content, emotion, _now(),
+            (cid, role, content, emotion, now,
              json.dumps(meta, default=str)[:20000] if meta else None),
         )
+        # Bump recency on EVERY message, not only completed replies:
+        # refresh-restore picks the most recent conversation, so a
+        # user message saved mid-turn (reply still generating, or
+        # stream failed) must already make this conversation the
+        # most recent one, or refresh restores a different chat and
+        # the message appears to vanish (Kai WP60, 2026-12-31).
+        self.db.execute(
+            "UPDATE conversations SET updated_at = ? WHERE id = ?",
+            (now, cid))
         return int(cur.lastrowid)
 
     def _set_meta(self, message_id, meta: dict) -> None:
@@ -679,6 +689,7 @@ class ConversationEngine:
         "write_file", "read_file", "edit_file", "delete_file",
         "move_file", "rename_file", "list_files", "search_files",
         "export_project", "note_write", "note_read", "note_list",
+        "run_command", "run_tests",
     )
     MAX_TOOL_ROUNDS = 6
 
@@ -690,7 +701,8 @@ class ConversationEngine:
             "\n\nTools available to you in this conversation: "
             + names + ". You DO have tool access: when the user asks "
             "you to create, read, edit, list, search, move, delete or "
-            "export files/projects, or to write/read notes, call the "
+            "export files/projects, write/read notes, or run/test/"
+            "demo code, call the "
             "matching tool instead of describing how it could be done. "
             "Never claim you have no tools, no filesystem access, or "
             "that no tool definitions were provided. File tools act "
@@ -698,7 +710,18 @@ class ConversationEngine:
             "to find project_ids, create_project first when none "
             "fits, then write_file etc. with that project_id. Only "
             "claim a file/project was created after a tool result "
-            "confirms it; report tool errors honestly. Sensitive "
+            "confirms it; report tool errors honestly. You CAN "
+            "execute code: run_tests runs a project's pytest suite "
+            "and run_command runs declared argv commands (e.g. "
+            "python3 app.py ...) inside the project workspace, "
+            "returning the real exit code and stdout/stderr. When "
+            "asked to build and verify something, write the files, "
+            "run the tests/demo with these tools, quote the real "
+            "output, and fix and re-run on failure. Never claim "
+            "tests passed or invent output you did not receive "
+            "from a tool result; never claim you have no shell or "
+            "execution tool when run_command/run_tests are listed. "
+            "Sensitive "
             "tools (e.g. delete_file) require user approval and may "
             "return approval_required — tell the user to approve in "
             "the Approvals section; do not claim completion."
