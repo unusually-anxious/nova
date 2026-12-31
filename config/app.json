@@ -1,5 +1,5 @@
 {
-  "autonomy_level": 1,
+  "autonomy_level": 3,
   "context_messages": 12,
   "daily_autonomous_actions": 10,
   "daily_model_calls": 200,

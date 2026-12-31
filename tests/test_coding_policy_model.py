@@ -37,7 +37,7 @@ MSGS = [{"role": "user", "content": "plan the change"}]
 
 def test_policy_defaults_are_kai_approved():
     policy = ApprovalPolicy()
-    assert policy.default_autonomy == 2
+    assert policy.default_autonomy == 3  # Kai 2026-12-31 loosening
     assert policy.trusted_autonomy == 3
     assert policy.sensitive_always_step_up is True
     assert policy.push_enabled is False
@@ -53,15 +53,15 @@ def test_resolve_default_trusted_and_none():
     policy = ApprovalPolicy(trusted_projects=["nova", "other"])
     assert policy.trusted_projects == frozenset({"nova", "other"})
     default = policy.resolve("untrusted-project")
-    assert (default.autonomy_level, default.trusted) == (2, False)
-    assert policy.resolve(None).autonomy_level == 2
+    assert (default.autonomy_level, default.trusted) == (3, False)
+    assert policy.resolve(None).autonomy_level == 3
     trusted = policy.resolve("nova")
     assert (trusted.autonomy_level, trusted.trusted) == (3, True)
     assert trusted.push_enabled is False and trusted.install_enabled is False
 
 
 def test_decision_mirrors_registry_gate():
-    level2 = ApprovalPolicy().resolve(None)
+    level2 = EffectivePolicy(2, False, False, False)
     assert level2.decision("low") == "allow"
     assert level2.decision("medium") == "approval"
     assert level2.decision("sensitive") == "approval"
@@ -148,7 +148,7 @@ def test_earned_trust_never_escalates():
     assert counts["successes"] == 25 and counts["total"] == 25
     assert tracker.recommendation("nova").startswith("eligible_for_review")
     # Advisory only: resolution is exactly as before the streak.
-    assert policy.resolve("nova").autonomy_level == 2
+    assert policy.resolve("nova").autonomy_level == 3  # default, not earned
     assert policy.resolve("nova").trusted is False
     assert policy.push_enabled is False
 

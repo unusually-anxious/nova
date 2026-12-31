@@ -750,7 +750,7 @@ def register_dev_routes(app, *, get_actor, get_core, get_auth, stepup_header,
         tools = core.tools.list_tools()
         return _cap({
             "approval_policy": {
-                "default_autonomy": 2, "trusted_autonomy": 3,
+                "default_autonomy": 3, "trusted_autonomy": 3,
                 "trusted_projects": trusted_projects(),
                 "sensitive_always_step_up": True,
                 "push_enabled": False, "install_enabled": False,
@@ -804,7 +804,7 @@ def register_dev_routes(app, *, get_actor, get_core, get_auth, stepup_header,
             job = store.create_job(
                 body.task.strip(), str(root.resolve()),
                 project_id=body.project_id,
-                autonomy_level=3 if trusted else 2, trusted=trusted,
+                autonomy_level=3, trusted=trusted,  # default 3 (Kai loosening)
                 budget={"max_calls": 20, "max_cost_usd": 1.0,
                         "max_tokens": 60000, "max_wall_seconds": 1800},
                 # Same initial checkpoint loop.submit writes, so a

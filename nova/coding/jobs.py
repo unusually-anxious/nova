@@ -223,7 +223,7 @@ class Job:
     workspace_root: str
     task: str
     state: str
-    autonomy_level: int = 2
+    autonomy_level: int = 3
     trusted: bool = False
     budget: Dict[str, Any] = field(default_factory=dict)
     checkpoint: Dict[str, Any] = field(default_factory=dict)
@@ -652,7 +652,7 @@ class JobStore:
         workspace_root: Union[str, "os.PathLike[str]"],
         *,
         project_id: Optional[str] = None,
-        autonomy_level: int = 2,
+        autonomy_level: int = 3,
         trusted: bool = False,
         budget: Optional[Dict[str, Any]] = None,
         checkpoint: Optional[Dict[str, Any]] = None,

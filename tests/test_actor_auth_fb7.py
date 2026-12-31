@@ -106,11 +106,11 @@ def test_delegated_sensitive_still_approval_gated(tmp_path, authority):
 def test_agent_tokenless_still_works_but_cannot_claim_user(
         tmp_path, authority):
     reg = _registry(tmp_path, authority)
-    # agent medium at default autonomy 2 -> approval, not execution;
-    # the point is no actor-auth refusal for the agent kind itself.
-    from nova.core.tools import ApprovalRequired
-    with pytest.raises(ApprovalRequired):
-        asyncio.run(reg.execute("agent", "echo_tool", {"x": 1}))
+    # agent medium at default autonomy 3 (Kai loosening) runs; the
+    # point is no actor-auth refusal for the agent kind itself, while
+    # claiming "user" without a token is still refused.
+    out = asyncio.run(reg.execute("agent", "echo_tool", {"x": 1}))
+    assert out["state"] == "done"
     with pytest.raises(PermissionDenied):
         asyncio.run(reg.execute(
             "user", "echo_tool", {"x": 1},

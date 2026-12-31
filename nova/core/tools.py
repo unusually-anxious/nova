@@ -29,6 +29,7 @@ Every tool call passes through exactly one gate:
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import datetime as _dt
 import hashlib
 import inspect
@@ -107,6 +108,12 @@ class ToolSpec:
     metadata: dict = field(default_factory=dict)
     input_schema: dict | None = None  # JSON-schema-style arg validation (v1.1)
     timeout_seconds: float | None = None  # per-tool execution timeout override
+    # Optional per-call risk escalation: callable(args) ->
+    # (risk_class, category, summary) | None.  Lets run_command stay
+    # medium for declared local commands but sensitive (per-action
+    # approval, exact argv shown) for network/install categories.
+    # It may only ESCALATE, never lower the static risk_class.
+    dynamic_risk: Callable[[dict], Any] | None = None
 
 
 def _now() -> str:
@@ -368,6 +375,12 @@ class ToolRegistry:
         # actor kinds (user / user_delegated) must present a valid
         # server-minted actor token; a bare string is refused.
         self.actor_authority = None
+        # Session-scoped approval memory (Kai 2026-12-31): category ->
+        # expiry epoch.  In-memory only (dies with the process =
+        # session), audited on grant/revoke/use, revocable.  Sensitive
+        # / network / install / destructive / push categories can
+        # never be session-remembered (enforced in grant + gate).
+        self._session_approvals: dict[str, float] = {}
 
     def _timeout_for(self, spec: ToolSpec) -> float:
         for value in (spec.timeout_seconds, self.execution_timeout_seconds,
@@ -505,6 +518,156 @@ class ToolRegistry:
             "INSERT INTO decision_log(actor, action, detail, created_at) VALUES(?,?,?,?)",
             (actor, action, detail, _now()),
         )
+
+    # -- dynamic risk / session approvals / batch ---------------------------
+
+    _RISK_RANK = {"low": 0, "medium": 1, "sensitive": 2}
+    #: Categories that must ALWAYS get explicit per-action approval.
+    NEVER_SESSION_CATEGORIES = frozenset({
+        "sensitive", "network", "install", "destructive", "push",
+        "system-install", "delete", "purge"})
+    SESSION_CATEGORIES = frozenset({"low", "medium", "read", "build", "test"})
+    SESSION_APPROVAL_MAX_TTL = 12 * 3600.0
+
+    def _effective_risk(self, spec: ToolSpec, args: dict):
+        """(risk_class, category, summary); dynamic may only escalate."""
+        risk, category, summary = spec.risk_class, spec.risk_class, ""
+        if spec.dynamic_risk is not None:
+            try:
+                dyn = spec.dynamic_risk(args)
+            except Exception as exc:  # fail closed: approval, not allow
+                return "sensitive", "sensitive", f"risk check failed: {exc}"
+            if dyn:
+                d_risk, d_cat, d_sum = dyn
+                if d_risk in self._RISK_RANK and \
+                        self._RISK_RANK[d_risk] > self._RISK_RANK[risk]:
+                    risk = d_risk
+                category = str(d_cat or category)
+                summary = str(d_sum or "")
+                if category in self.NEVER_SESSION_CATEGORIES:
+                    risk = "sensitive"
+        return risk, category, summary
+
+    def grant_session_approval(self, category: str,
+                               ttl_seconds: float = 4 * 3600.0) -> dict:
+        """Kai-only (dashboard enforces actor/step-up): remember a
+        low/medium category for this session.  Sensitive, network,
+        install, destructive and push categories are refused here
+        AND in the gate, so no caller can session-remember them."""
+        cat = str(category or "").strip().lower()
+        if cat in self.NEVER_SESSION_CATEGORIES or \
+                cat not in self.SESSION_CATEGORIES:
+            raise PermissionDenied(
+                f"category {cat!r} cannot be session-remembered; "
+                "sensitive/network/install/destructive/push always "
+                "need explicit per-action approval")
+        if isinstance(ttl_seconds, bool) or not isinstance(
+                ttl_seconds, (int, float)) or not math.isfinite(
+                float(ttl_seconds)) or ttl_seconds <= 0:
+            raise ToolError("ttl_seconds must be a positive number")
+        ttl = min(float(ttl_seconds), self.SESSION_APPROVAL_MAX_TTL)
+        expires = _dt.datetime.now(_dt.timezone.utc).timestamp() + ttl
+        self._session_approvals[cat] = expires
+        self._audit("user", "session_approval_granted",
+                    f"category={cat} ttl_seconds={ttl:.0f}")
+        return {"category": cat, "ttl_seconds": ttl,
+                "expires_at": _dt.datetime.fromtimestamp(
+                    expires, _dt.timezone.utc).isoformat(timespec="seconds")}
+
+    def revoke_session_approval(self, category: str) -> dict:
+        cat = str(category or "").strip().lower()
+        existed = self._session_approvals.pop(cat, None) is not None
+        self._audit("user", "session_approval_revoked",
+                    f"category={cat} existed={existed}")
+        return {"category": cat, "revoked": existed}
+
+    def list_session_approvals(self) -> list[dict]:
+        now = _dt.datetime.now(_dt.timezone.utc).timestamp()
+        out = []
+        for cat, expires in sorted(self._session_approvals.items()):
+            if expires <= now:
+                continue
+            out.append({"category": cat,
+                        "expires_at": _dt.datetime.fromtimestamp(
+                            expires, _dt.timezone.utc).isoformat(
+                                timespec="seconds"),
+                        "seconds_remaining": int(expires - now)})
+        return out
+
+    def _session_approved(self, category: str, risk_class: str) -> bool:
+        if risk_class == "sensitive" or \
+                category in self.NEVER_SESSION_CATEGORIES:
+            return False
+        expires = self._session_approvals.get(category)
+        if expires is None:
+            # A medium grant also covers its read/build/test subcats
+            # only when explicitly granted; no implicit widening.
+            return False
+        if expires <= _dt.datetime.now(_dt.timezone.utc).timestamp():
+            self._session_approvals.pop(category, None)
+            self._audit("system", "session_approval_expired",
+                        f"category={category}")
+            return False
+        return True
+
+    @staticmethod
+    def batch_plan_hash(ops: list[dict]) -> str:
+        """Hash binding a batch approval to the exact op set + args."""
+        from nova.approval_binding import canonical_params_hash
+        return canonical_params_hash([
+            {"id": o["id"], "tool_name": o["tool_name"],
+             "args": json.loads(o["args_json"])}
+            for o in sorted(ops, key=lambda o: o["id"])])
+
+    async def approve_batch(self, op_ids: list,
+                            expected_plan_hash: str) -> dict:
+        """Approve a batch (e.g. one goal's queued steps) in one action.
+
+        Bound to the exact set + args via plan hash: an unlisted or
+        mutated action cannot ride along.  Sensitive/network/install
+        ops are refused for batching (per-action approval only) and
+        refuse the WHOLE batch, so nothing partially smuggles through.
+        """
+        if not isinstance(op_ids, list) or not op_ids or \
+                len(op_ids) > 50 or len(set(op_ids)) != len(op_ids) or \
+                not all(isinstance(i, str) and i for i in op_ids):
+            raise ToolError("op_ids must be 1-50 unique operation ids")
+        self._expire_stale_approvals()
+        ops = []
+        for op_id in op_ids:
+            op = self.db.query_one(
+                "SELECT * FROM operations WHERE id = ? AND "
+                "state = 'awaiting_approval'", (op_id,))
+            if not op:
+                raise ToolError(f"no operation {op_id!r} awaiting approval")
+            ops.append(dict(op))
+        if self.batch_plan_hash(ops) != expected_plan_hash:
+            self._audit("user", "batch_approval_denied",
+                        "plan hash mismatch (set or args changed)")
+            raise PermissionDenied(
+                "batch plan hash mismatch: the operation set or "
+                "arguments changed since review; re-review the batch")
+        for op in ops:
+            spec = self._tools.get(op["tool_name"])
+            args = json.loads(op["args_json"])
+            risk, category, _ = (self._effective_risk(spec, args)
+                                 if spec else ("sensitive", "sensitive", ""))
+            if risk == "sensitive" or op["risk_class"] == "sensitive" or \
+                    category in self.NEVER_SESSION_CATEGORIES:
+                self._audit("user", "batch_approval_denied",
+                            f"{op['tool_name']} op={op['id']} category="
+                            f"{category} is per-action only")
+                raise PermissionDenied(
+                    f"operation {op['id']} ({op['tool_name']}, "
+                    f"{category}) requires explicit per-action approval "
+                    "and cannot be batch-approved")
+        self._audit("user", "batch_approval_granted",
+                    f"ops={len(ops)} plan_hash={expected_plan_hash[:12]}")
+        results = []
+        for op in ops:
+            results.append(await self.approve_operation(op["id"]))
+        return {"approved": len(results), "results": results,
+                "plan_hash": expected_plan_hash}
 
     # -- autonomy gate --------------------------------------------------------
 
@@ -744,6 +907,7 @@ class ToolRegistry:
             self._audit(actor, "tool_denied", f"{tool_name}: invalid arguments: {exc}")
             raise
 
+        eff_risk, eff_category, eff_summary = self._effective_risk(spec, args)
         intent_id = intent_id or uuid.uuid4().hex
         key = idempotency_key(tool_name, args, intent_id)
         op_id = uuid.uuid4().hex
@@ -771,7 +935,7 @@ class ToolRegistry:
                 # fresh attempt can take the canonical key. Admission
                 # (gate + daily budget, counting the old attempt) is
                 # re-checked first, atomically in this transaction.
-                decision = self._gate(actor, spec.risk_class)
+                decision = self._gate(actor, eff_risk)
                 if actor == "agent" and self._autonomous_actions_today(conn) \
                         >= self.config.daily_autonomous_actions:
                     budget_denied = True
@@ -781,6 +945,11 @@ class ToolRegistry:
                         "UPDATE operations SET idempotency_key = ?"
                         " WHERE id = ? AND state IN ('failed','cancelled')",
                         (f"{key}:archived:{row['id']}", row["id"]))
+                    if decision == "approval" and self._session_approved(
+                            eff_category, eff_risk):
+                        decision = "allow"
+                        self._audit(actor, "session_approval_used",
+                                    f"{tool_name} category={eff_category}")
                     state = "awaiting_approval" if decision == "approval" \
                         else "running"
                     conn.execute(
@@ -789,15 +958,20 @@ class ToolRegistry:
                         " source, created_at, updated_at)"
                         " VALUES(?,?,?,?,?,?,?,?,?,?,?)",
                         (op_id, intent_id, tool_name, canonical_args(args), key,
-                         state, spec.risk_class, actor, source, _now(), _now()))
+                         state, eff_risk, actor, source, _now(), _now()))
             elif row is not None:
                 existing = dict(row)
             else:
-                decision = self._gate(actor, spec.risk_class)
+                decision = self._gate(actor, eff_risk)
                 if actor == "agent" and self._autonomous_actions_today(conn) \
                         >= self.config.daily_autonomous_actions:
                     budget_denied = True
                 else:
+                    if decision == "approval" and self._session_approved(
+                            eff_category, eff_risk):
+                        decision = "allow"
+                        self._audit(actor, "session_approval_used",
+                                    f"{tool_name} category={eff_category}")
                     state = "awaiting_approval" if decision == "approval" \
                         else "running"
                     conn.execute(
@@ -806,7 +980,7 @@ class ToolRegistry:
                         " source, created_at, updated_at)"
                         " VALUES(?,?,?,?,?,?,?,?,?,?,?)",
                         (op_id, intent_id, tool_name, canonical_args(args), key,
-                         state, spec.risk_class, actor, source, _now(), _now()))
+                         state, eff_risk, actor, source, _now(), _now()))
         if existing is not None:
             return await self._handle_existing(spec, existing)
         if budget_denied:
@@ -814,7 +988,9 @@ class ToolRegistry:
                         f"{tool_name}: daily autonomous budget")
             raise PermissionDenied("daily autonomous action budget reached")
         if decision == "approval":
-            self._audit(actor, "tool_approval_required", f"{tool_name} op={op_id}")
+            self._audit(actor, "tool_approval_required",
+                        f"{tool_name} op={op_id} category={eff_category} "
+                        f"{eff_summary}".strip())
             raise ApprovalRequired(op_id)
         self._audit(actor, "tool_execution_start",
                     f"{tool_name} op={op_id} intent={intent_id} source={source}"
@@ -1167,8 +1343,13 @@ class ToolRegistry:
                     # cancel treat it as stopped (no abandoned lease)
                     # while the awaitable could still produce effects.
                     return result
+                # copy_context: approved-operation context (exact-argv
+                # approval for network/install) must reach the handler
+                # thread; a bare executor thread would lose it and
+                # approved commands would refuse themselves.
+                ctx = contextvars.copy_context()
                 result = await asyncio.get_running_loop().run_in_executor(
-                    None, _call_sync)
+                    None, ctx.run, _call_sync)
                 if inspect.isawaitable(result):
                     awaitable_phase = True
                     result = await result
@@ -1204,9 +1385,40 @@ class ToolRegistry:
 
     def pending_approvals(self) -> list[dict]:
         self._expire_stale_approvals()
-        return [self._public_op(row) for row in self.db.query(
+        rows = [dict(r) for r in self.db.query(
             "SELECT * FROM operations WHERE state = 'awaiting_approval'"
             " ORDER BY created_at, rowid")]
+        out = []
+        for row in rows:
+            public = self._public_op(row)
+            spec = self._tools.get(row["tool_name"])
+            try:
+                args = json.loads(row["args_json"])
+            except (TypeError, ValueError):
+                args = {}
+            risk, category, summary = (self._effective_risk(spec, args)
+                                       if spec else
+                                       (row["risk_class"], row["risk_class"], ""))
+            public["approval_category"] = category
+            public["approval_summary"] = summary or (
+                f"{row['tool_name']} ({risk}) with exact arguments shown")
+            public["batch_eligible"] = (
+                risk != "sensitive" and row["risk_class"] != "sensitive"
+                and category not in self.NEVER_SESSION_CATEGORIES)
+            public["params_hash"] = self.batch_plan_hash([row])
+            out.append(public)
+        return out
+
+    def pending_batch_hash(self, op_ids: list) -> str:
+        ops = []
+        for op_id in op_ids:
+            op = self.db.query_one(
+                "SELECT * FROM operations WHERE id = ? AND "
+                "state = 'awaiting_approval'", (op_id,))
+            if not op:
+                raise ToolError(f"no operation {op_id!r} awaiting approval")
+            ops.append(dict(op))
+        return self.batch_plan_hash(ops)
 
     async def approve_operation(self, op_id: str) -> dict:
         """User approval executes with args pinned at queue time.
@@ -1240,7 +1452,13 @@ class ToolRegistry:
         if cur.rowcount != 1:
             raise ToolError(f"operation {op_id!r} was already claimed")
         self._audit("user", "tool_approved", f"{op['tool_name']} op={op_id}")
-        return await self._execute_operation(spec, op_id, args, "user")
+        from nova.approval_binding import (clear_approved_operation,
+                                           set_approved_operation)
+        token = set_approved_operation(op["tool_name"], args)
+        try:
+            return await self._execute_operation(spec, op_id, args, "user")
+        finally:
+            clear_approved_operation(token)
 
     def decline_operation(self, op_id: str) -> None:
         cur = self.db.execute(

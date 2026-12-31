@@ -3,7 +3,7 @@
 Understand -> Plan -> Implement -> Test -> Debug -> Report, as a durable
 state machine over the Phase 2 coding tools and the v1.1.1 tool boundary.
 
-Safety posture (Kai-approved policy): autonomy 2 by default, 3 for
+Safety posture (Kai-approved policy): autonomy 3 by default (Kai 2026-12-31), 3 for
 trusted projects, sensitive operations always step-up approval,
 push/install tools are never registered for loop jobs.  Model output is
 untrusted until schema-validated; repository content is untrusted data,

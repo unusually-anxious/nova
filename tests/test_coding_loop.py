@@ -44,7 +44,7 @@ PLAN_FIX = json.dumps({"plan": {
 
 
 def make_loop(tmp_path, replies, *, trusted=("proj",), budget=None,
-              max_iterations=6):
+              max_iterations=6, default_autonomy=3):
     store = JobStore(tmp_path / "jobs.db")
     backend = FakeInferenceBackend(replies=list(replies),
                                    default_reply=None)
@@ -57,7 +57,8 @@ def make_loop(tmp_path, replies, *, trusted=("proj",), budget=None,
     client = StructuredModelClient(router, budget=budget or JobBudget())
     loop = CodingLoop(
         store, client,
-        policy=ApprovalPolicy(trusted_projects=tuple(trusted)),
+        policy=ApprovalPolicy(default_autonomy=default_autonomy,
+                              trusted_projects=tuple(trusted)),
         state_root=tmp_path / "state", max_iterations=max_iterations)
     return loop, store, backend
 
@@ -120,8 +121,11 @@ def test_loop_fixes_bug_end_to_end(tmp_path, repo):
     store.close()
 
 
-def test_loop_default_autonomy_pauses_for_approval(tmp_path, repo):
-    loop, store, _backend = make_loop(tmp_path, [PLAN_FIX], trusted=())
+def test_loop_autonomy2_pauses_for_approval(tmp_path, repo):
+    # Explicit autonomy 2 (default is now 3, Kai loosening): medium
+    # steps pause for operator approval.
+    loop, store, _backend = make_loop(tmp_path, [PLAN_FIX], trusted=(),
+                                      default_autonomy=2)
     job = loop.submit("Fix subtract_numbers", repo, project_id="other")
     assert job.autonomy_level == 2 and not job.trusted
     paused = run(loop.run(job.id))
@@ -245,13 +249,15 @@ def test_loop_cancel_before_run(tmp_path, repo):
 
 def test_loop_checkpoint_resume_after_pause(tmp_path, repo):
     """Simulate kill/restart: new loop+store instances resume the job."""
-    loop, store, _b = make_loop(tmp_path, [PLAN_FIX], trusted=())
+    loop, store, _b = make_loop(tmp_path, [PLAN_FIX], trusted=(),
+                                default_autonomy=2)
     job = loop.submit("Fix subtract_numbers", repo, project_id="other")
     paused = run(loop.run(job.id))
     assert paused.state == "awaiting_approval"
     store.close()
     # Fresh instances over the same state dir (process restart).
-    loop2, store2, _b2 = make_loop(tmp_path, [], trusted=())
+    loop2, store2, _b2 = make_loop(tmp_path, [], trusted=(),
+                                   default_autonomy=2)
     resumed = run(loop2.run(job.id))
     assert resumed.state == "awaiting_approval"  # still needs operator
     done = run(loop2.approve(job.id))

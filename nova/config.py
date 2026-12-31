@@ -175,7 +175,7 @@ class AgentConfig:
     fallback_model: str = "GLM-5.3-Flash"
     structured_model: str = "DeepSeek-V4.1-Flash"
     reasoning_model: str = "GLM-5.3-Flash"
-    autonomy_level: int = 1
+    autonomy_level: int = 3  # Kai 2026-12-31: trusted by default; sensitive still step-up
     # Legacy budget: successful model calls per day. Kept for compatibility;
     # daily_successful_model_calls defaults to this when unset.
     daily_model_calls: int = 200
@@ -195,6 +195,10 @@ class AgentConfig:
     db_path: str = "data/nova.db"
     notes_dir: str = "data/notes"
     weights: ScoringWeights = field(default_factory=ScoringWeights)
+    # Optional egress allowlist for approved chat network/install
+    # commands. Empty = exact-argv approval authorises that host;
+    # non-empty = host must match (exact or *.domain) even approved.
+    egress_allowlist: tuple = ()
 
     def __post_init__(self) -> None:
         self.endpoint = _validate_endpoint(self.endpoint)
@@ -234,6 +238,15 @@ class AgentConfig:
         self.data_dir = _require_nonempty_str("data_dir", self.data_dir)
         self.db_path = _require_nonempty_str("db_path", self.db_path)
         self.notes_dir = _require_nonempty_str("notes_dir", self.notes_dir)
+        if isinstance(self.egress_allowlist, (str, bytes)) or not isinstance(
+                self.egress_allowlist, (list, tuple)):
+            raise ConfigError("egress_allowlist must be a list of hostnames")
+        hosts = []
+        for h in self.egress_allowlist:
+            if not isinstance(h, str) or not h.strip() or "/" in h or " " in h:
+                raise ConfigError(f"egress_allowlist entry {h!r} is not a hostname")
+            hosts.append(h.strip().lower())
+        self.egress_allowlist = tuple(hosts)
         if not isinstance(self.weights, ScoringWeights):
             raise ConfigError(f"weights must be ScoringWeights, got {self.weights!r}")
 
@@ -252,6 +265,7 @@ class AgentConfig:
             "structured_model": self.structured_model,
             "reasoning_model": self.reasoning_model,
             "autonomy_level": self.autonomy_level,
+            "egress_allowlist": list(self.egress_allowlist),
             "daily_model_calls": self.daily_model_calls,
             "daily_model_requests": self.daily_model_requests,
             "daily_successful_model_calls": self.daily_successful_model_calls,
@@ -290,7 +304,7 @@ class AgentConfig:
         # leaves the operator believing a setting took effect when the
         # default is actually in force. Forward compatibility is via an
         # explicit code change adding the key here, not silent acceptance.
-        unknown = sorted(set(raw) - simple - {"quiet_hours", "scoring_weights"})
+        unknown = sorted(set(raw) - simple - {"quiet_hours", "scoring_weights", "egress_allowlist"})
         if unknown:
             raise ConfigError(
                 f"unknown config key(s): {', '.join(unknown)}; "
@@ -299,6 +313,8 @@ class AgentConfig:
         for key in simple:
             if key in raw:
                 kwargs[key] = raw[key]
+        if "egress_allowlist" in raw:
+            kwargs["egress_allowlist"] = raw["egress_allowlist"]
         if "quiet_hours" in raw:
             # Pass through (including None); __post_init__ validates/normalizes.
             kwargs["quiet_hours"] = raw["quiet_hours"]

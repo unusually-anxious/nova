@@ -46,7 +46,7 @@ def test_create_defaults_and_get(store):
     job = make_job(store)
     assert job.state == "queued"
     assert job.project_id is None
-    assert job.autonomy_level == 2
+    assert job.autonomy_level == 3  # Kai loosening default
     assert job.trusted is False
     assert job.budget == {}
     assert job.checkpoint == {}

@@ -28,7 +28,7 @@ class TestScoringWeights:
 class TestAgentConfig:
     def test_defaults(self):
         cfg = AgentConfig()
-        assert cfg.autonomy_level == 1
+        assert cfg.autonomy_level == 3  # Kai 2026-12-31 trusted default
         # DeepSeek primary (chat/structured), GLM reasoning/fallback:
         # live-verified reasoning overhead truncates GLM small replies.
         assert cfg.primary_model == "DeepSeek-V4.1-Flash"
@@ -43,7 +43,7 @@ class TestAgentConfig:
 
     def test_from_file_missing_uses_defaults(self, tmp_ws):
         cfg = AgentConfig.from_file(tmp_ws / "config" / "app.json")
-        assert cfg.autonomy_level == 1
+        assert cfg.autonomy_level == 3  # Kai 2026-12-31 trusted default
 
     def test_from_file_roundtrip(self, tmp_ws):
         path = tmp_ws / "config" / "app.json"
