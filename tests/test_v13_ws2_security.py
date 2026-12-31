@@ -148,7 +148,12 @@ def test_a3_allowed_declared_commands_run(ws_root, client):
                  ["pytest", "-q", "-p", "no:cacheprovider", "test_ok.py"]):
         result = runners.run_declared(argv, timeout=60)
         assert result["exit_code"] == 0, (argv, result)
-        assert result["gate_not_sandbox"] is True
+        # A1: sandboxed on Linux+bubblewrap, gate-only elsewhere;
+        # the label must match reality either way (no silent claim).
+        assert result["gate_not_sandbox"] is (
+            result["sandbox_tier"] != "sandbox")
+        if result["sandbox_tier"] == "sandbox":
+            assert result["egress_mode"] == "netns-blocked"
     result = client.call("proc.exec", {"argv": ["echo", "ok"]})
     assert result["state"] == "succeeded"
     caps = client.call("capabilities.get")["capabilities"]

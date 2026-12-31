@@ -7,12 +7,14 @@ network access.  Runs record evidence; a non-zero exit also appends a
 hypothesis-class :class:`FailureRecord` (diagnosis is a placeholder
 until evidence proves a root cause -- blueprint 9.1).
 
-``run_declared`` is a classification GATE, NOT A SANDBOX: it uses the
-single shared classifier (nova.command_classifier, identical to the
-compute agent's proc.exec gate -- make/npm/npx/node denied outright,
-inline code / installer modules / git -c denied in every spelling).
-An allowed declared command still runs workspace code as the host
-user; only a VM tier contains it.
+``run_declared`` classification is a GATE; A1 adds an OS sandbox
+under it: on Linux with bubblewrap, runner subprocesses execute in
+namespaces (workspace-only writable, system read-only, network
+namespace isolated). Policy via NOVA_SANDBOX=on|auto|off (default
+auto): "on" fails closed without bubblewrap; "auto"/"off" without
+it are gate-only and labelled as such in every result -- no silent
+downgrade. Termux/Windows have no bubblewrap: gate-only there, VM
+tier remains the strong boundary.
 """
 from __future__ import annotations
 
@@ -32,6 +34,7 @@ from nova.coding.workspace import (CodingError, allowlisted_env,
                                    neutralise_git_argv, scrubbed_env)
 from nova.command_classifier import ALLOWED_PROGRAMS, classify_declared
 from nova.compute.evidence import FailureRecord
+from nova.compute.sandbox import apply_policy, policy_from_env
 _EXCERPT_CAP = 8000
 _MAX_COMPILE_FILES = 2000
 _SKIP_DIRS = frozenset({
@@ -120,8 +123,13 @@ class Runners:
                 hooks_dir=Path(self.ws.state_dir) / "hooks",
                 worktree=self.ws.root)
         start = time.monotonic()
+        try:
+            wrapped = apply_policy(policy_from_env(), argv, self.ws.root,
+                                   cwd or self.ws.root, _scrubbed_env())
+        except RuntimeError as exc:
+            raise CodingError(str(exc))
         proc = subprocess.Popen(
-            argv, cwd=str(cwd or self.ws.root), env=_scrubbed_env(),
+            wrapped.argv, cwd=wrapped.cwd, env=wrapped.env or None,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
             start_new_session=True)
         timed_out = False
@@ -141,6 +149,9 @@ class Runners:
                 proc.kill()
             stdout, stderr = proc.communicate()
         return {"argv": argv,
+                "sandbox_tier": wrapped.tier,
+                "egress_mode": wrapped.egress_mode,
+                "sandbox_disclosure": wrapped.disclosure,
                 "exit_code": proc.returncode if not timed_out else None,
                 "stdout": stdout or "", "stderr": stderr or "",
                 "duration": round(time.monotonic() - start, 3),
@@ -355,7 +366,10 @@ class Runners:
         run = self._run(resolved_argv, timeout=timeout, cwd=run_cwd)
         result = {"kind": "command", "argv": argv,
                   "category": result_cls.category,
-                  "gate_not_sandbox": True,
+                  "gate_not_sandbox": run.get("sandbox_tier") != "sandbox",
+                  "sandbox_tier": run.get("sandbox_tier"),
+                  "egress_mode": run.get("egress_mode"),
+                  "sandbox_disclosure": run.get("sandbox_disclosure"),
                   "exit_code": run.get("exit_code"),
                   "stdout_excerpt": (run.get("stdout") or "")[-_EXCERPT_CAP:],
                   "stderr_excerpt": (run.get("stderr") or "")[-_EXCERPT_CAP:]}

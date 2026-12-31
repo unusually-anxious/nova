@@ -36,6 +36,8 @@ from nova.command_classifier import (classify_declared, classify_program,
 from .protocol import (METHOD_CATALOG, SessionGrant, SessionGuard,
                        build_response, method_info, negotiate_version,
                        params_hash, validate_envelope)
+from .egress_proxy import EgressProxy
+from .sandbox import apply_policy, policy_from_env, sandbox_available
 from .types import (PROTOCOL_VERSION, BackendKind, Capabilities, ComputeError,
                     IsolationTier)
 
@@ -178,6 +180,7 @@ class Agent:
                  workspace_id: str = "default",
                  audit_path=None,
                  backend_kind: BackendKind = BackendKind.LOCAL_AGENT,
+                 sandbox_policy: Optional[str] = None,
                  host_os: str = "linux",
                  protocol_versions=(PROTOCOL_VERSION,)) -> None:
         self.workspace_root = Path(workspace_root).resolve()
@@ -206,6 +209,14 @@ class Agent:
         self._audit_total = 0
         self._audit_lock = threading.Lock()
         self._audit_path = Path(audit_path) if audit_path else None
+        # A1/A2: sandbox policy on|auto|off (env NOVA_SANDBOX).
+        # VM tiers are already contained; sandbox applies to
+        # local/proot/none tiers. No silent downgrade: policy=on
+        # fails closed, auto labels gate-only honestly.
+        self.sandbox_policy = (sandbox_policy
+                               or policy_from_env()).lower()
+        self._egress_proxy = None
+        self._egress_proxy_lock = threading.Lock()
 
     # ------------------------------------------------------------------
     # Handshake / capabilities
@@ -219,6 +230,12 @@ class Agent:
         caps["shell_enabled"] = self.shell_enabled
         caps["egress_allowlist"] = list(self.egress_allowlist)
         caps["workspace_id"] = self.workspace_id
+        caps["sandbox_policy"] = self.sandbox_policy
+        caps["sandbox_available"] = sandbox_available()
+        caps["egress_enforcement"] = (
+            "netns-blocked default; proxy-cooperative for "
+            "allowlisted network ops" if sandbox_available()
+            else "classification-only (no sandbox on this host)")
         if self.tier not in VM_TIERS:
             caps["disclosure"] = (PROOT_DISCLOSURE
                                   if self.tier is IsolationTier.PROOT
@@ -856,6 +873,31 @@ class Agent:
                 env = scrubbed_env()
             else:
                 env = scrub_env()
+            sandbox_info = {"tier": "vm", "egress_mode": "vm-boundary",
+                            "disclosure": "hypervisor VM boundary"}
+            run_argv = argv
+            if not self._is_vm_tier:
+                network = op.category.startswith("network")
+                proxy_url = None
+                if network and self.egress_allowlist:
+                    proxy_url = self._ensure_egress_proxy()
+                shell_argv = (["/bin/sh", "-c", argv[0]] if shell
+                              else argv)
+                try:
+                    wrapped = apply_policy(
+                        self.sandbox_policy, shell_argv,
+                        self.workspace_root, cwd, env,
+                        network=network, proxy_url=proxy_url)
+                except RuntimeError as exc:
+                    raise ComputeError("POLICY_DENIED", str(exc))
+                run_argv = wrapped.argv
+                cwd = Path(wrapped.cwd)
+                env = wrapped.env or env
+                shell = False
+                sandbox_info = {"tier": wrapped.tier,
+                                "egress_mode": wrapped.egress_mode,
+                                "disclosure": wrapped.disclosure}
+            op.sandbox_info = sandbox_info
             popen_kw: dict = dict(cwd=str(cwd), env=env,
                                   stdin=subprocess.DEVNULL,
                                   stdout=subprocess.PIPE,
@@ -863,7 +905,8 @@ class Agent:
             if os.name == "posix":
                 popen_kw["start_new_session"] = True  # own process group
             try:
-                proc = subprocess.Popen(argv[0] if shell else argv, **popen_kw)
+                proc = subprocess.Popen(run_argv[0] if shell else run_argv,
+                                        **popen_kw)
             except FileNotFoundError:
                 detail = f"program not found: {argv[0]}"
                 proc = None
@@ -913,6 +956,7 @@ class Agent:
             "category": op.category, "detail": detail,
             "duration_ms": int((time.monotonic() - started) * 1000),
             "deadline_ms": deadline_ms,
+            "sandbox": getattr(op, "sandbox_info", None),
         }
         # Terminal state+result publish atomically: status/cancel must
         # never observe a terminal state with no result (or vice versa),
@@ -1042,6 +1086,13 @@ class Agent:
         if result:
             evidence["exit_status"] = result.get("exit_code")
         return {"state": state, "evidence": evidence}
+
+    def _ensure_egress_proxy(self) -> str:
+        with self._egress_proxy_lock:
+            if self._egress_proxy is None:
+                self._egress_proxy = EgressProxy(self.egress_allowlist)
+                self._egress_proxy.start()
+            return self._egress_proxy.url
 
     def emergency_stop(self) -> dict:
         """Cancel every in-flight op (process-group kill); audited (C.8)."""
