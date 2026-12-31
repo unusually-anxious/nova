@@ -126,7 +126,7 @@ The codebase is plain Python + FastAPI with a vanilla HTML/JS dashboard —
 no framework build, bounded dependencies in
 [`requirements.txt`](requirements.txt), project metadata in
 [`pyproject.toml`](pyproject.toml). The database schema is versioned
-(currently v5, additive migrations with integrity checks); upgrading
+(currently v6, additive migrations with integrity checks); upgrading
 keeps your existing conversations and memory. Architecture and phase
 history are documented in [`docs/`](docs/), starting with
 [`docs/TESTING_LAUNCH.md`](docs/TESTING_LAUNCH.md) and

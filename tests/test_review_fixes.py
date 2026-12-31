@@ -268,7 +268,7 @@ def test_v4_database_rebuilds_stale_message_fts(tmp_path):
     conn.close()
     assert stale
     upgraded = Database(path)
-    assert upgraded.schema_version() == 5
+    assert upgraded.schema_version() == 6
     assert upgraded.query(
         "SELECT rowid FROM messages_fts WHERE messages_fts MATCH 'tokenxyz'") == []
     assert upgraded.query(

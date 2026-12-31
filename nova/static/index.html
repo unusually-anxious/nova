@@ -2241,9 +2241,16 @@ async function loadGoals() {
     if (g.status === "active") {
       d.appendChild(button("Plan with model", () => planGoal(g.id)));
     }
-    if (g.status === "planned" || g.status === "active") {
+    if (g.status === "planned" || g.status === "active" || g.status === "plan_review") {
       d.appendChild(button("Replan", () => replanGoal(g.id)));
     }
+    if (g.status === "plan_review") {
+      d.append(el("div", "muted",
+        "Plan awaiting your review — nothing runs until you approve it."),
+        button("Approve plan", () => decidePlan(g.id, true)),
+        button("Reject plan", () => decidePlan(g.id, false)));
+    }
+    d.appendChild(button("View trace", () => viewTrace(g.id, d)));
     (g.tasks || []).forEach((t) => {
       const row = el("div", "muted",
         (t.status || "?") + " · " + (t.description || t.id) +
@@ -2272,10 +2279,25 @@ async function decideGoal(id, approved) {
     loadGoals();
   } catch (e) { reportError(e); }
 }
+async function decidePlan(id, approved) {
+  try {
+    await sensitiveApi("/api/goals/" + encodeURIComponent(id) + "/approve-plan",
+      "POST", { approved: approved });
+    toast(approved ? "Plan approved" : "Plan rejected");
+    loadGoals();
+  } catch (e) { reportError(e); }
+}
+async function viewTrace(id, host) {
+  try {
+    const out = await api("/api/goals/" + encodeURIComponent(id) + "/trace");
+    const pre = el("pre", "muted", JSON.stringify(out.traces, null, 2).slice(0, 8000));
+    host.appendChild(pre);
+  } catch (e) { reportError(e); }
+}
 async function planGoal(id) {
   try {
     const out = await sensitiveApi("/api/goals/" + encodeURIComponent(id) + "/plan", "POST");
-    toast(out.tasks.length + " tasks planned");
+    toast(out.tasks.length + " tasks planned — review the plan to approve");
     loadGoals();
   } catch (e) { reportError(e); }
 }

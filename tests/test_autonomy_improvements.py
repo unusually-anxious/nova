@@ -54,6 +54,10 @@ async def test_approve_then_plan_unplanned_goal_creates_tasks(tmp_ws):
     assert planned and planned[0]["goal_id"] == goal["goal_id"]
     tasks = eng.list_tasks(goal["goal_id"])
     assert len(tasks) == 1 and tasks[0]["tool_name"] == "note_write"
+    # Grok item 3: auto-planned steps await plan approval, not execution.
+    assert tasks[0]["status"] == "queued"
+    assert eng.list_goals(status="plan_review")[0]["tasks"]
+    eng.approve_plan(goal["goal_id"], approved=True)
     assert eng.list_goals(status="planned")[0]["tasks"]
     db.close()
 
@@ -327,6 +331,10 @@ async def test_replanned_goal_can_reach_done(tmp_ws):
     eng.approve_goal(goal["goal_id"], True)
     await eng.plan_goal(goal["goal_id"])
     await eng.replan_goal(goal["goal_id"])
+    # Replanned steps require plan approval before they can run.
+    assert db.query_one("SELECT status FROM goals WHERE id=?",
+                        (goal["goal_id"],))["status"] == "plan_review"
+    eng.approve_plan(goal["goal_id"], approved=True)
     await eng.run_cycle()
     assert db.query_one("SELECT status FROM goals WHERE id=?",
                         (goal["goal_id"],))["status"] == "done"

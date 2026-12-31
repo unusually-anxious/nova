@@ -132,7 +132,7 @@ CREATE TABLE IF NOT EXISTS goals(
   title TEXT NOT NULL,
   description TEXT NOT NULL DEFAULT '',
   status TEXT NOT NULL DEFAULT 'proposed'
-    CHECK(status IN ('proposed','active','planned','done','abandoned')),
+    CHECK(status IN ('proposed','active','plan_review','planned','done','abandoned')),
   priority REAL NOT NULL DEFAULT 0.5 CHECK(priority >= 0 AND priority <= 1),
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
@@ -200,6 +200,15 @@ CREATE TABLE IF NOT EXISTS decision_log(
 );
 CREATE INDEX IF NOT EXISTS idx_decision_log_time ON decision_log(created_at);
 
+CREATE TABLE IF NOT EXISTS goal_traces(
+  id INTEGER PRIMARY KEY,
+  goal_id TEXT NOT NULL REFERENCES goals(id),
+  kind TEXT NOT NULL,
+  detail_json TEXT NOT NULL DEFAULT '{}',
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_goal_traces_goal ON goal_traces(goal_id, id);
+
 CREATE TABLE IF NOT EXISTS usage_log(
   id INTEGER PRIMARY KEY,
   model TEXT NOT NULL,
@@ -235,7 +244,7 @@ CREATE TABLE IF NOT EXISTS sessions(
 """
 
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 
 class MigrationError(RuntimeError):
@@ -509,8 +518,49 @@ def _migrate_v4_to_v5(conn: sqlite3.Connection) -> None:
     conn.execute("INSERT INTO messages_fts(messages_fts) VALUES ('rebuild')")
 
 
+def _migrate_v5_to_v6(conn: sqlite3.Connection) -> None:
+    """Plan-approval state + replayable autonomy traces. Additive.
+
+    goals gains 'plan_review' (planned steps await user approval before
+    any execution); goal_traces persists planner prompt, raw plan, step
+    results and replans per goal (secret-scrubbed at write time).
+    """
+    conn.execute(
+        """
+        CREATE TABLE goals_new(
+          id TEXT PRIMARY KEY,
+          title TEXT NOT NULL,
+          description TEXT NOT NULL DEFAULT '',
+          status TEXT NOT NULL DEFAULT 'proposed'
+            CHECK(status IN ('proposed','active','plan_review','planned',
+                             'done','abandoned')),
+          priority REAL NOT NULL DEFAULT 0.5 CHECK(priority >= 0 AND priority <= 1),
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        )
+        """)
+    conn.execute(
+        "INSERT INTO goals_new(id, title, description, status, priority,"
+        " created_at, updated_at)"
+        " SELECT id, title, description, status, priority, created_at,"
+        " updated_at FROM goals")
+    conn.execute("DROP TABLE goals")
+    conn.execute("ALTER TABLE goals_new RENAME TO goals")
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS goal_traces("
+        " id INTEGER PRIMARY KEY,"
+        " goal_id TEXT NOT NULL REFERENCES goals(id),"
+        " kind TEXT NOT NULL,"
+        " detail_json TEXT NOT NULL DEFAULT '{}',"
+        " created_at TEXT NOT NULL)")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_goal_traces_goal"
+        " ON goal_traces(goal_id, id)")
+
+
 _MIGRATIONS = {2: _migrate_v1_to_v2, 3: _migrate_v2_to_v3,
-               4: _migrate_v3_to_v4, 5: _migrate_v4_to_v5}
+               4: _migrate_v3_to_v4, 5: _migrate_v4_to_v5,
+               6: _migrate_v5_to_v6}
 
 
 class Database:
