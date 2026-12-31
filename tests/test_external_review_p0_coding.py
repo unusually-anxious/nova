@@ -105,11 +105,13 @@ def test_conftest_isolates_coding_state(tmp_path):
     assert str(Path.home()) not in root
 
 
-def test_pyproject_metadata_no_license_choice():
+def test_pyproject_metadata_mit_license_choice():
     text = (Path(__file__).parent.parent / "pyproject.toml").read_text()
     assert 'requires-python = ">=3.10"' in text
-    assert "license" not in text.split("[project]")[1].split("[")[0] \
-        .replace("no license is declared", "")
+    assert 'license = { text = "MIT" }' in text
+    license_text = (Path(__file__).parent.parent / "LICENSE").read_text()
+    assert license_text.startswith("MIT License")
+    assert "Copyright (c) 2026 Kaitlyn Chavez" in license_text
     assert "[tool.ruff]" in text and "[tool.mypy]" in text
     pyproject = (Path(__file__).parent.parent / "pyproject.toml").read_text()
     assert "faulthandler_timeout = 120" in pyproject
