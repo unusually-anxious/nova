@@ -1041,13 +1041,22 @@ def register_dev_routes(app, *, get_actor, get_core, get_auth, stepup_header,
     def _lesson_action(core, entry_id: str, action: str):
         from nova.coding.dev_memory import DevMemoryError
         memory = paths(core).dev_memory(create=True)
+        # F-B7: curation requires a server-minted user token when the
+        # core has an actor authority (route auth/step-up already ran).
+        authority = getattr(core, "actor_authority", None)
+        token = authority.mint("user", "dev-dashboard") if authority else None
+        if authority is not None:
+            memory.actor_authority = authority
         try:
             if action == "approve":
-                entry = memory.approve(entry_id, actor="user")
+                entry = memory.approve(entry_id, actor="user",
+                                       actor_token=token)
             elif action == "reject":
-                entry = memory.reject(entry_id, actor="user")
+                entry = memory.reject(entry_id, actor="user",
+                                      actor_token=token)
             elif action == "delete":
-                entry = memory.delete(entry_id, actor="user")
+                entry = memory.delete(entry_id, actor="user",
+                                      actor_token=token)
             elif action == "pin":
                 current = memory.get(entry_id)
                 if current is None:

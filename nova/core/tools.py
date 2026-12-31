@@ -43,6 +43,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from nova.config import AgentConfig
+from nova.core.actor_auth import ActorAuthError
 from nova.core.cancellation import CancellationToken, OperationCancelled
 from nova.core.schema_validation import SchemaError, validate_args, validate_schema
 from nova.db import Database
@@ -51,7 +52,7 @@ logger = logging.getLogger(__name__)
 
 TOOL_NAME_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 APPROVAL_TTL_HOURS = 24
-VALID_ACTORS = ("user", "agent")
+VALID_ACTORS = ("user", "user_delegated", "agent")
 VALID_RISK = ("low", "medium", "sensitive")
 
 
@@ -362,6 +363,10 @@ class ToolRegistry:
         self._active_tasks: dict[str, tuple[Any, Any]] = {}
         self.execution_timeout_seconds: float | None = None
         self.recovery_lease_seconds: float | None = None
+        # F-B7: when set (AgentCore wires it in production), privileged
+        # actor kinds (user / user_delegated) must present a valid
+        # server-minted actor token; a bare string is refused.
+        self.actor_authority = None
 
     def _timeout_for(self, spec: ToolSpec) -> float:
         for value in (spec.timeout_seconds, self.execution_timeout_seconds,
@@ -499,7 +504,7 @@ class ToolRegistry:
     def _gate(self, actor: str, risk_class: str) -> str:
         if actor not in VALID_ACTORS:
             raise PermissionDenied(f"unknown actor {actor!r}")
-        if actor == "user":
+        if actor in ("user", "user_delegated"):
             return "allow" if risk_class != "sensitive" else "approval"
         level = self.config.autonomy_level
         if risk_class == "sensitive":
@@ -696,10 +701,25 @@ class ToolRegistry:
         args: dict,
         intent_id: str | None = None,
         source: str = "conversation",
+        actor_token: str | None = None,
     ) -> dict:
         if actor not in VALID_ACTORS:
             self._audit(str(actor), "tool_denied", f"{tool_name}: unknown actor")
             raise PermissionDenied(f"unknown actor {actor!r}")
+        if self.actor_authority is not None:
+            try:
+                self.actor_authority.require(actor, actor_token)
+            except ActorAuthError as exc:
+                self._audit(actor, "tool_denied",
+                            f"{tool_name}: actor authentication failed: {exc}")
+                raise PermissionDenied(str(exc)) from exc
+        elif actor == "user_delegated":
+            # Delegated identity only exists as a minted token; without
+            # an authority there is nothing to verify it against.
+            self._audit(actor, "tool_denied",
+                        f"{tool_name}: user_delegated requires actor auth")
+            raise PermissionDenied(
+                "user_delegated requires an actor authority")
         if self._emergency_active():
             self._audit(actor, "tool_denied", f"{tool_name}: emergency stop active")
             raise EmergencyStopped("emergency stop is active")

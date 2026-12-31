@@ -101,6 +101,15 @@ class AgentCore:
         from nova.files import FileManager, register_file_tools
         self.files = FileManager(Path(self.config.data_dir) / "files")
         register_file_tools(self.tools, self.files)
+        # F-B7 actor authentication: one server-side authority for the
+        # tool registry, memory boundaries, and conversation.  Secret
+        # lives in the data dir (0600), never in model/tool context.
+        from nova.core.actor_auth import ActorAuthority
+        self.actor_authority = ActorAuthority.from_secret_file(
+            Path(self.config.data_dir) / "actor_secret")
+        self.tools.actor_authority = self.actor_authority
+        self.memory.actor_authority = self.actor_authority
+        self.conversation.actor_authority = self.actor_authority
         self.conversation.tool_registry = self.tools
         self.conversation.file_manager = self.files
         self.mcp = McpBridge(self.tools)

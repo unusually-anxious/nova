@@ -163,6 +163,9 @@ def sanitize_fts_query(query: str, mode: str = "or") -> str:
 class MemoryStore:
     def __init__(self, db: Database) -> None:
         self.db = db
+        # F-B7: when set, user-approval boundaries require a valid
+        # server-minted actor token, not a bare actor="user" string.
+        self.actor_authority = None
 
     # -- internal helpers ------------------------------------------------------
 
@@ -241,12 +244,20 @@ class MemoryStore:
         if actor not in _ACTORS:
             raise MemoryError(f"unknown actor {actor!r}")
 
-    @staticmethod
-    def _require_user(actor: str | None, action: str) -> None:
+    def _require_user(self, actor: str | None, action: str,
+                      actor_token: str | None = None) -> None:
         if actor != "user":
             raise MemoryError(
                 f"{action} requires explicit user approval "
                 f"(actor='user'); refusing actor={actor!r}")
+        if self.actor_authority is not None:
+            from nova.core.actor_auth import ActorAuthError
+            try:
+                self.actor_authority.require("user", actor_token)
+            except ActorAuthError as exc:
+                raise MemoryError(
+                    f"{action} requires authenticated user actor: {exc}"
+                ) from exc
 
     # -- evidence validation ---------------------------------------------------
 
@@ -464,14 +475,15 @@ class MemoryStore:
             " OR (status = 'superseded' AND superseded_by IS NULL)"
             " ORDER BY id LIMIT ?", (limit,))
 
-    def approve_pending(self, memory_id: int, *, actor: str | None = None) -> dict:
+    def approve_pending(self, memory_id: int, *, actor: str | None = None,
+                     actor_token: str | None = None) -> dict:
         """User approval: quarantined candidate becomes live.
 
         Refuses if the candidate still has pending contradictions — those
         must be resolved explicitly so approval cannot bypass review.
         Never activates a deleted/superseded row.
         """
-        self._require_user(actor, "approve_pending")
+        self._require_user(actor, "approve_pending", actor_token)
         with self.db.tx():
             row = self.get(memory_id)
             if not row or not self.is_quarantined(row):
@@ -489,9 +501,10 @@ class MemoryStore:
                 raise MemoryError(f"memory {memory_id} is not pending review")
             return self.get(memory_id)
 
-    def reject_pending(self, memory_id: int, *, actor: str | None = None) -> dict:
+    def reject_pending(self, memory_id: int, *, actor: str | None = None,
+                     actor_token: str | None = None) -> dict:
         """User rejection: quarantined candidate is deleted, never live."""
-        self._require_user(actor, "reject_pending")
+        self._require_user(actor, "reject_pending", actor_token)
         with self.db.tx():
             row = self.get(memory_id)
             if not row or not self.is_quarantined(row):
@@ -591,7 +604,8 @@ class MemoryStore:
                       f"memory {old_id} active -> superseded by {new_id}")
             return new_id
 
-    def delete(self, memory_id: int, *, actor: str | None = None) -> None:
+    def delete(self, memory_id: int, *, actor: str | None = None,
+               actor_token: str | None = None) -> None:
         """User-controlled soft delete; FTS index drops it immediately.
 
         An explicit agent actor is refused; the legacy no-actor call is
@@ -600,13 +614,18 @@ class MemoryStore:
         self._check_actor(actor)
         if actor == "agent":
             raise MemoryError("agent actor cannot delete memories")
+        if self.actor_authority is not None:
+            self._require_user(actor or "user", "delete", actor_token)
         self._delete_row(memory_id, actor or "user", "explicit delete")
 
-    def purge(self, memory_id: int, *, actor: str | None = None) -> None:
+    def purge(self, memory_id: int, *, actor: str | None = None,
+               actor_token: str | None = None) -> None:
         """User-controlled hard delete (privacy path)."""
         self._check_actor(actor)
         if actor == "agent":
             raise MemoryError("agent actor cannot purge memories")
+        if self.actor_authority is not None:
+            self._require_user(actor or "user", "purge", actor_token)
         with self.db.tx():
             self.db.execute(
                 "DELETE FROM memory_contradictions WHERE existing_memory_id = ?"
@@ -622,6 +641,8 @@ class MemoryStore:
         self._check_actor(actor)
         if actor == "agent":
             raise MemoryError("agent actor cannot purge memories")
+        if self.actor_authority is not None:
+            self._require_user(actor or "user", "purge", actor_token)
         with self.db.tx():
             rows = self.db.query("SELECT id FROM memories ORDER BY id")
             for row in rows:
@@ -629,7 +650,8 @@ class MemoryStore:
             return len(rows)
 
     def correct(self, memory_id: int, new_content: str, *,
-                actor: str | None = None) -> None:
+                actor: str | None = None,
+                actor_token: str | None = None) -> None:
         """User correction: re-stamps origin/evidence, audited (B1).
 
         Requires explicit ``actor="user"``: without it any core caller
@@ -637,7 +659,7 @@ class MemoryStore:
         row stays quarantined after correction — correction is not
         approval. Deleted/superseded rows cannot be corrected back to life.
         """
-        self._require_user(actor, "correct")
+        self._require_user(actor, "correct", actor_token)
         if not isinstance(new_content, str):
             raise MemoryError("corrected content must be a string")
         new_content = new_content.strip()
@@ -750,7 +772,8 @@ class MemoryStore:
             " WHERE c.status = ? ORDER BY c.created_at, c.rowid", (status,))
 
     def resolve_contradiction(self, contradiction_id: int, accept: bool, *,
-                              actor: str | None = None) -> dict:
+                              actor: str | None = None,
+                              actor_token: str | None = None) -> dict:
         """Explicit user decision on a quarantined candidate (A4).
 
         Requires ``actor="user"``. Accept: candidate becomes live, the
@@ -765,7 +788,7 @@ class MemoryStore:
         is marked rejected, the existing memory is untouched, and the
         result says why.
         """
-        self._require_user(actor, "resolve_contradiction")
+        self._require_user(actor, "resolve_contradiction", actor_token)
         if not isinstance(accept, bool):
             raise MemoryError("accept must be a boolean")
         with self.db.tx():
@@ -950,7 +973,8 @@ class MemoryStore:
 
     def export_all(self, include_inactive: bool = False, *,
                    include_pending_review: bool = False,
-                   actor: str | None = None) -> str:
+                   actor: str | None = None,
+                   actor_token: str | None = None) -> str:
         """Export live memories by default.
 
         Quarantined and deleted/superseded content is excluded unless
@@ -959,7 +983,7 @@ class MemoryStore:
         """
         self._check_actor(actor)
         if include_inactive:
-            self._require_user(actor, "export_all(include_inactive=True)")
+            self._require_user(actor, "export_all(include_inactive=True)", actor_token)
             rows = self.db.query("SELECT * FROM memories ORDER BY id")
         elif include_pending_review:
             rows = self.db.query(

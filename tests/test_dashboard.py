@@ -307,7 +307,9 @@ class TestGoalsAndOps:
             risk_class="sensitive", idempotent=True))
         core.tools.set_permission("sensitive_probe", True)
         with pytest.raises(ApprovalRequired) as excinfo:
-            asyncio.run(core.tools.execute("user", "sensitive_probe", {}))
+            asyncio.run(core.tools.execute(
+                "user", "sensitive_probe", {},
+                actor_token=core.actor_authority.mint("user", "test")))
         op_id = excinfo.value.op_id
         assert ran == []
 

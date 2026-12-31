@@ -1069,6 +1069,18 @@ def _emergency_active(core) -> bool:
     return core.db.get_setting("emergency_stop") == "1"
 
 
+def _user_actor_token(core, origin: str = "dashboard"):
+    """F-B7: mint a server-side user actor token after auth checks.
+
+    Returns None for cores without an authority (legacy/test doubles);
+    boundaries with an authority configured refuse bare actor strings.
+    """
+    authority = getattr(core, "actor_authority", None)
+    if authority is None:
+        return None
+    return authority.mint("user", origin)
+
+
 def _require_not_emergency(core, what: str) -> None:
     if _emergency_active(core):
         raise HTTPException(
@@ -1672,7 +1684,11 @@ def create_app() -> FastAPI:
         fn = getattr(core.memory, "resolve_contradiction", None)
         if not callable(fn):
             raise HTTPException(501, "contradiction review not available in this core")
-        result = fn(contradiction_id, body.accept, actor="user")
+        try:
+            result = fn(contradiction_id, body.accept, actor="user",
+                        actor_token=_user_actor_token(core))
+        except TypeError:
+            result = fn(contradiction_id, body.accept, actor="user")
         return result if isinstance(result, dict) else {"ok": True, "result": result}
 
     @app.get("/api/memories/pending-review")
@@ -1689,7 +1705,8 @@ def create_app() -> FastAPI:
         auth.check("POST", f"memories/pending-review/{memory_id}/approve",
                    actor, _stepup(request), force_sensitive=True, params={})
         _require_not_emergency(core, "memory writes")
-        return core.memory.approve_pending(memory_id, actor="user")
+        return core.memory.approve_pending(memory_id, actor="user",
+                                           actor_token=_user_actor_token(core))
 
     @app.post("/api/memories/pending-review/{memory_id}/reject")
     async def reject_pending(memory_id: int, request: Request,
@@ -1699,7 +1716,8 @@ def create_app() -> FastAPI:
         auth.check("POST", f"memories/pending-review/{memory_id}/reject",
                    actor, _stepup(request), force_sensitive=True, params={})
         _require_not_emergency(core, "memory writes")
-        return core.memory.reject_pending(memory_id, actor="user")
+        return core.memory.reject_pending(memory_id, actor="user",
+                                          actor_token=_user_actor_token(core))
 
     @app.post("/api/memories/export")
     async def export_memories(request: Request, body: ExportBody | None = None,
@@ -1716,7 +1734,8 @@ def create_app() -> FastAPI:
         # export_all(); older ones always exported everything.
         export_all = core.memory.export_all
         try:
-            payload = export_all(include_inactive=include_inactive, actor="user")
+            payload = export_all(include_inactive=include_inactive, actor="user",
+                                 actor_token=_user_actor_token(core))
         except TypeError:
             if include_inactive:
                 payload = export_all()
@@ -1750,7 +1769,8 @@ def create_app() -> FastAPI:
         _require_not_emergency(core, "memory writes")
         if core.memory.get(memory_id) is None:
             raise HTTPException(404, f"memory {memory_id} not found")
-        core.memory.correct(memory_id, body.content, actor="user")
+        core.memory.correct(memory_id, body.content, actor="user",
+                            actor_token=_user_actor_token(core))
         return core.memory.get(memory_id)
 
     @app.post("/api/memories/{memory_id}/supersede")
@@ -1777,7 +1797,8 @@ def create_app() -> FastAPI:
         _require_not_emergency(core, "memory writes")
         if core.memory.get(memory_id) is None:
             raise HTTPException(404, f"memory {memory_id} not found")
-        core.memory.delete(memory_id, actor="user")
+        core.memory.delete(memory_id, actor="user",
+                           actor_token=_user_actor_token(core))
         return {"ok": True}
 
     @app.delete("/api/memories")
@@ -1794,7 +1815,8 @@ def create_app() -> FastAPI:
         # ("database disk image is malformed") on this schema.
         rows = core.db.query("SELECT id FROM memories")
         for row in rows:
-            core.memory.purge(row["id"], actor="user")
+            core.memory.purge(row["id"], actor="user",
+                              actor_token=_user_actor_token(core))
         count = len(rows)
         auth.audit(actor["session_hash"], "memories_purged", f"{count} hard-deleted")
         return {"ok": True, "deleted": count, "purged": count}
