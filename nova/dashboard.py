@@ -247,7 +247,7 @@ class AuthorizationService:
                 and parts[2] == "decide":
             sensitive = True  # trait proposals change personality
         elif method == "POST" and len(parts) == 3 and parts[0] == "goals" \
-                and parts[2] in ("approve", "plan", "replan"):
+                and parts[2] in ("approve", "approve-plan", "plan", "replan"):
             sensitive = True  # plan = model spend + task creation (B7)
         elif method == "POST" and len(parts) == 3 and parts[0] == "tasks" \
                 and parts[2] == "retry":
@@ -1933,16 +1933,42 @@ def create_app() -> FastAPI:
                    params=_params(body))
         _require_not_emergency(core, "goal approval")
         result = core.autonomy.approve_goal(goal_id, body.approved)
-        # Approval already required step-up. Planning here does not skip
-        # the tool gate: it only creates tasks the autonomy loop may run
-        # under the current autonomy level, quiet hours, and approvals.
+        # Grok item 3: approving the goal only authorizes planning.
+        # Steps land in 'plan_review' (tasks queued, nothing executes)
+        # until Kai reviews and approves the plan itself.
         if body.approved:
             try:
-                tasks = await core.autonomy.plan_goal(goal_id)
-                result = {**result, "status": "planned", "tasks": tasks}
+                tasks = await core.autonomy.plan_goal(
+                    goal_id, require_plan_approval=True)
+                result = {**result, "status": "plan_review",
+                          "tasks": tasks}
             except (PermissionError, ValueError) as exc:
                 result = {**result, "plan_error": str(exc)}
         return result
+
+    @app.post("/api/goals/{goal_id}/approve-plan")
+    async def approve_plan(goal_id: str, body: ApproveBody,
+                           request: Request,
+                           actor: dict = Depends(get_actor),
+                           core: AgentCore = Depends(get_core),
+                           auth: AuthorizationService = Depends(get_auth)):
+        # Releasing a plan authorizes autonomous tool execution: step-up.
+        auth.check("POST", f"goals/{goal_id}/approve-plan", actor,
+                   _stepup(request), params=_params(body))
+        _require_not_emergency(core, "plan approval")
+        try:
+            return core.autonomy.approve_plan(goal_id, body.approved)
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+
+    @app.get("/api/goals/{goal_id}/trace")
+    async def goal_trace(goal_id: str,
+                         actor: dict = Depends(get_actor),
+                         core: AgentCore = Depends(get_core)):
+        # Replayable autonomy trace (Grok item 8), secret-scrubbed at
+        # write time; exportable as JSON for debugging a bad plan.
+        return {"goal_id": goal_id,
+                "traces": core.autonomy.list_traces(goal_id)}
 
     @app.post("/api/goals/{goal_id}/plan")
     async def plan_goal(goal_id: str, request: Request,
@@ -1952,7 +1978,9 @@ def create_app() -> FastAPI:
         # Planning spends model budget and creates executable tasks: step-up.
         auth.check("POST", f"goals/{goal_id}/plan", actor, _stepup(request), params={})
         _require_not_emergency(core, "goal planning (model spend)")
-        return {"tasks": await core.autonomy.plan_goal(goal_id)}
+        return {"tasks": await core.autonomy.plan_goal(
+            goal_id, require_plan_approval=True),
+            "status": "plan_review"}
 
     @app.post("/api/goals/{goal_id}/replan")
     async def replan_goal(goal_id: str, request: Request,

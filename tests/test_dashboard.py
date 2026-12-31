@@ -275,13 +275,27 @@ class TestGoalsAndOps:
                           params={"approved": True})
         approved = client.post(f"/api/goals/{goal['goal_id']}/approve", headers=stepped,
                                json={"approved": True}).json()
-        # Approval plans the goal so it can enter the autonomy loop.
-        assert approved["status"] == "planned"
+        # Grok item 3: goal approval only plans; steps await plan review.
+        assert approved["status"] == "plan_review"
         assert len(approved.get("tasks") or []) == 1
         listed = client.get("/api/goals", headers=headers).json()
         match = next(g for g in listed if g["id"] == goal["goal_id"])
-        assert match["status"] == "planned"
+        assert match["status"] == "plan_review"
         assert match["tasks"] and match["tasks"][0]["status"]
+        # Releasing the plan is step-up gated, then goal is planned.
+        assert client.post(f"/api/goals/{goal['goal_id']}/approve-plan",
+                           headers=headers,
+                           json={"approved": True}).status_code == 403
+        stepped = _stepup(client, headers, "POST",
+                          f"/api/goals/{goal['goal_id']}/approve-plan",
+                          params={"approved": True})
+        released = client.post(
+            f"/api/goals/{goal['goal_id']}/approve-plan",
+            headers=stepped, json={"approved": True}).json()
+        assert released["status"] == "planned"
+        trace = client.get(f"/api/goals/{goal['goal_id']}/trace",
+                           headers=headers).json()
+        assert any(t["kind"] == "plan" for t in trace["traces"])
         # Planning spends model budget + creates tasks: step-up required.
         assert client.post(f"/api/goals/{goal['goal_id']}/plan",
                            headers=headers).status_code == 403

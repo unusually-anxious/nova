@@ -269,7 +269,7 @@ def test_redact_and_ui_markers():
 
 def test_schema_v4():
     db = Database()
-    assert db.schema_version() == 5
+    assert db.schema_version() == 6
     cols = {r[1] for r in db._conn.execute(
         "PRAGMA table_info(conversations)")}
     assert {"pinned", "archived"} <= cols
