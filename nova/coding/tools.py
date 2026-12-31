@@ -55,6 +55,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional, Union
 
 from nova.compute.evidence import EvidenceLedger, FailureRecord, FailureStore, redact_secrets
+from nova.core.tool_docs import apply_tool_docs
 from nova.core.tools import ToolRegistry, ToolSpec
 
 # --------------------------------------------------------------------------
@@ -530,7 +531,8 @@ _TOOL_DEFS = [
 #: including the conditional push/install tools (registered only when
 #: explicitly enabled on ``CodingTools``).
 TOOL_CATALOG = [
-    {"name": name, "risk": risk, "description": description}
+    {"name": name, "risk": risk,
+     "description": apply_tool_docs(name, description, None)[0]}
     for name, risk, description, _s, _h, _i, _t in _TOOL_DEFS
 ]
 

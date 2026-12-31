@@ -46,6 +46,7 @@ from nova.config import AgentConfig
 from nova.core.actor_auth import ActorAuthError
 from nova.core.cancellation import CancellationToken, OperationCancelled
 from nova.core.schema_validation import SchemaError, validate_args, validate_schema
+from nova.core.tool_docs import apply_tool_docs
 from nova.db import Database
 
 logger = logging.getLogger(__name__)
@@ -405,6 +406,12 @@ class ToolRegistry:
                 or spec.timeout_seconds <= 0):
             raise ToolError(
                 f"invalid timeout_seconds for {spec.name}: {spec.timeout_seconds!r}")
+        # ACI: builtin tools get the rich model-facing documentation
+        # from tool_docs (description + parameter descriptions only;
+        # handler/risk/schema semantics unchanged).  Custom/MCP tools
+        # keep their author-provided description.
+        spec.description, spec.input_schema = apply_tool_docs(
+            spec.name, spec.description, spec.input_schema)
         if spec.input_schema is not None:
             try:
                 validate_schema(spec.input_schema)
