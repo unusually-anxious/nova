@@ -163,6 +163,6 @@ I'd rather tell you these than have you discover them:
 
 ## License
 
-No license file yet — so default copyright applies and no reuse rights are
-granted. If you'd like to use or contribute to NOVA, ask first; choosing a
-license is on the owner's list.
+NOVA is released under the MIT License — see [LICENSE](LICENSE). You may use,
+copy, modify, merge, publish, distribute, sublicense, and/or sell copies,
+subject to the conditions in the license.
