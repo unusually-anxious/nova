@@ -418,6 +418,8 @@ class DeveloperMemoryStore:
         # D10 curation: auto-accept ONLY evidence-validated entries and
         # only when Kai has opted in.  Default: everything quarantined.
         self.auto_accept = bool(auto_accept_evidence_validated)
+        # F-B7: when set, curation requires a server-minted user token.
+        self.actor_authority = None
         self._lock = threading.RLock()
         self._conn = sqlite3.connect(str(self.path),
                                      check_same_thread=False)
@@ -772,11 +774,26 @@ class DeveloperMemoryStore:
         return self.list_entries(project_id, state="quarantined",
                                  limit=limit, offset=offset)
 
-    def approve(self, entry_id: str, *, actor: str = "user") -> DevMemoryEntry:
+    def _require_authenticated_user(self, actor: str,
+                                    actor_token: Optional[str],
+                                    action: str) -> None:
+        if actor != "user":
+            raise DevMemoryError(f"{action} requires actor='user'")
+        if self.actor_authority is not None:
+            from nova.core.actor_auth import ActorAuthError
+            try:
+                self.actor_authority.require("user", actor_token)
+            except ActorAuthError as exc:
+                raise DevMemoryError(
+                    f"{action} requires authenticated user actor: {exc}"
+                ) from exc
+
+    def approve(self, entry_id: str, *, actor: str = "user",
+                actor_token: Optional[str] = None) -> DevMemoryEntry:
         """Reviewer approval: quarantined -> active.  Guardrail-flagged
         entries can never be approved into retrieval."""
-        if actor != "user":
-            raise DevMemoryError("lesson approval requires actor='user'")
+        self._require_authenticated_user(actor, actor_token,
+                                         "lesson approval")
         with self._lock:
             entry = self._fetch(entry_id)
             if entry is None:
@@ -797,15 +814,17 @@ class DeveloperMemoryStore:
             self._conn.commit()
             return entry
 
-    def reject(self, entry_id: str, *, actor: str = "user") -> DevMemoryEntry:
+    def reject(self, entry_id: str, *, actor: str = "user",
+               actor_token: Optional[str] = None) -> DevMemoryEntry:
         """Rejection deletes content (tombstone kept; no resurrection)."""
-        if actor != "user":
-            raise DevMemoryError("lesson rejection requires actor='user'")
+        self._require_authenticated_user(actor, actor_token,
+                                         "lesson rejection")
         return self._delete_locked(entry_id, actor, "rejected")
 
-    def delete(self, entry_id: str, *, actor: str = "user") -> DevMemoryEntry:
-        if actor != "user":
-            raise DevMemoryError("lesson deletion requires actor='user'")
+    def delete(self, entry_id: str, *, actor: str = "user",
+               actor_token: Optional[str] = None) -> DevMemoryEntry:
+        self._require_authenticated_user(actor, actor_token,
+                                         "lesson deletion")
         return self._delete_locked(entry_id, actor, "deleted")
 
     def _delete_locked(self, entry_id: str, actor: str,

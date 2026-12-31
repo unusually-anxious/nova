@@ -639,7 +639,9 @@ class TestStepupExpiryAndOpsDecline:
             risk_class="sensitive", idempotent=True))
         core.tools.set_permission("decline_probe", True)
         with pytest.raises(ApprovalRequired) as excinfo:
-            asyncio.run(core.tools.execute("user", "decline_probe", {}))
+            asyncio.run(core.tools.execute(
+                "user", "decline_probe", {},
+                actor_token=core.actor_authority.mint("user", "test")))
         op_id = excinfo.value.op_id
         assert client.post(
             f"/api/operations/{op_id}/decline").status_code == 403

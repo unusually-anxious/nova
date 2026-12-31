@@ -127,6 +127,8 @@ class ConversationEngine:
         # tool calls through the registry boundary (risk/approval
         # gating preserved). None = tools unavailable (tests/embedded).
         self.tool_registry = None
+        # F-B7: server-side actor authority (wired by AgentCore).
+        self.actor_authority = None
         self.file_manager = None
         # Round-2 hooks wired by AgentCore (all optional).
         self.learning = None
@@ -208,6 +210,11 @@ class ConversationEngine:
                 "daily_token_budget") if k in budgets},
         }
 
+    def _actor_token(self, kind: str, origin: str) -> str | None:
+        if self.actor_authority is None:
+            return None
+        return self.actor_authority.mint(kind, origin)
+
     async def _expand_mentions(self, text: str) -> str:
         """@note:/@tool:/@repo: deterministic references, untrusted-framed."""
         blocks = []
@@ -217,7 +224,9 @@ class ConversationEngine:
                 if kind == "note" and self.tool_registry is not None:
                     out = await self.tool_registry.execute(
                         "user", "note_read", {"title": ref},
-                        source="conversation")
+                        source="conversation",
+                        actor_token=self._actor_token(
+                            "user", "conversation-mention"))
                     blocks.append(untrusted_block(
                         f"note {ref}", redact_value(out.get("result"))))
                 elif kind == "tool" and self.tool_registry is not None:
@@ -229,7 +238,9 @@ class ConversationEngine:
                 elif kind == "repo" and self.tool_registry is not None:
                     out = await self.tool_registry.execute(
                         "user", "list_files", {"project_id": ref},
-                        source="conversation")
+                        source="conversation",
+                        actor_token=self._actor_token(
+                            "user", "conversation-mention"))
                     blocks.append(untrusted_block(
                         f"repo {ref}", redact_value(out.get("result"))))
             except Exception as exc:  # noqa: BLE001
@@ -328,7 +339,9 @@ class ConversationEngine:
                 out = await self.tool_registry.execute(
                     "user", "note_write",
                     {"title": title.strip() or "note",
-                     "content": content.strip()}, source="conversation")
+                     "content": content.strip()}, source="conversation",
+                    actor_token=self._actor_token(
+                        "user", "conversation-command"))
                 reply = f"Note saved: {title.strip()}"
         elif cmd == "goal":
             if not arg:
@@ -854,11 +867,20 @@ class ConversationEngine:
         _t0 = time.monotonic()
         trace_args = redact_value(args)
         try:
-            # Chat tool calls are made at the user's explicit request in
-            # this conversation: actor="user" (low/medium allowed,
-            # sensitive still approval-gated by the registry).
-            outcome = await self.tool_registry.execute(
-                "user", name, args, source="conversation")
+            # F-B7: the model chooses the tool, so this is NOT the user
+            # personally acting.  The server mints a user_delegated
+            # token inside the authenticated conversation: low/medium
+            # allowed, sensitive still approval-gated, audit honest.
+            # Without an authority (unit tests / legacy wiring) fall
+            # back to the pre-F-B7 actor="user" contract.
+            if self.actor_authority is not None:
+                outcome = await self.tool_registry.execute(
+                    "user_delegated", name, args, source="conversation",
+                    actor_token=self._actor_token(
+                        "user_delegated", "conversation-tool-loop"))
+            else:
+                outcome = await self.tool_registry.execute(
+                    "user", name, args, source="conversation")
             payload = outcome.get("result")
             tool_events.append({
                 "tool": name, "ok": True, "args": trace_args,
@@ -938,14 +960,18 @@ class ConversationEngine:
             if active is None:
                 created = await self.tool_registry.execute(
                     "user", "create_project", {"name": "Chat Files"},
-                    source="conversation")
+                    source="conversation",
+                    actor_token=self._actor_token(
+                        "user", "conversation-fallback"))
                 active = created["result"]
             self._check_emergency()
             outcome = await self.tool_registry.execute(
                 "user", "write_file",
                 {"project_id": active["id"], "path": path,
                  "content": content, "overwrite": True},
-                source="conversation")
+                source="conversation",
+                actor_token=self._actor_token(
+                    "user", "conversation-fallback"))
             payload = outcome.get("result")
             tool_events.append({"tool": "write_file", "ok": True,
                                 "result": _truncate(payload),

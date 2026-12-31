@@ -42,7 +42,9 @@ class TestAgentCore:
         core.tools.emergency_stop()
         from nova.core.tools import EmergencyStopped
         with pytest.raises(EmergencyStopped):
-            await core.tools.execute("user", "note_list", {})
+            await core.tools.execute(
+                "user", "note_list", {},
+                actor_token=core.actor_authority.mint("user", "test"))
         core.db.close()
 
     async def test_memory_write_and_retrieval_wiring(self, core):
