@@ -7,12 +7,15 @@ model as guidance. All turns are persisted.
 
 from __future__ import annotations
 
+import asyncio
 import datetime as _dt
 import json
 import logging
 import re
+import threading
 import time
 import uuid
+from contextlib import asynccontextmanager
 from urllib.parse import quote
 
 from nova.config import AgentConfig
@@ -137,6 +140,32 @@ class ConversationEngine:
         self.curiosity = None
         self.turn_token_budget = 60_000
         self.turn_cost_budget_usd = None
+        # M13: per-conversation serialization. One asyncio.Lock per
+        # conversation id, held for a whole turn (handle/stream,
+        # including across streamed yields) and across
+        # edit/regenerate/delete/summarize/compact, so concurrent
+        # turns cannot interleave history reads/writes and a
+        # truncate/delete cannot land mid-turn. Different
+        # conversations still run concurrently. Locks are
+        # refcounted (holders + waiters) and dropped when idle;
+        # the refcount also lets the synchronous delete path refuse
+        # while a turn is active or queued instead of deleting rows
+        # out from under it. Scope: single event loop (the
+        # dashboard's); the registry bookkeeping lock only guards
+        # the dicts, never held across an await. Sync metadata ops
+        # (rename/flags/pin/feedback/fork/clear-pinned) are NOT
+        # serialized: they neither reorder/delete history rows a
+        # turn depends on nor read a torn turn.
+        self._conv_locks: dict[str, asyncio.Lock] = {}
+        self._conv_lock_refs: dict[str, int] = {}
+        self._conv_registry_lock = threading.Lock()
+        # cid -> task currently holding its lock, so a tool/event
+        # callback re-entering the same conversation from within
+        # the turn (same task) fails fast instead of deadlocking
+        # on its own lock. (A ContextVar would leak through the
+        # streaming generator into its consumer's context and
+        # false-positive on legitimately queued turns.)
+        self._conv_holders: dict[str, asyncio.Task] = {}
 
     # -- persistence helpers -------------------------------------------
 
@@ -186,6 +215,115 @@ class ConversationEngine:
                 "emergency stop is active; chat is blocked until it is "
                 "cleared with step-up authentication")
 
+    # -- per-conversation serialization (M13) + partials (M14) -----------
+
+    @asynccontextmanager
+    async def _conversation_lock(self, cid: str):
+        """Hold *cid*'s lock; see __init__ for scope.
+
+        Internal ``*_locked`` bodies assume this is held and call
+        each other directly, so edit/regenerate/stream-fallback
+        never re-acquire. External re-entry for the same cid from
+        within a turn (tool callback, event subscriber, same task)
+        raises instead of deadlocking; queue such work after the
+        turn. Spawning a child task for the same conversation and
+        awaiting it from within the turn likewise deadlocks by
+        design (it queues behind the parent) — do not do that.
+        """
+        current = asyncio.current_task()
+        with self._conv_registry_lock:
+            if current is not None and \
+                    self._conv_holders.get(cid) is current:
+                raise RuntimeError(
+                    "re-entrant turn for the same conversation would "
+                    "deadlock; queue it after the current turn")
+            lock = self._conv_locks.setdefault(cid, asyncio.Lock())
+            self._conv_lock_refs[cid] = \
+                self._conv_lock_refs.get(cid, 0) + 1
+        try:
+            async with lock:
+                if current is not None:
+                    with self._conv_registry_lock:
+                        self._conv_holders[cid] = current
+                try:
+                    yield
+                finally:
+                    with self._conv_registry_lock:
+                        if self._conv_holders.get(cid) is current:
+                            self._conv_holders.pop(cid, None)
+        finally:
+            with self._conv_registry_lock:
+                refs = self._conv_lock_refs.get(cid, 1) - 1
+                if refs <= 0:
+                    self._conv_lock_refs.pop(cid, None)
+                    if self._conv_locks.get(cid) is lock:
+                        self._conv_locks.pop(cid, None)
+                else:
+                    self._conv_lock_refs[cid] = refs
+
+    def _conversation_busy(self, cid: str) -> bool:
+        """True while a turn/mutation for *cid* is active or queued."""
+        with self._conv_registry_lock:
+            return self._conv_lock_refs.get(cid, 0) > 0
+
+    def _persist_partial(self, cid: str, emotion: str, text: str,
+                         tool_events: list, reason: str) -> int | None:
+        """Persist an interrupted assistant reply (M14).
+
+        Synchronous DB write on purpose: cleanup paths include
+        CancelledError and async-generator close (disconnect),
+        where awaiting would be interrupted or illegal, while a
+        sync write cannot be cancelled mid-flight. The partial
+        flag/reason and any tool_events already executed go in
+        the existing messages.meta JSON (no schema change), so a
+        retry can see which tools already ran. Never raises: the
+        original error/cancellation must not be masked.
+
+        Governing-spec exception: emergency stop means the
+        assistant reply is NOT persisted (recheck-before-persist
+        tests) -- stop blocks memory writes, so no partial row
+        either. Cancel/disconnect/model-error still record.
+        """
+        if reason == "emergency_stop":
+            return None
+        try:
+            content = text or (
+                "Done: " + "; ".join(
+                    f"{e['tool']} succeeded"
+                    for e in tool_events if e.get("ok")) + "."
+                if any(e.get("ok") for e in tool_events) else
+                "[Reply interrupted before it could be generated.]")
+            meta = {"partial": True, "partial_reason": reason,
+                    "tool_events": list(tool_events),
+                    "approvals": [
+                        {"op_id": e["approval_required"],
+                         "tool": e["tool"]}
+                        for e in tool_events
+                        if e.get("approval_required")]}
+            return self._add_message(cid, "assistant", content,
+                                     emotion, meta)
+        except Exception:  # noqa: BLE001 — cleanup must not mask cause
+            logger.exception("failed to persist partial reply for %s",
+                             cid)
+            return None
+
+    def _persist_stream_partial(self, cid: str, incognito: bool,
+                                state: dict) -> None:
+        """Idempotent M14 cleanup for a streamed turn.
+
+        No-op for incognito, turns whose user message was never
+        persisted, turns already persisted (done/error paths), and
+        turns delegated to the non-streaming body, which records
+        its own partial. Otherwise persists whatever text/tools
+        the user already saw, or an interrupted placeholder.
+        """
+        if (incognito or state["persisted"] or state["delegated"]
+                or not state["turn_started"]):
+            return
+        state["persisted"] = True
+        self._persist_partial(cid, state["emotion"],
+                              "".join(state["parts"]),
+                              state["tool_events"], state["reason"])
 
     # -- round 2: local commands, mentions, telemetry --------------------
 
@@ -393,15 +531,75 @@ class ConversationEngine:
         model: str | None = None,
         thinking: bool = False,
     ) -> dict:
+        # Validate before queueing on the conversation lock (M13).
+        self.resolve_chat_model(model, thinking)
+        if not text.strip():
+            raise ValueError("message must not be empty")
+        if len(text.strip()) > 20_000:
+            raise ValueError("message too long")
+        cid = conversation_id or uuid.uuid4().hex
+        async with self._conversation_lock(cid):
+            return await self._handle_user_message_locked(
+                text, cid, incognito=incognito,
+                ephemeral_history=ephemeral_history,
+                _regenerate=_regenerate, attachments=attachments,
+                model=model, thinking=thinking)
+
+    async def _handle_user_message_locked(
+        self, text: str, cid: str, *,
+        incognito: bool = False,
+        ephemeral_history: list[dict] | None = None,
+        _regenerate: bool = False,
+        attachments: list[dict] | None = None,
+        model: str | None = None,
+        thinking: bool = False,
+    ) -> dict:
+        """Turn body; caller must hold the conversation lock.
+
+        M14: on cancel/emergency after the user turn is persisted,
+        record a partial assistant message (with any tool_events
+        already executed) before re-raising, instead of leaving an
+        orphan user message with no trace of tool effects.
+        """
+        state = {"turn_started": False, "persisted": False,
+                 "emotion": "neutral", "tool_events": []}
+        try:
+            return await self._handle_user_message_body(
+                text, cid, incognito=incognito,
+                ephemeral_history=ephemeral_history,
+                _regenerate=_regenerate, attachments=attachments,
+                model=model, thinking=thinking, _state=state)
+        except (asyncio.CancelledError, PermissionError) as exc:
+            if (not incognito and state["turn_started"]
+                    and not state["persisted"]):
+                reason = ("cancelled"
+                          if isinstance(exc, asyncio.CancelledError)
+                          else "emergency_stop"
+                          if self._emergency_active()
+                          else "permission_error")
+                self._persist_partial(
+                    cid, state["emotion"], "",
+                    state["tool_events"], reason)
+            raise
+
+    async def _handle_user_message_body(
+        self, text: str, cid: str, *,
+        incognito: bool = False,
+        ephemeral_history: list[dict] | None = None,
+        _regenerate: bool = False,
+        attachments: list[dict] | None = None,
+        model: str | None = None,
+        thinking: bool = False,
+        _state: dict,
+    ) -> dict:
         self.resolve_chat_model(model, thinking)
         text = text.strip()
         if not text:
             raise ValueError("message must not be empty")
         if len(text) > 20_000:
             raise ValueError("message too long")
-        cid = conversation_id or uuid.uuid4().hex
         if not incognito:
-            cid = self._ensure_conversation(conversation_id)
+            cid = self._ensure_conversation(cid)
         started = time.monotonic()
         parsed_attachments = parse_attachments(attachments)
         slash = parse_slash(text) if not attachments else None
@@ -414,6 +612,7 @@ class ConversationEngine:
                                         "neutral",
                                         {"local_command": cmd})
                 out["message_id"] = rid
+                _state["persisted"] = True
                 await self._emit(cid, uid, rid, crisis=False)
             return out
 
@@ -433,6 +632,7 @@ class ConversationEngine:
             with self.db.tx():
                 user_id = self._add_message(cid, "user", text, "crisis")
                 reply_id = self._add_message(cid, "assistant", CRISIS_REPLY, "crisis")
+            _state["persisted"] = True
             await self._emit(cid, user_id, reply_id, crisis=True)
             return {
                 "conversation_id": cid, "reply": CRISIS_REPLY,
@@ -440,8 +640,13 @@ class ConversationEngine:
             }
 
         emotion = detect_emotion(text)
+        _state["emotion"] = emotion
         user_id = None if (incognito or _regenerate) else \
             self._add_message(cid, "user", text, emotion)
+        if not incognito:
+            # Regenerate/edit reuse the existing user row; either
+            # way an interrupted turn must leave a partial record.
+            _state["turn_started"] = True
         if not incognito and not _regenerate:
             self._auto_title(cid, text)
 
@@ -596,7 +801,7 @@ class ConversationEngine:
                 messages.append({"role": row["role"], "content": content})
 
         artifacts: list[dict] = []
-        tool_events: list[dict] = []
+        tool_events: list[dict] = _state["tool_events"]
         try:
             result = await self._chat_with_tools(
                 messages, tool_defs, artifacts, tool_events,
@@ -617,7 +822,10 @@ class ConversationEngine:
                     f"({exc}). Your message is saved; please try again shortly."
                 )
             reply_id = None if incognito else self._add_message(
-                cid, "assistant", reply, emotion)
+                cid, "assistant", reply, emotion,
+                {"partial": bool(tool_events),
+                 "tool_events": tool_events} if tool_events else None)
+            _state["persisted"] = True
             return {
                 "conversation_id": cid, "reply": reply, "emotion": emotion,
                 "crisis": False, "message_id": reply_id, "no_model": True,
@@ -639,6 +847,7 @@ class ConversationEngine:
                      "please try again.")
             reply_id = None if incognito else self._add_message(
                 cid, "assistant", reply, emotion)
+            _state["persisted"] = True
             if not incognito:
                 await self._emit(cid, user_id, reply_id, crisis=False)
             return {
@@ -684,6 +893,7 @@ class ConversationEngine:
                                 for a in parsed_attachments]}
         reply_id = None if incognito else self._add_message(
             cid, "assistant", reply, emotion, meta)
+        _state["persisted"] = True
         if not incognito:
             self.db.execute(
                 "UPDATE conversations SET updated_at = ? WHERE id = ?",
@@ -966,6 +1176,14 @@ class ConversationEngine:
                 "result": _truncate(redact_value(payload))})
             self._collect_artifact(name, payload, artifacts)
             body = {"ok": True, "result": payload}
+        except asyncio.CancelledError:
+            # The tool may or may not have taken effect; record
+            # the attempt so a retry does not blindly re-execute.
+            tool_events.append({
+                "tool": name, "ok": False, "args": trace_args,
+                "latency_ms": int((time.monotonic() - _t0) * 1000),
+                "error": "interrupted; tool outcome unknown"})
+            raise
         except ApprovalRequired as exc:
             tool_events.append({
                 "tool": name, "ok": False, "args": trace_args,
@@ -1218,13 +1436,17 @@ class ConversationEngine:
         return {"conversation_id": cid, "cleared": cur.rowcount}
 
     async def compact_context(self, cid: str) -> dict:
+        async with self._conversation_lock(cid):
+            return await self._compact_context_locked(cid)
+
+    async def _compact_context_locked(self, cid: str) -> dict:
         status = self.context_status(cid)
         if not status["truncated"] and status["has_summary"]:
             return {**status, "compacted": False,
                     "note": "summary already present"}
         if status["total_messages"] == 0:
             raise ValueError("conversation is empty or missing")
-        summary = await self.summarize(cid)
+        summary = await self._summarize_locked(cid)
         return {**self.context_status(cid), "compacted": True,
                 "summary": summary}
 
@@ -1237,6 +1459,17 @@ class ConversationEngine:
         """
         if self.consolidator is None or self._emergency_active():
             return {"ran": False, "reason": "unavailable or stopped"}
+        if self._conversation_busy(cid):
+            # Best-effort background work must not queue behind (or
+            # read across) an in-flight turn; the next idle/thread
+            # switch retries. Also makes re-entry from within a
+            # turn a no-op instead of a deadlock.
+            return {"ran": False, "reason": "conversation busy"}
+        async with self._conversation_lock(cid):
+            return await self._auto_consolidate_locked(cid, reason)
+
+    async def _auto_consolidate_locked(self, cid: str,
+                                       reason: str) -> dict:
         rows = self.db.query(
             "SELECT COUNT(*) AS n FROM messages WHERE conversation_id = ?",
             (cid,))
@@ -1283,6 +1516,39 @@ class ConversationEngine:
                 "archived": bool(row["archived"])}
 
     def delete_conversation(self, cid: str) -> dict:
+        """Synchronous delete (dashboard path).
+
+        Cannot await the conversation lock, and blocking the
+        event-loop thread would deadlock the in-flight turn, so
+        while a turn/mutation for this conversation is active or
+        queued this refuses (ValueError, surfaced by the
+        dashboard) instead of deleting rows mid-turn and leaving
+        the reply insert to fail or resurrect the conversation.
+        Callers that can await should use
+        delete_conversation_async, which waits its turn.
+        """
+        with self._conv_registry_lock:
+            if self._conv_lock_refs.get(cid, 0) > 0:
+                raise ValueError(
+                    "conversation is busy: a turn is in progress; "
+                    "retry after it finishes")
+            # Claim the conversation for the delete's duration so
+            # a concurrent sync delete / busy check sees it.
+            self._conv_lock_refs[cid] = 1
+        try:
+            return self._delete_conversation_locked(cid)
+        finally:
+            with self._conv_registry_lock:
+                if self._conv_lock_refs.get(cid) == 1:
+                    self._conv_lock_refs.pop(cid, None)
+                    self._conv_locks.pop(cid, None)
+
+    async def delete_conversation_async(self, cid: str) -> dict:
+        """Delete after any in-flight turn for *cid* completes."""
+        async with self._conversation_lock(cid):
+            return self._delete_conversation_locked(cid)
+
+    def _delete_conversation_locked(self, cid: str) -> dict:
         with self.db.tx():
             self.db.execute(
                 "DELETE FROM message_feedback WHERE message_id IN "
@@ -1307,6 +1573,21 @@ class ConversationEngine:
         if not rows or rows[0]["role"] != "user":
             raise ValueError("user message not found")
         cid = rows[0]["conversation_id"]
+        # Truncate + resend atomically w.r.t. other turns (M13);
+        # revalidate inside the lock: the message may have been
+        # edited/deleted while this call was queued.
+        async with self._conversation_lock(cid):
+            return await self._edit_and_resend_locked(
+                message_id, new_text, cid)
+
+    async def _edit_and_resend_locked(self, message_id: int,
+                                      new_text: str, cid: str) -> dict:
+        rows = self.db.query(
+            "SELECT id, conversation_id, role FROM messages WHERE id = ?",
+            (int(message_id),))
+        if (not rows or rows[0]["role"] != "user"
+                or rows[0]["conversation_id"] != cid):
+            raise ValueError("user message not found")
         with self.db.tx():
             self.db.execute(
                 "DELETE FROM message_feedback WHERE message_id IN "
@@ -1318,7 +1599,7 @@ class ConversationEngine:
             self.db.execute(
                 "UPDATE messages SET content = ? WHERE id = ?",
                 (new_text, int(message_id)))
-        return await self.handle_user_message(
+        return await self._handle_user_message_locked(
             new_text, cid, _regenerate=True)
 
     # -- proactive cards ---------------------------------------------------
@@ -1446,6 +1727,10 @@ class ConversationEngine:
         return {"id": new_id, "title": title, "turns": len(msgs)}
 
     async def regenerate_last(self, cid: str) -> dict:
+        async with self._conversation_lock(cid):
+            return await self._regenerate_last_locked(cid)
+
+    async def _regenerate_last_locked(self, cid: str) -> dict:
         rows = self.db.query(
             "SELECT id, role, content FROM messages WHERE "
             "conversation_id = ? ORDER BY id DESC LIMIT 20", (cid,))
@@ -1460,7 +1745,7 @@ class ConversationEngine:
             self.db.execute(
                 "DELETE FROM messages WHERE conversation_id = ? "
                 "AND id > ? AND role = 'assistant'", (cid, user["id"]))
-        return await self.handle_user_message(
+        return await self._handle_user_message_locked(
             user["content"], cid, _regenerate=True)
 
     def get_custom_instructions(self) -> str:
@@ -1519,7 +1804,6 @@ class ConversationEngine:
                                   attachments=None,
                                   model: str | None = None,
                                   thinking: bool = False):
-        self.resolve_chat_model(model, thinking)
         """Yield SSE-ready dicts: status/delta/done/error.
 
         Ordinary chat streams tokens. When chat tools are available they
@@ -1527,25 +1811,68 @@ class ConversationEngine:
         non-streaming path). Tool calls cannot run mid-token-stream, so a
         tool-calling first round continues through the bounded tool loop
         and emits status + the final reply.
+
+        M13: the per-conversation lock is held across yields for
+        the whole stream; a consumer that abandons the generator
+        must close it (aclose / task cancellation) to release the
+        lock, as the dashboard's SSE generator does on disconnect.
+        M14: the finally below persists any partial reply on
+        disconnect/cancel/error before the lock is released, so
+        the next turn's history already contains it.
         """
+        self.resolve_chat_model(model, thinking)
+        cid = conversation_id or uuid.uuid4().hex
+        state = {"turn_started": False, "persisted": False,
+                 "delegated": False, "emotion": "neutral",
+                 "parts": [], "tool_events": [],
+                 "reason": "interrupted"}
+        async with self._conversation_lock(cid):
+            inner = self._stream_user_message_body(
+                text, cid, incognito=incognito,
+                ephemeral_history=ephemeral_history,
+                attachments=attachments, model=model,
+                thinking=thinking, _state=state)
+            try:
+                async for event in inner:
+                    yield event
+            finally:
+                try:
+                    await inner.aclose()
+                finally:
+                    # Sync write: safe under CancelledError and
+                    # GeneratorExit, where awaiting is not.
+                    self._persist_stream_partial(cid, incognito, state)
+
+    async def _stream_user_message_body(self, text: str, cid: str, *,
+                                        incognito: bool = False,
+                                        ephemeral_history=None,
+                                        attachments=None,
+                                        model: str | None = None,
+                                        thinking: bool = False,
+                                        _state: dict):
+        # Caller holds the conversation lock; delegated turns call
+        # the locked handle body directly (no re-acquire).
         if attachments or parse_slash(text):
-            out = await self.handle_user_message(
-                text, conversation_id, incognito=incognito,
+            _state["delegated"] = True
+            out = await self._handle_user_message_locked(
+                text, cid, incognito=incognito,
                 ephemeral_history=ephemeral_history,
                 attachments=attachments, model=model, thinking=thinking)
+            _state["persisted"] = True
             yield {"type": "delta", "delta": out["reply"]}
             yield {"type": "done", **out}
             return
         # Persist user turn + build context by reusing handle path is
         # not possible without double model spend; build minimal
         # context here mirroring handle_user_message assembly.
-        cid = conversation_id or uuid.uuid4().hex
         if not incognito:
-            cid = self._ensure_conversation(conversation_id)
+            cid = self._ensure_conversation(cid)
         if is_crisis(text):
-            out = await self.handle_user_message(
+            _state["delegated"] = True
+            out = await self._handle_user_message_locked(
                 text, cid, incognito=incognito,
                 model=model, thinking=thinking)
+            _state["persisted"] = True
             yield {"type": "delta", "delta": out["reply"]}
             yield {"type": "done", **out}
             return
@@ -1554,9 +1881,11 @@ class ConversationEngine:
                    "error": "emergency stop is active; chat is blocked"}
             return
         emotion = detect_emotion(text)
+        _state["emotion"] = emotion
         user_id = None
         if not incognito:
             user_id = self._add_message(cid, "user", text, emotion)
+            _state["turn_started"] = True
             self._auto_title(cid, text)
         system = self.personality.synthesize_system_prompt(
             self._active_preferences())
@@ -1608,7 +1937,7 @@ class ConversationEngine:
         _started = time.monotonic()
         yield {"type": "status", "status": "Thinking",
                "conversation_id": cid}
-        parts: list[str] = []
+        parts: list[str] = _state["parts"]
         stream_model = None
         stream_usage: dict = {}
         stream_tool_calls: list = []
@@ -1619,6 +1948,8 @@ class ConversationEngine:
             stream_kwargs["model"] = chosen
             async for chunk in self.model.stream_chat(messages, **stream_kwargs):
                 if self._emergency_active():
+                    _state["reason"] = "emergency_stop"
+                    self._persist_stream_partial(cid, incognito, _state)
                     yield {"type": "error",
                            "error": "emergency stop is active; chat is blocked",
                            "partial": "".join(parts)}
@@ -1637,6 +1968,8 @@ class ConversationEngine:
                     stream_finish = chunk.get("finish")
         except ModelError as exc:
             if self._emergency_active():
+                _state["reason"] = "emergency_stop"
+                self._persist_stream_partial(cid, incognito, _state)
                 yield {"type": "error",
                        "error": "emergency stop is active; chat is blocked",
                        "partial": "".join(parts)}
@@ -1644,30 +1977,43 @@ class ConversationEngine:
             if parts:
                 reply = "".join(parts)
             else:
-                out = await self.handle_user_message(
+                # Delegated body records its own partial on
+                # cancel/emergency; don't double-persist here.
+                _state["delegated"] = True
+                out = await self._handle_user_message_locked(
                     text, cid, incognito=incognito,
                     ephemeral_history=ephemeral_history,
                     _regenerate=not incognito,
                     model=model, thinking=thinking)
+                _state["persisted"] = True
                 yield {"type": "delta", "delta": out["reply"]}
                 yield {"type": "done", **out}
                 return
+            # Persist BEFORE yielding the error: a consumer that
+            # disconnects on the error event must not lose the
+            # partial it already saw (M14).
+            _state["reason"] = "model_error"
+            self._persist_stream_partial(cid, incognito, _state)
             yield {"type": "error", "error": str(exc),
                    "partial": reply}
-            if not incognito:
-                self._add_message(cid, "assistant", reply, emotion)
             return
         except PermissionError as exc:
+            _state["reason"] = ("emergency_stop"
+                                if self._emergency_active()
+                                else "permission_error")
+            self._persist_stream_partial(cid, incognito, _state)
             yield {"type": "error", "error": str(exc),
                    "partial": "".join(parts)}
             return
         if self._emergency_active():
+            _state["reason"] = "emergency_stop"
+            self._persist_stream_partial(cid, incognito, _state)
             yield {"type": "error",
                    "error": "emergency stop is active; chat is blocked",
                    "partial": "".join(parts)}
             return
         artifacts: list[dict] = []
-        tool_events: list[dict] = []
+        tool_events: list[dict] = _state["tool_events"]
         if stream_tool_calls and tool_defs:
             yield {"type": "status", "status": "Using tools"}
             try:
@@ -1682,15 +2028,26 @@ class ConversationEngine:
                         "model": stream_model or self.config.primary_model,
                     })
             except PermissionError as exc:
-                yield {"type": "error", "error": str(exc)}
+                _state["reason"] = ("emergency_stop"
+                                    if self._emergency_active()
+                                    else "permission_error")
+                # Records tool_events already executed (M14).
+                self._persist_stream_partial(cid, incognito, _state)
+                yield {"type": "error", "error": str(exc),
+                       "partial": "".join(parts)}
                 return
             except ModelError as exc:
+                _state["reason"] = "model_error"
+                self._persist_stream_partial(cid, incognito, _state)
                 yield {"type": "error", "error": str(exc),
                        "partial": "".join(parts)}
                 return
             if self._emergency_active():
+                _state["reason"] = "emergency_stop"
+                self._persist_stream_partial(cid, incognito, _state)
                 yield {"type": "error",
-                       "error": "emergency stop is active; chat is blocked"}
+                       "error": "emergency stop is active; chat is blocked",
+                       "partial": "".join(parts)}
                 return
             reply = (result.get("content") or "").strip()
             if (not reply) and tool_events:
@@ -1724,10 +2081,12 @@ class ConversationEngine:
                     cid, "assistant", reply, emotion,
                     {"telemetry": telemetry, "memories": memory_pills,
                      "tool_events": tool_events, "approvals": approvals})
+                _state["persisted"] = True
                 self.db.execute(
                     "UPDATE conversations SET updated_at = ? WHERE id = ?",
                     (_now(), cid))
                 await self._emit(cid, user_id, reply_id, crisis=False)
+            _state["persisted"] = True
             done = {"type": "done", "conversation_id": cid, "reply": reply,
                     "emotion": emotion, "crisis": False,
                     "message_id": reply_id, "incognito": incognito,
@@ -1760,10 +2119,12 @@ class ConversationEngine:
             reply_id = self._add_message(
                 cid, "assistant", reply, emotion,
                 {"telemetry": telemetry, "memories": memory_pills})
+            _state["persisted"] = True
             self.db.execute(
                 "UPDATE conversations SET updated_at = ? WHERE id = ?",
                 (_now(), cid))
             await self._emit(cid, user_id, reply_id, crisis=False)
+        _state["persisted"] = True
         yield {"type": "done", "conversation_id": cid, "reply": reply,
                "emotion": emotion, "crisis": False,
                "message_id": reply_id, "incognito": incognito,
@@ -1776,6 +2137,10 @@ class ConversationEngine:
                     "truncated": False, "pinned": 0}}
 
     async def summarize(self, conversation_id: str) -> str:
+        async with self._conversation_lock(conversation_id):
+            return await self._summarize_locked(conversation_id)
+
+    async def _summarize_locked(self, conversation_id: str) -> str:
         if self._emergency_active():
             raise PermissionError(
                 "emergency stop is active; summarization is blocked until "

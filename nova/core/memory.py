@@ -65,6 +65,7 @@ import hashlib
 import json
 import math
 import re
+import sqlite3
 
 from nova.core import embeddings
 from nova.db import Database
@@ -203,11 +204,19 @@ class MemoryStore:
     def _activate_quarantined(self, memory_id: int, actor: str,
                               reason: str) -> bool:
         """pending_review -> active. Never activates deleted/superseded."""
-        cur = self.db.execute(
-            "UPDATE memories SET status = 'active', superseded_by = NULL,"
-            " updated_at = ? WHERE id = ? AND (status = 'pending_review'"
-            " OR (status = 'superseded' AND superseded_by IS NULL))",
-            (_now(), memory_id))
+        try:
+            cur = self.db.execute(
+                "UPDATE memories SET status = 'active', superseded_by = NULL,"
+                " updated_at = ? WHERE id = ? AND (status = 'pending_review'"
+                " OR (status = 'superseded' AND superseded_by IS NULL))",
+                (_now(), memory_id))
+        except sqlite3.IntegrityError as exc:
+            # Partial unique index (content_hash, kind) WHERE active:
+            # an active duplicate already exists, so activating this
+            # candidate would create two live copies.
+            raise MemoryError(
+                f"activating memory {memory_id} would duplicate an "
+                "existing active memory with the same content") from exc
         if cur.rowcount == 1:
             self._log(actor, "memory_activated",
                       f"memory {memory_id} pending_review -> active ({reason})")
@@ -339,6 +348,51 @@ class MemoryStore:
     # -- CRUD --------------------------------------------------------------------
 
     def add(
+        self,
+        kind: str,
+        origin: str,
+        content: str,
+        importance: float,
+        *,
+        evidence: str | None = None,
+        conversation_id: str | None = None,
+        confidence: float = 1.0,
+        actor: str | None = None,
+        pending_review: bool = False,
+    ) -> int:
+        """Store a memory atomically (see ``_add_inner`` for semantics).
+
+        The duplicate check, insert/upgrade and audit log run in one
+        ``db.tx()``: the outermost transaction is BEGIN IMMEDIATE, so
+        concurrent writers (threads sharing this Database, or other
+        connections) serialise instead of both passing the duplicate
+        check and inserting two active copies, and a crash cannot
+        leave an inserted row without its audit entry. Nested callers
+        (supersede/resolve already in a tx) compose via savepoints.
+        The partial unique index on active (content_hash, kind) is
+        the backstop for writers that bypass this method; if it ever
+        fires here, return the existing active duplicate instead of
+        leaking a raw IntegrityError.
+        """
+        with self.db.tx():
+            try:
+                with self.db.tx():
+                    return self._add_inner(
+                        kind, origin, content, importance,
+                        evidence=evidence, conversation_id=conversation_id,
+                        confidence=confidence, actor=actor,
+                        pending_review=pending_review)
+            except sqlite3.IntegrityError:
+                if isinstance(content, str):
+                    row = self.db.query_one(
+                        "SELECT id FROM memories WHERE content_hash = ?"
+                        " AND kind = ? AND status = 'active' ORDER BY id",
+                        (content_hash(content.strip()), kind))
+                    if row:
+                        return int(row["id"])
+                raise
+
+    def _add_inner(
         self,
         kind: str,
         origin: str,
@@ -636,7 +690,8 @@ class MemoryStore:
                 self._log(actor or "user", "memory_purged",
                           f"memory {memory_id} hard-deleted")
 
-    def purge_all(self, *, actor: str | None = None) -> int:
+    def purge_all(self, *, actor: str | None = None,
+                  actor_token: str | None = None) -> int:
         """Hard-delete every memory incl. quarantined/deleted (privacy)."""
         self._check_actor(actor)
         if actor == "agent":
@@ -646,7 +701,7 @@ class MemoryStore:
         with self.db.tx():
             rows = self.db.query("SELECT id FROM memories ORDER BY id")
             for row in rows:
-                self.purge(row["id"], actor=actor)
+                self.purge(row["id"], actor=actor, actor_token=actor_token)
             return len(rows)
 
     def correct(self, memory_id: int, new_content: str, *,
@@ -672,11 +727,18 @@ class MemoryStore:
             if not row or not (row["status"] == STATUS_ACTIVE
                                or self.is_quarantined(row)):
                 raise MemoryError(f"memory {memory_id} is not active")
-            self.db.execute(
-                "UPDATE memories SET content = ?, origin = 'confirmed_fact',"
-                " evidence = 'user:correction', confidence = 1.0,"
-                " content_hash = ?, updated_at = ? WHERE id = ?",
-                (new_content, content_hash(new_content), _now(), memory_id))
+            try:
+                self.db.execute(
+                    "UPDATE memories SET content = ?,"
+                    " origin = 'confirmed_fact',"
+                    " evidence = 'user:correction', confidence = 1.0,"
+                    " content_hash = ?, updated_at = ? WHERE id = ?",
+                    (new_content, content_hash(new_content), _now(),
+                     memory_id))
+            except sqlite3.IntegrityError as exc:
+                raise MemoryError(
+                    "correction would duplicate an existing active "
+                    "memory with the same content") from exc
             self._log("user", "memory_corrected",
                       f"memory {memory_id} corrected (origin re-stamped)")
 
@@ -684,6 +746,24 @@ class MemoryStore:
 
     def flag_contradiction(self, existing_id: int, candidate_id: int | None,
                            *, similarity: float | None = None,
+                           evidence: str | None = None,
+                           candidate_content: str | None = None,
+                           candidate_origin: str | None = None) -> int | None:
+        """Queue a contradiction atomically (see inner for semantics).
+
+        The pending-duplicate check and the insert/quarantine/log run
+        in one ``db.tx()`` so concurrent flaggers cannot both pass
+        the check and queue duplicate pending rows.
+        """
+        with self.db.tx():
+            return self._flag_contradiction_inner(
+                existing_id, candidate_id, similarity=similarity,
+                evidence=evidence, candidate_content=candidate_content,
+                candidate_origin=candidate_origin)
+
+    def _flag_contradiction_inner(
+            self, existing_id: int, candidate_id: int | None,
+            *, similarity: float | None = None,
                            evidence: str | None = None,
                            candidate_content: str | None = None,
                            candidate_origin: str | None = None) -> int | None:

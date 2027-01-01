@@ -100,6 +100,12 @@ class DeliberationEngine:
         self.config = config
         self.tools = tools
         self.model = model
+        # M9: one autonomy cycle at a time per engine. The background
+        # loop (agent_core) and the dashboard run-cycle endpoint share
+        # this engine on one event loop; without serialization a second
+        # cycle's recover_running_tasks() parks the first cycle's
+        # legitimately running task and both duplicate planning spend.
+        self._cycle_lock = asyncio.Lock()
 
     # -- autonomy traces (Grok item 8) --------------------------------------
     # Replayable per-goal record: planner prompt, raw plan, step results,
@@ -313,28 +319,44 @@ class DeliberationEngine:
             raise PermissionError(
                 "emergency stop is active; goal planning (model spend) is "
                 "blocked until it is cleared with step-up authentication")
-        goal = self.db.query_one(
-            "SELECT * FROM goals WHERE id = ?"
-            " AND status IN ('active','planned','plan_review')",
-            (goal_id,))
-        if not goal:
-            raise ValueError(f"no active or planned goal {goal_id!r}")
-        busy = self.db.query_one(
-            "SELECT id, status FROM tasks WHERE goal_id = ? "
-            "AND status IN ('running','blocked') LIMIT 1", (goal_id,))
-        if busy:
-            raise ValueError(
-                f"task {busy['id']!r} is {busy['status']}; wait for it to "
-                "finish or decide its approval before replanning, so an "
-                "in-flight operation cannot execute a cancelled step")
+        # M8: goal-status check, busy check, task cancellation and the
+        # goal CAS all run inside one BEGIN IMMEDIATE transaction.
+        # Checking busy outside the tx let a task claimed in between be
+        # cancelled mid-execution (tool ran, completion CAS no-oped,
+        # result lost, new plan could duplicate the effect), and the
+        # unconditional goal update resurrected a goal abandoned or
+        # completed concurrently.
         with self.db.tx():
+            goal = self.db.query_one(
+                "SELECT * FROM goals WHERE id = ?"
+                " AND status IN ('active','planned','plan_review')",
+                (goal_id,))
+            if not goal:
+                raise ValueError(f"no active or planned goal {goal_id!r}")
+            busy = self.db.query_one(
+                "SELECT id, status FROM tasks WHERE goal_id = ? "
+                "AND status IN ('running','blocked') LIMIT 1", (goal_id,))
+            if busy:
+                raise ValueError(
+                    f"task {busy['id']!r} is {busy['status']}; wait for it to "
+                    "finish or decide its approval before replanning, so an "
+                    "in-flight operation cannot execute a cancelled step")
+            # Exclude running/blocked from the cancel as defence in
+            # depth: even if the busy check above is ever bypassed, an
+            # in-flight or approval-blocked step is never cancelled
+            # out from under its operation.
             self.db.execute(
                 "UPDATE tasks SET status = 'cancelled', result = ?, updated_at = ? "
-                "WHERE goal_id = ? AND status NOT IN ('done','cancelled')",
+                "WHERE goal_id = ? AND status NOT IN "
+                "('done','cancelled','running','blocked')",
                 ("cancelled for replan", _now(), goal_id))
-            self.db.execute(
-                "UPDATE goals SET status = 'active', updated_at = ? WHERE id = ?",
+            cur = self.db.execute(
+                "UPDATE goals SET status = 'active', updated_at = ?"
+                " WHERE id = ?"
+                " AND status IN ('active','planned','plan_review')",
                 (_now(), goal_id))
+            if cur.rowcount != 1:
+                raise ValueError(f"no active or planned goal {goal_id!r}")
             self.db.execute(
                 "UPDATE proposals SET status = 'declined', decided_at = ?, "
                 "decision = 'declined' WHERE type = 'goal' AND status = 'pending' "
@@ -347,9 +369,11 @@ class DeliberationEngine:
         """Release (or reject) a plan awaiting review (Grok item 3).
 
         Approve: queued tasks become pending and the goal is 'planned'.
-        Reject: queued tasks are cancelled and the goal returns to
-        'active' so Kai can replan; nothing executed either way before
-        this decision.
+        Reject: queued/pending/need_user_input tasks are cancelled and
+        the goal returns to 'active' so Kai can replan; nothing from a
+        rejected plan may execute afterwards (M7: a task that reached
+        'pending' while the plan was under review must not survive
+        rejection and run once the goal is 'active' again).
         """
         with self.db.tx():
             if approved:
@@ -376,7 +400,7 @@ class DeliberationEngine:
                 self.db.execute(
                     "UPDATE tasks SET status = 'cancelled', result = ?,"
                     " updated_at = ? WHERE goal_id = ?"
-                    " AND status IN ('queued','need_user_input')",
+                    " AND status IN ('queued','need_user_input','pending')",
                     ("plan rejected by user", _now(), goal_id))
                 status = "active"
             self.db.execute(
@@ -389,27 +413,54 @@ class DeliberationEngine:
                 "tasks": self.list_tasks(goal_id)}
 
     def retry_task(self, task_id: str) -> dict:
-        """Return a stuck task to pending so the autonomy loop can retry it."""
-        task = self.db.query_one("SELECT * FROM tasks WHERE id = ?", (task_id,))
-        if not task:
-            raise ValueError(f"no task {task_id!r}")
-        if task["status"] not in ("need_user_input", "cancelled"):
-            raise ValueError(
-                f"task {task_id!r} is {task['status']!r}; only stuck tasks "
-                "can be retried")
-        if not task.get("tool_name"):
-            raise ValueError(
-                "unstructured task cannot be retried; replan the goal instead")
-        self.db.execute(
-            "UPDATE tasks SET status = 'pending', attempts = 0, result = ?,"
-            " updated_at = ? WHERE id = ?",
-            ("retried by user", _now(), task_id))
-        if task.get("goal_id"):
-            self.db.execute(
-                "UPDATE goals SET status = 'planned', updated_at = ? "
-                "WHERE id = ? AND status IN ('planned','done','abandoned')",
-                (_now(), task["goal_id"]))
-        return {"task_id": task_id, "status": "pending"}
+        """Return a stuck task to pending so the autonomy loop can retry it.
+
+        M7: if the task's goal is still 'plan_review', the retry is
+        re-queued ('queued'), not made 'pending'. A pending task would
+        survive approve_plan(approved=False) and execute a step from a
+        plan Kai rejected once the goal returned to 'active'; a queued
+        task is released only by plan approval and cancelled by
+        rejection, like every other step of the unreviewed plan.
+        """
+        with self.db.tx():
+            task = self.db.query_one(
+                "SELECT * FROM tasks WHERE id = ?", (task_id,))
+            if not task:
+                raise ValueError(f"no task {task_id!r}")
+            if task["status"] not in ("need_user_input", "cancelled"):
+                raise ValueError(
+                    f"task {task_id!r} is {task['status']!r}; only stuck "
+                    "tasks can be retried")
+            if not task.get("tool_name"):
+                raise ValueError(
+                    "unstructured task cannot be retried; replan the goal "
+                    "instead")
+            goal_status = None
+            if task.get("goal_id"):
+                goal = self.db.query_one(
+                    "SELECT status FROM goals WHERE id = ?",
+                    (task["goal_id"],))
+                goal_status = goal["status"] if goal else None
+            new_status = "queued" if goal_status == "plan_review" \
+                else "pending"
+            # CAS on the stuck status: a concurrent transition (cycle
+            # claim, plan decision, another retry) must not be
+            # overwritten by this retry.
+            cur = self.db.execute(
+                "UPDATE tasks SET status = ?, attempts = 0, result = ?,"
+                " updated_at = ? WHERE id = ?"
+                " AND status IN ('need_user_input','cancelled')",
+                (new_status, "retried by user", _now(), task_id))
+            if cur.rowcount != 1:
+                raise ValueError(
+                    f"task {task_id!r} changed concurrently; retry "
+                    "not applied")
+            if task.get("goal_id") and goal_status != "plan_review":
+                self.db.execute(
+                    "UPDATE goals SET status = 'planned', updated_at = ? "
+                    "WHERE id = ? AND status IN ('planned','done','abandoned')",
+                    (_now(), task["goal_id"]))
+        return {"task_id": task_id, "status": new_status}
 
     async def _model_steps(self, title: str, description: str,
                            goal_id: str | None = None,
@@ -759,6 +810,23 @@ class DeliberationEngine:
     def recover_running_tasks(self) -> list[dict]:
         """Reconcile tasks left 'running' by cancellation/crash (B10).
 
+        M9: recovery is only safe when no cycle is active (startup, or
+        the start of the cycle that holds the cycle lock). While a
+        cycle is running, its 'running' tasks are legitimately in
+        flight; parking them 'blocked' and refunding the attempt would
+        lose the outcome when the tool completes. A call that arrives
+        mid-cycle is therefore a no-op returning [].
+        """
+        if self._cycle_lock.locked():
+            logger.info(
+                "recover_running_tasks skipped: autonomy cycle active")
+            return []
+        return self._recover_running_tasks()
+
+    def _recover_running_tasks(self) -> list[dict]:
+        """Recovery body; callers must hold the cycle lock or be at
+        startup before any cycle can run (see recover_running_tasks).
+
         A recovered operation's outcome decides the task; no operation at
         all means the crash happened before execution, so the task returns
         to pending with its attempt restored. A still-running operation
@@ -891,16 +959,31 @@ class DeliberationEngine:
                     if task and task["status"] in (
                             "need_user_input", "cancelled"):
                         if task.get("tool_name"):
+                            # M7: same plan_review guard as retry_task —
+                            # accepting an escalation must not make a
+                            # step of an unreviewed plan 'pending', or
+                            # it would survive plan rejection and run.
+                            goal_status = None
+                            if task.get("goal_id"):
+                                goal = self.db.query_one(
+                                    "SELECT status FROM goals WHERE id = ?",
+                                    (task["goal_id"],))
+                                goal_status = goal["status"] if goal else None
+                            new_status = "queued" \
+                                if goal_status == "plan_review" else "pending"
                             self.db.execute(
-                                "UPDATE tasks SET status = 'pending', "
+                                "UPDATE tasks SET status = ?, "
                                 "attempts = 0, result = ?, updated_at = ? "
-                                "WHERE id = ?",
-                                ("escalation accepted; retry queued",
+                                "WHERE id = ? AND status IN "
+                                "('need_user_input','cancelled')",
+                                (new_status,
+                                 "escalation accepted; retry queued",
                                  _now(), task_id))
                         else:
                             self.db.execute(
                                 "UPDATE tasks SET result = ?, updated_at = ? "
-                                "WHERE id = ?",
+                                "WHERE id = ? AND status IN "
+                                "('need_user_input','cancelled')",
                                 ("escalation accepted; replan the goal to "
                                  "replace this unstructured step",
                                  _now(), task_id))
@@ -945,19 +1028,35 @@ class DeliberationEngine:
         model may replan (Grok item 2), and the new steps run in the
         next pass of this same call. Passes are capped so a model
         replanning forever cannot loop execution or spend unbounded.
+
+        M9 concurrency semantics: cycles are serialized with an
+        asyncio.Lock held across all passes. A concurrent call does
+        NOT wait — it returns immediately with nothing executed and a
+        'skipped' reason. Waiting would queue a stale cycle behind a
+        long tool execution (the dashboard caller would hang on it,
+        and the background loop would then re-run planning for work
+        the first cycle already did); skipping is safe because the
+        active cycle already covers the current queue and the next
+        scheduled/manual cycle picks up anything it leaves behind.
+        Skipping also guarantees the second call cannot park the first
+        cycle's running tasks via recovery or duplicate model spend.
         """
-        merged = {"executed": [], "blocked": [], "skipped": []}
-        for _pass in range(_MAX_REPLANS_PER_CYCLE + 1):
-            result = await self._run_cycle_once(
-                explicit_only=explicit_only)
-            merged["executed"].extend(result["executed"])
-            merged["blocked"] = result["blocked"]
-            merged["skipped"] = result["skipped"]
-            if not result.get("replanned"):
-                break
-            if self.db.get_setting("emergency_stop") == "1":
-                break
-        return merged
+        if self._cycle_lock.locked():
+            return {"executed": [], "blocked": [],
+                    "skipped": ["autonomy cycle already running"]}
+        async with self._cycle_lock:
+            merged = {"executed": [], "blocked": [], "skipped": []}
+            for _pass in range(_MAX_REPLANS_PER_CYCLE + 1):
+                result = await self._run_cycle_once(
+                    explicit_only=explicit_only)
+                merged["executed"].extend(result["executed"])
+                merged["blocked"] = result["blocked"]
+                merged["skipped"] = result["skipped"]
+                if not result.get("replanned"):
+                    break
+                if self.db.get_setting("emergency_stop") == "1":
+                    break
+            return merged
 
     async def _run_cycle_once(self, explicit_only: bool = False) -> dict:
         """Execute as much of the plan as the autonomy budget allows.
@@ -967,7 +1066,9 @@ class DeliberationEngine:
         Disabled tools do not burn attempts; cancellation restores the
         claimed task.
         """
-        recovered = self.recover_running_tasks()
+        # Private recovery: run_cycle holds the cycle lock here, so
+        # the public guard would (wrongly) skip our own recovery.
+        recovered = self._recover_running_tasks()
         executed = self._reconcile_blocked()
         for item in recovered + executed:
             self._mark_goal_progress(item.get("goal_id"))

@@ -129,10 +129,18 @@ def test_host_allowed_exact_and_suffix():
     assert not host_allowed("example.com", ())
 
 
-def _proxy_request(url, request):
-    hostport = url.split("//", 1)[1]
-    host, port = hostport.split(":")
-    with socket.create_connection((host, int(port)), timeout=5) as s:
+def _proxy_request(url, request, proxy=None):
+    # M6: proxy URL now embeds a per-instance credential and the
+    # proxy requires Proxy-Authorization; old tests asserted the
+    # unauthenticated behaviour, so send the credential here.
+    from urllib.parse import urlparse
+    parsed = urlparse(url)
+    if proxy is not None and b"Proxy-Authorization" not in request:
+        head, sep, rest = request.partition(b"\r\n\r\n")
+        request = (head + b"\r\nProxy-Authorization: "
+                   + proxy.proxy_authorization.encode() + sep + rest)
+    with socket.create_connection(
+            (parsed.hostname, parsed.port), timeout=5) as s:
         s.sendall(request)
         return s.recv(4096)
 
@@ -142,7 +150,7 @@ def test_proxy_denies_non_allowlisted():
     url = proxy.start()
     try:
         resp = _proxy_request(
-            url, b"CONNECT evil.example.com:443 HTTP/1.1\r\n\r\n")
+            url, b"CONNECT evil.example.com:443 HTTP/1.1\r\n\r\n", proxy)
         assert b"403" in resp
         assert proxy.decisions[-1]["allowed"] is False
     finally:
@@ -155,7 +163,7 @@ def test_proxy_denies_private_resolution():
     url = proxy.start()
     try:
         resp = _proxy_request(
-            url, b"CONNECT localhost:443 HTTP/1.1\r\n\r\n")
+            url, b"CONNECT localhost:443 HTTP/1.1\r\n\r\n", proxy)
         assert b"403" in resp
         assert "non-public" in proxy.decisions[-1]["reason"]
     finally:

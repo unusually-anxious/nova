@@ -5,7 +5,17 @@ Security model (v1.1, localhost auto-session added):
   from loopback), requests without a session get an automatic local
   session: no sign-in on your own device. Set NOVA_REQUIRE_LOGIN=1 to
   re-enable token login everywhere; a non-loopback bind always
-  requires token login. Threat model, honestly: any other process or
+  requires token login. A request carrying proxy headers (Forwarded,
+  X-Forwarded-*, Via, X-Real-IP) is treated as proxied, not direct
+  loopback, and never gets an auto-session (or its step-up bypass):
+  a loopback reverse proxy/tunnel would otherwise hand every remote
+  visitor a signed-in session. Never proxy the dashboard without
+  NOVA_REQUIRE_LOGIN=1. The only override is the explicit, dangerous
+  NOVA_ALLOW_PROXIED_AUTO_SESSION=1, for a proxy only you can reach
+  (or that authenticates upstream itself). Direct non-loopback binds
+  can serve a configured hostname via NOVA_TRUSTED_HOSTS (comma-
+  separated, no wildcards); login is still required there. Threat
+  model, honestly: any other process or
   user account on the same device can reach a loopback dashboard, so
   auto-session trusts the device, not just you. Host/Origin/CSRF
   checks are retained (DNS-rebinding defense), and sensitive actions
@@ -126,14 +136,32 @@ LOGIN_MAX_FAILS = 5
 SSE_QUEUE_MAX = 100
 SSE_RECHECK_S = 5.0
 MAX_BODY_BYTES = 1_000_000
+
+
+def _env_flag(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in ("1", "true", "yes")
+
+
 def _allowed_hosts() -> list:
     """Trusted hosts. TestClient hosts are trusted only when
     NOVA_ALLOW_TEST_HOSTS=1 (set by tests/conftest.py); a production
-    deployment must not accept Host: testserver/testclient."""
+    deployment must not accept Host: testserver/testclient.
+
+    NOVA_TRUSTED_HOSTS adds exact hostnames/IPs (comma-separated) so a
+    direct non-loopback bind can serve a browser at all; token login
+    is still required for non-loopback clients/binds, so this never
+    enables auto-session. Wildcards and malformed entries are ignored
+    (fail closed): a "*" would defeat the DNS-rebinding defense."""
     hosts = ["localhost", "127.0.0.1", "[::1]", "::1"]
-    if os.environ.get("NOVA_ALLOW_TEST_HOSTS", "").strip() in (
-            "1", "true", "yes"):
+    if _env_flag("NOVA_ALLOW_TEST_HOSTS"):
         hosts += ["testserver", "testclient"]
+    for entry in os.environ.get("NOVA_TRUSTED_HOSTS", "").split(","):
+        host = entry.strip().lower()
+        if not host or host in hosts:
+            continue
+        if "*" in host or "/" in host or any(c.isspace() for c in host):
+            continue
+        hosts.append(host)
     return hosts
 
 
@@ -377,9 +405,9 @@ class AuthorizationService:
         if level == "sensitive" and actor.get("auto_session"):
             # Loopback auto-session (Kai's own device): no token re-entry
             # popup. The action is still audited; CSRF/Origin checks and
-            # the loopback-only auto-session boundary remain. Non-loopback
-            # and NOVA_REQUIRE_LOGIN=1 sessions never carry auto_session,
-            # so they keep full step-up.
+            # the loopback-only auto-session boundary remain. Non-loopback,
+            # proxied (proxy headers), and NOVA_REQUIRE_LOGIN=1 sessions
+            # never carry auto_session, so they keep full step-up.
             self.audit(actor.get("session_hash", "?"),
                        f"{method.upper()} {_normalize_resource(resource)}",
                        "authorized_loopback_auto_session")
@@ -593,22 +621,51 @@ def _is_loopback_host(host: str | None) -> bool:
     return ip.is_loopback
 
 
+def _has_proxy_headers(request: Request) -> bool:
+    """True if the request claims to arrive via a proxy/tunnel.
+
+    Forwarded / X-Forwarded-* / Via / X-Real-IP are set by reverse
+    proxies and tunnels (nginx, Caddy, Cloudflare Tunnel, ngrok...).
+    A direct loopback browser never sends them. A client can spoof
+    them, but that only denies itself auto-session (login still
+    works) -- the check fails closed, never open.
+    """
+    for name in request.headers:
+        lowered = name.lower()
+        if lowered in ("forwarded", "via", "x-real-ip") \
+                or lowered.startswith("x-forwarded-"):
+            return True
+    return False
+
+
 def _auto_session_allowed(request: Request) -> bool:
     """Localhost auto-session: loopback bind + loopback client only.
 
     NOVA_REQUIRE_LOGIN=1 re-enables token login; a non-loopback bind
     (ASGI server address or NOVA_BIND_HOST) always requires it. Test
     clients (non-IP client host) never auto-authenticate.
+
+    Proxied requests (proxy headers present) never auto-authenticate:
+    behind a loopback reverse proxy both the ASGI server and the
+    client look loopback, so without this every remote visitor would
+    get a signed-in session plus the step-up bypass. The explicit
+    NOVA_ALLOW_PROXIED_AUTO_SESSION=1 override exists only for a
+    proxy that solely the owner can reach or that authenticates
+    upstream; it never overrides NOVA_REQUIRE_LOGIN=1 or a
+    non-loopback bind/client.
     """
-    if os.environ.get("NOVA_REQUIRE_LOGIN", "").strip() in ("1", "true", "yes"):
+    if _env_flag("NOVA_REQUIRE_LOGIN"):
+        return False
+    if _has_proxy_headers(request) \
+            and not _env_flag("NOVA_ALLOW_PROXIED_AUTO_SESSION"):
         return False
     bind = os.environ.get("NOVA_BIND_HOST", "").strip()
     if bind and not _is_loopback_host(bind):
         return False
     server = request.scope.get("server") or (None, None)
     server_host = str(server[0]) if server and server[0] else None
-    test_hosts = ("testserver", "testclient") if os.environ.get(
-        "NOVA_ALLOW_TEST_HOSTS", "").strip() in ("1", "true", "yes") else ()
+    test_hosts = ("testserver", "testclient") if _env_flag(
+        "NOVA_ALLOW_TEST_HOSTS") else ()
     if server_host and server_host not in test_hosts \
             and not _is_loopback_host(server_host):
         return False
@@ -1145,37 +1202,51 @@ def _redact_value(value, _depth: int = 0):
     return value
 
 
-def _redact_json_text(raw: str) -> str:
-    """Redact a JSON-text field; unparseable text is not echoed raw
-    if it looks secret-bearing (fail closed, keep a capped excerpt
-    only when no secret-shaped marker is present)."""
+def _redact_json_text(raw: str) -> tuple[str, bool]:
+    """(display text, fully_shown) for a JSON-text field.
+
+    The approver must see the exact parameters being approved, so
+    there is no display-length cap: the full redacted text is
+    returned however long it is (the UI collapses long blocks).
+    Unparseable text is not echoed raw if it looks secret-bearing
+    (fail closed: shown as "[redacted]", fully_shown=False so the UI
+    can warn that part of the operation is not reviewable).
+    """
     try:
         parsed = json.loads(raw)
     except (json.JSONDecodeError, ValueError):
         if _SECRET_KEY_RE.search(raw):
-            return "[redacted]"
-        return raw[:1000]
-    return json.dumps(_redact_value(parsed), default=str)[:1000]
+            return "[redacted]", False
+        return raw, True
+    return json.dumps(_redact_value(parsed), default=str), True
 
 
 def _redact_op(op: dict) -> dict:
-    """Cap/redact approval args + outcome shown to a session.
+    """Redact approval args + outcome shown to a session, in full.
 
     Redaction is recursive: nested dict/list secret-shaped keys in
     both ``args_json`` and ``outcome`` are masked, not just the
-    top level.
+    top level. Nothing is truncated for length: approving from a
+    capped view while execution uses the full pinned args would
+    break exact-parameter review. Each field gains
+    ``<field>_length`` (chars of the displayed redacted text) and
+    ``<field>_truncated`` (True only when secret-shaped unparseable
+    text had to be withheld entirely).
     """
     op = dict(op)
-    raw = op.get("args_json")
-    if isinstance(raw, str) and raw:
-        op["args_json"] = _redact_json_text(raw)
-    elif isinstance(raw, (dict, list)):
-        op["args_json"] = _redact_value(raw)
-    outcome = op.get("outcome")
-    if isinstance(outcome, str) and outcome:
-        op["outcome"] = _redact_json_text(outcome)
-    elif isinstance(outcome, (dict, list)):
-        op["outcome"] = _redact_value(outcome)
+    for field in ("args_json", "outcome"):
+        raw = op.get(field)
+        if isinstance(raw, str) and raw:
+            text, fully_shown = _redact_json_text(raw)
+            op[field] = text
+            op[field + "_length"] = len(text)
+            op[field + "_truncated"] = not fully_shown
+        elif isinstance(raw, (dict, list)):
+            value = _redact_value(raw)
+            op[field] = value
+            op[field + "_length"] = len(
+                json.dumps(value, default=str))
+            op[field + "_truncated"] = False
     return op
 
 

@@ -105,6 +105,21 @@ fast on a phone. Design notes:
 - `NOVA_HOME` — where my data and config live, if not the project root.
 - `NOVA_REQUIRE_LOGIN=1` — bring back token sign-in and step-up prompts
   even on localhost. Worth it on a shared computer.
+- **Never put the dashboard behind a reverse proxy or tunnel without
+  `NOVA_REQUIRE_LOGIN=1`.** Requests carrying proxy headers
+  (`Forwarded`, `X-Forwarded-*`, `Via`, `X-Real-IP`) are treated as
+  proxied, not direct loopback, and never get the localhost
+  auto-session — token sign-in is required. (A proxy that strips
+  those headers is indistinguishable from a direct local browser;
+  that is exactly why `NOVA_REQUIRE_LOGIN=1` is mandatory there.)
+  `NOVA_ALLOW_PROXIED_AUTO_SESSION=1` overrides this only for a proxy
+  solely you can reach or that authenticates upstream itself — anyone
+  who can reach such a proxy gets a signed-in session.
+- `NOVA_TRUSTED_HOSTS` — comma-separated exact hostnames/IPs the
+  dashboard may be served as on a direct non-loopback bind (no
+  wildcards). Sign-in is still required for non-loopback clients.
+  Behind a proxy, preserve the public `Host` header and list that
+  hostname here, or same-host Origin checks reject mutations.
 - Example configs for coding, compute backends, routing, and MCP live in
   [`config/`](config/) as `*.example.json` — copy, adjust, never commit
   secrets into them.
@@ -156,7 +171,9 @@ I'd rather tell you these than have you discover them:
   never do.
 - **Localhost auto-session trusts the device.** Any process or user on
   the same machine can reach the dashboard. `NOVA_REQUIRE_LOGIN=1`
-  restores token sign-in and step-up prompts.
+  restores token sign-in and step-up prompts. Proxied requests (proxy
+  headers present) never auto-sign-in; never proxy without
+  `NOVA_REQUIRE_LOGIN=1` (see Configuration).
 - Real QEMU/VirtualBox/cloud compute backends are adapter-tested, not yet
   proven on real hosts; Termux works (I'm tested there by hand) but isn't
   covered by CI.

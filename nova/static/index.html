@@ -2419,6 +2419,35 @@ async function loadActivity() {
 }
 
 /* ---- operations (actor/source/risk/age shown, L1) ---- */
+/* Exact approval parameters: the backend sends the full redacted
+   args/outcome (no length cap); long blocks collapse into an
+   expandable details element so the whole text stays reviewable
+   before approving. A truncated flag means secret-shaped text was
+   withheld entirely -- say so instead of implying full review. */
+function approvalTextBlock(op, field, label) {
+  const raw = op[field];
+  const text = typeof raw === "string" ? raw
+    : (raw ? JSON.stringify(raw) : "");
+  const length = typeof op[field + "_length"] === "number"
+    ? op[field + "_length"] : text.length;
+  const pre = el("pre", "", text);
+  if (op[field + "_truncated"]) {
+    const wrap = el("div", "");
+    wrap.append(el("p", "muted",
+      "Warning: part of the " + label + " could not be shown " +
+      "(secret-shaped text withheld). You are not seeing the " +
+      "exact parameters."), pre);
+    return wrap;
+  }
+  if (text.length > 1000) {
+    const details = el("details", "");
+    details.append(el("summary", "",
+      label + " (" + length + " chars) — expand to review exact " +
+      "parameters"), pre);
+    return details;
+  }
+  return pre;
+}
 function formatAge(op) {
   if (typeof op.age_seconds === "number") {
     if (op.age_seconds < 60) return op.age_seconds + "s old";
@@ -2448,7 +2477,7 @@ async function loadOps() {
       const age = formatAge(op);
       if (age) d.appendChild(tag(age));
       if (op.approval_summary) d.append(el("p", "", op.approval_summary));
-      d.append(el("pre", "", op.args_json || ""),
+      d.append(approvalTextBlock(op, "args_json", "Arguments"),
         button("Approve", async () => {
           try {
             await sensitiveApi("/api/operations/" + encodeURIComponent(op.id) + "/approve", "POST");
@@ -2502,7 +2531,8 @@ async function loadOps() {
     clear(reviews);
     data.needs_review.forEach((op) => {
       const d = item();
-      d.append(el("b", "", op.tool_name), el("pre", "", op.outcome || ""),
+      d.append(el("b", "", op.tool_name),
+        approvalTextBlock(op, "outcome", "Outcome"),
         button("It was done", () => resolveOp(op.id, "mark_done")),
         button("Abandon", () => resolveOp(op.id, "abandon")));
       reviews.appendChild(d);
@@ -2954,7 +2984,7 @@ function renderDevApprovals(data, policy) {
   data.operations.forEach((op) => {
     const d = item();
     d.append(el("b", "", op.tool_name), tag(op.risk_class || "?", "warn"),
-      el("pre", "", op.args_json || ""),
+      approvalTextBlock(op, "args_json", "Arguments"),
       el("div", "muted", "Approve/decline in the Reviews tab (step-up)."));
     root.appendChild(d);
   });
@@ -4096,7 +4126,7 @@ async function loadActivityPanel() {
       const d = item();
       d.append(el("b", "", op.tool_name), tag("awaiting approval", "warn"));
       if (op.risk_class) d.appendChild(tag(op.risk_class, "bad"));
-      d.appendChild(el("pre", "", op.args_json || ""));
+      d.appendChild(approvalTextBlock(op, "args_json", "Arguments"));
       root.appendChild(d); shown += 1;
     });
     (ops.needs_review || []).forEach((op) => {

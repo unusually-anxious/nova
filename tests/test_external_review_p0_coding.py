@@ -198,7 +198,8 @@ def test_recovery_test_intent_unique_per_epoch(tmp_path):
         async def execute(self, actor, tool, args, intent_id=None,
                           source=None):
             intents.append(intent_id)
-            return {"result": {"exit_code": 0, "passed": 1, "failed": 0}}
+            return {"state": "done", "duplicate": False,
+                    "result": {"exit_code": 0, "passed": 1, "failed": 0}}
 
     for epoch in (0, 1, 2):
         checkpoint = {"iteration": 0, "test_intent_epoch": epoch,

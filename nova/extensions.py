@@ -7,7 +7,12 @@ Safety design (no arbitrary code execution by default):
   * ``webhook`` — POSTs JSON arguments to a fixed https URL chosen by
     the user at creation time (the model cannot change the URL).
     SSRF-guarded: https only, private/loopback/link-local hosts and
-    redirects refused, timeout + response-size caps. Risk: sensitive
+    redirects refused, timeout + response-size caps. The host is
+    resolved once, every answer validated public, and the connection
+    pinned to a validated IP with SNI/Host/cert hostname kept as the
+    original host (no check-then-resolve-again rebinding window);
+    proxy environment variables are ignored (trust_env=False) and
+    the response is streamed under a hard byte cap. Risk: sensitive
     (every execution needs approval through the tool boundary).
   * ``command`` — a fixed argv declared by the user; ``{arg}``
     placeholders substitute as single argv elements (never a shell).
@@ -109,18 +114,102 @@ def _check_webhook_url(url: str) -> str:
     return url
 
 
-def _resolve_public(host: str) -> None:
-    """Refuse hostnames resolving to private/local addresses (SSRF)."""
+def _is_non_public(ip) -> bool:
+    return (ip.is_private or ip.is_loopback or ip.is_link_local
+            or ip.is_reserved or ip.is_multicast or ip.is_unspecified)
+
+
+def _resolve_public(host: str, port: int = 443) -> list:
+    """Resolve once; refuse if ANY answer is private/local (SSRF).
+
+    Returns the validated IP strings to pin the connection to, so
+    the transport never re-resolves (TTL-0 rebinding, M3).
+    """
     try:
-        infos = socket.getaddrinfo(host, 443, proto=socket.IPPROTO_TCP)
+        literal = ipaddress.ip_address(host)
+    except ValueError:
+        literal = None
+    if literal is not None:
+        if _is_non_public(literal):
+            raise ToolError(
+                "webhook host is a private/local address; refused")
+        return [str(literal)]
+    try:
+        infos = socket.getaddrinfo(host, port, proto=socket.IPPROTO_TCP)
     except OSError as exc:
         raise ToolError(f"webhook host does not resolve: {exc}") from exc
+    ips = []
     for info in infos:
         ip = ipaddress.ip_address(info[4][0])
-        if (ip.is_private or ip.is_loopback or ip.is_link_local
-                or ip.is_reserved or ip.is_multicast or ip.is_unspecified):
+        if _is_non_public(ip):
             raise ToolError(
                 "webhook host resolves to a private/local address; refused")
+        if str(ip) not in ips:
+            ips.append(str(ip))
+    if not ips:
+        raise ToolError("webhook host does not resolve")
+    return ips
+
+
+def _post_webhook(url: str, args: dict, *, transport=None,
+                  resolver=None) -> dict:
+    """POST JSON to a webhook URL pinned to a validated public IP.
+
+    The request URL's host is replaced with the pinned IP; the
+    original host is sent as Host and as the TLS SNI / certificate
+    hostname (httpx ``sni_hostname`` extension, honoured by
+    httpcore), so virtual hosting and cert verification still use
+    the real name while DNS is never consulted twice. Proxy env
+    vars are ignored and the body is streamed under a hard cap.
+    ``transport``/``resolver`` are injectable for network-free tests.
+    """
+    import httpx
+    _check_webhook_url(url)
+    parsed = urlparse(url)
+    # httpx normalises IDNA to punycode; resolve/SNI/Host all use it.
+    host = httpx.URL(url).host.lower()
+    try:
+        port = parsed.port or 443
+    except ValueError as exc:
+        raise ToolError(f"webhook URL has an invalid port: {exc}") from exc
+    resolve = resolver or _resolve_public
+    ips = resolve(host, port)
+    if not ips:
+        raise ToolError("webhook host does not resolve")
+    display_host = f"[{host}]" if ":" in host else host
+    host_header = display_host if port == 443 else f"{display_host}:{port}"
+    try:
+        ipaddress.ip_address(host)
+        extensions = {}  # IP literal: origin host already pins cert check
+    except ValueError:
+        extensions = {"sni_hostname": host}
+    last_exc = None
+    for ip in ips:
+        pinned = httpx.URL(url).copy_with(host=ip)
+        try:
+            with httpx.Client(timeout=WEBHOOK_TIMEOUT,
+                              follow_redirects=False, trust_env=False,
+                              transport=transport) as client:
+                with client.stream(
+                        "POST", pinned, json=args,
+                        headers={"Host": host_header},
+                        extensions=extensions) as resp:
+                    body = bytearray()
+                    truncated = False
+                    for chunk in resp.iter_bytes(chunk_size=8192):
+                        room = WEBHOOK_MAX_RESPONSE - len(body)
+                        if len(chunk) > room:
+                            body += chunk[:room]
+                            truncated = True
+                            break
+                        body += chunk
+                    return {"status": resp.status_code,
+                            "body": bytes(body).decode("utf-8", "replace"),
+                            "truncated": truncated}
+        except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+            last_exc = exc  # try the next validated address
+            continue
+    raise ToolError(f"webhook connect failed: {last_exc}")
 
 
 class ExtensionManager:
@@ -216,14 +305,7 @@ class ExtensionManager:
             url = str(entry["url"])
 
             def webhook(**args):
-                import httpx
-                _resolve_public(urlparse(url).hostname or "")
-                with httpx.Client(timeout=WEBHOOK_TIMEOUT,
-                                  follow_redirects=False) as client:
-                    resp = client.post(url, json=args)
-                body = resp.content[:WEBHOOK_MAX_RESPONSE]
-                return {"status": resp.status_code,
-                        "body": body.decode("utf-8", "replace")}
+                return _post_webhook(url, args)
             return webhook
         argv_template = [str(a) for a in entry["argv"]]
 

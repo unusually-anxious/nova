@@ -1101,7 +1101,12 @@ class JobStore:
         """Atomically claim one specific job; ``None`` when another
         worker holds a live lease (or the job is terminal, or parked
         without ``allow_parked``).  This is the gate that makes
-        concurrent ``run(job_id)`` execute exactly once.  Raises
+        concurrent ``run(job_id)`` execute exactly once across
+        workers with distinct owner tokens.  Same-owner re-claim
+        renews in place (approve -> run handoff), so a caller that
+        shares one owner token across concurrent executions must
+        serialise them itself -- ``CodingLoop`` does so with its
+        in-process per-job execution slot (M12).  Raises
         :class:`JobNotFound` for an unknown id."""
         job_id = self._validate_job_id(job_id)
         owner, lease_seconds = _validate_lease(owner, lease_seconds)

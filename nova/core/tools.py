@@ -23,7 +23,9 @@ Every tool call passes through exactly one gate:
    interrupted (effect may have occurred); a synchronous handler thread
    cannot be killed and is abandoned -- it may still produce its effect
    later, which is why the op stays verify-first instead of being marked
-   cancelled/failed. An abandoned-handler lease delays recovery re-runs.
+   cancelled/failed. An abandoned-handler lease delays recovery re-runs
+   and is heartbeat-renewed for as long as the abandoned handler is
+   actually alive, so lease expiry alone never reclaims a live handler.
 """
 
 from __future__ import annotations
@@ -38,6 +40,8 @@ import logging
 import math
 import os
 import re
+import threading
+import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -381,6 +385,12 @@ class ToolRegistry:
         # / network / install / destructive / push categories can
         # never be session-remembered (enforced in grant + gate).
         self._session_approvals: dict[str, float] = {}
+        # M16: abandoned-handler lease heartbeats, op_id ->
+        # (daemon thread, cancellation token, lease owner).  A thread
+        # (not an asyncio task) so renewal survives the execution
+        # task/loop ending while a sync handler thread runs on.
+        self._abandoned_heartbeats: dict[str, tuple] = {}
+        self._abandoned_lock = threading.Lock()
 
     def _timeout_for(self, spec: ToolSpec) -> float:
         for value in (spec.timeout_seconds, self.execution_timeout_seconds,
@@ -619,14 +629,59 @@ class ToolRegistry:
              "args": json.loads(o["args_json"])}
             for o in sorted(ops, key=lambda o: o["id"])])
 
+    @staticmethod
+    def _recorded_op_result(op: dict) -> dict:
+        """Per-op batch entry for an op that is no longer awaiting
+        approval: its recorded outcome, never a re-execution (M15)."""
+        state = op["state"]
+        value, completed = unwrap_operation_outcome(op.get("outcome"))
+        entry: dict = {"op_id": op["id"], "state": state,
+                       "ok": state == "done", "already_executed": True,
+                       "duplicate": True}
+        if state == "done":
+            entry["result"] = value
+            if completed:
+                entry["completed_after_cancel_request"] = True
+        elif isinstance(value, dict):
+            error = value.get("error") or value.get("cancelled") \
+                or value.get("interrupted") or value.get("reason")
+            if error:
+                entry["error"] = str(error)
+            entry["outcome"] = value
+        elif value is not None:
+            entry["outcome"] = value
+        return entry
+
     async def approve_batch(self, op_ids: list,
                             expected_plan_hash: str) -> dict:
         """Approve a batch (e.g. one goal's queued steps) in one action.
 
         Bound to the exact set + args via plan hash: an unlisted or
         mutated action cannot ride along.  Sensitive/network/install
-        ops are refused for batching (per-action approval only) and
-        refuse the WHOLE batch, so nothing partially smuggles through.
+        ops still awaiting approval are refused for batching
+        (per-action approval only) and refuse the WHOLE batch before
+        anything new executes, so nothing partially smuggles through.
+
+        Partial failure / idempotent re-approval (M15): ops execute
+        sequentially and execution stops at the first NEW failure or
+        non-done outcome (later steps may depend on it), but the
+        caller always gets per-op ``results`` instead of a bare
+        exception losing which ops completed.  Re-approving the same
+        batch (same ids + plan hash) returns the recorded outcome
+        for ops already executed -- done, failed, cancelled,
+        interrupted or needs_review -- without re-executing them,
+        and resumes past terminal outcomes with any ops still
+        awaiting approval (non-terminal recorded outcomes stop the
+        batch until review is resolved).  Hash and
+        sensitive checks still bind the whole set on every call.
+
+        Return shape is backward compatible (``approved`` /
+        ``results`` / ``plan_hash``; the dashboard ignores the body
+        beyond success) with additive fields: ``partial``,
+        ``complete``, ``executed``, ``already_executed``, ``failed``
+        and per-result ``ok`` / ``already_executed`` /
+        ``not_attempted`` / ``error``.  ``approved`` counts ops in
+        state ``done`` (including recorded ones on a retry).
         """
         if not isinstance(op_ids, list) or not op_ids or \
                 len(op_ids) > 50 or len(set(op_ids)) != len(op_ids) or \
@@ -635,11 +690,12 @@ class ToolRegistry:
         self._expire_stale_approvals()
         ops = []
         for op_id in op_ids:
+            # Any state: already-executed ops are part of a legitimate
+            # batch retry and must hash-bind exactly like queued ones.
             op = self.db.query_one(
-                "SELECT * FROM operations WHERE id = ? AND "
-                "state = 'awaiting_approval'", (op_id,))
+                "SELECT * FROM operations WHERE id = ?", (op_id,))
             if not op:
-                raise ToolError(f"no operation {op_id!r} awaiting approval")
+                raise ToolError(f"no operation {op_id!r}")
             ops.append(dict(op))
         if self.batch_plan_hash(ops) != expected_plan_hash:
             self._audit("user", "batch_approval_denied",
@@ -648,6 +704,8 @@ class ToolRegistry:
                 "batch plan hash mismatch: the operation set or "
                 "arguments changed since review; re-review the batch")
         for op in ops:
+            if op["state"] != "awaiting_approval":
+                continue  # recorded outcome only; nothing executes
             spec = self._tools.get(op["tool_name"])
             args = json.loads(op["args_json"])
             risk, category, _ = (self._effective_risk(spec, args)
@@ -663,11 +721,90 @@ class ToolRegistry:
                     "and cannot be batch-approved")
         self._audit("user", "batch_approval_granted",
                     f"ops={len(ops)} plan_hash={expected_plan_hash[:12]}")
-        results = []
+        results: list[dict] = []
+        executed = 0
+        stopped = False
         for op in ops:
-            results.append(await self.approve_operation(op["id"]))
-        return {"approved": len(results), "results": results,
-                "plan_hash": expected_plan_hash}
+            # Re-read: state may have moved since validation
+            # (concurrent approval, emergency stop, expiry).
+            current = self.db.query_one(
+                "SELECT * FROM operations WHERE id = ?", (op["id"],))
+            if current is None:
+                results.append({"op_id": op["id"], "state": "failed",
+                                "ok": False, "already_executed": False,
+                                "error": "operation no longer exists"})
+                stopped = True
+                continue
+            current = dict(current)
+            if stopped:
+                if current["state"] == "awaiting_approval":
+                    results.append({"op_id": op["id"],
+                                    "state": "awaiting_approval",
+                                    "ok": False, "already_executed": False,
+                                    "not_attempted": True})
+                else:
+                    results.append(self._recorded_op_result(current))
+                continue
+            if current["state"] != "awaiting_approval":
+                # Recorded outcome; a retry resumes past terminal
+                # outcomes (a prior failure must not brick the
+                # remaining ops forever) but stops at non-terminal
+                # ones (running/interrupted/needs_review: effect
+                # unknown, resolve review first, then re-approve).
+                results.append(self._recorded_op_result(current))
+                if current["state"] not in ("done", "failed", "cancelled"):
+                    stopped = True
+                continue
+            executed += 1
+            try:
+                outcome = await self.approve_operation(op["id"])
+            except asyncio.CancelledError:
+                # Caller cancellation propagates; the batch can be
+                # re-approved to read recorded outcomes + resume.
+                raise
+            except Exception as exc:  # noqa: BLE001 -- per-op reporting
+                row = self.db.query_one(
+                    "SELECT * FROM operations WHERE id = ?", (op["id"],))
+                if row is not None and row["state"] != "awaiting_approval":
+                    entry = self._recorded_op_result(dict(row))
+                    entry["already_executed"] = False
+                    entry.pop("duplicate", None)
+                else:
+                    entry = {"op_id": op["id"],
+                             "state": row["state"] if row
+                             else "awaiting_approval",
+                             "ok": False, "already_executed": False}
+                entry["ok"] = False
+                entry["error"] = str(exc)
+                entry["error_type"] = type(exc).__name__
+                results.append(entry)
+                stopped = True
+                continue
+            entry = dict(outcome)
+            entry.setdefault("op_id", op["id"])
+            entry["ok"] = entry.get("state") == "done"
+            entry["already_executed"] = False
+            results.append(entry)
+            if not entry["ok"]:
+                # Interrupted/cancelled/needs-review: effect state is
+                # not cleanly done, so later steps do not run yet.
+                stopped = True
+        approved = sum(1 for r in results if r.get("state") == "done")
+        already = sum(1 for r in results if r.get("already_executed"))
+        failed = sum(1 for r in results
+                     if not r.get("ok") and not r.get("not_attempted"))
+        complete = all(r.get("ok") for r in results)
+        if not complete:
+            self._audit("user", "batch_approval_partial",
+                        f"ops={len(ops)} approved={approved} "
+                        f"executed={executed} already_executed={already} "
+                        f"failed={failed} "
+                        f"plan_hash={expected_plan_hash[:12]}")
+        return {"approved": approved, "results": results,
+                "plan_hash": expected_plan_hash,
+                "partial": not complete, "complete": complete,
+                "executed": executed, "already_executed": already,
+                "failed": failed}
 
     # -- autonomy gate --------------------------------------------------------
 
@@ -776,6 +913,10 @@ class ToolRegistry:
         authorizes re-execution: recovery still verify-firsts and re-runs
         the full gate before any handler runs.
         """
+        if self._abandoned_handler_alive(op_id):
+            # M16: a live abandoned handler in this process owns the
+            # op even if a delayed renewal let the lease lapse.
+            return None
         owner = uuid.uuid4().hex
         now = _dt.datetime.now(_dt.timezone.utc).timestamp()
         placeholders = ",".join("?" for _ in states)
@@ -1090,10 +1231,10 @@ class ToolRegistry:
                     spec, op_id, actor, lease_owner,
                     f"tool execution timed out after {timeout}s; handler "
                     "thread/task abandoned, effect may still occur",
-                    abandoned=abandoned, timed_out=True)
+                    abandoned=abandoned, timed_out=True, token=token)
         except OperationCancelled as exc:
             return await self._finish_cancelled(
-                spec, op_id, actor, exc, lease_owner)
+                spec, op_id, actor, exc, lease_owner, token=token)
         except asyncio.CancelledError:
             # Signal the cooperative token FIRST so a sync handler still
             # running in its thread (or an async handler at its next
@@ -1108,7 +1249,8 @@ class ToolRegistry:
             abandoned = token.handler_started and not token.handler_finished \
                 and exc.effect_may_have_occurred
             finished = await asyncio.shield(self._finish_cancelled(
-                spec, op_id, actor, exc, lease_owner, abandoned=abandoned))
+                spec, op_id, actor, exc, lease_owner, abandoned=abandoned,
+                token=token))
             if token_was_cancelled:
                 # Emergency stop / timeout initiated this cancellation of
                 # the execution task; report the durable resolution instead
@@ -1199,14 +1341,139 @@ class ToolRegistry:
         except asyncio.CancelledError:
             return
 
+    # -- abandoned-handler lease heartbeat (M16) -----------------------------
+    # A sync handler thread cannot be killed on timeout/cancel.  It used
+    # to park under a fixed abandoned lease; a handler running longer
+    # than the lease let recovery reclaim, verify 'absent' and
+    # re-execute while the original could still produce its effect.
+    # Now the lease is renewed by a daemon heartbeat thread for exactly
+    # as long as the handler is alive (token.handler_finished is set by
+    # the sync thread itself on return/raise, by _run for async
+    # handlers, and by a done-callback for sync-returned awaitables).
+    # Recovery/resolve_review additionally refuse to reclaim in-process
+    # while a heartbeat is live, even if a renewal was delayed past
+    # expiry (DB stall / clock jump).  After a process restart no
+    # heartbeat exists -- but neither does the handler thread -- so
+    # plain lease expiry remains the correct recovery path there.
+
+    def _abandoned_handler_alive(self, op_id: str) -> bool:
+        with self._abandoned_lock:
+            entry = self._abandoned_heartbeats.get(op_id)
+        if entry is None:
+            return False
+        thread, token, _owner = entry
+        return thread.is_alive() and not token.handler_finished
+
+    def _start_abandoned_heartbeat(self, op_id: str,
+                                   owner: str | None,
+                                   token: CancellationToken | None) -> None:
+        if token is None:
+            return
+        if owner is None:
+            row = self.db.query_one(
+                "SELECT outcome FROM operations WHERE id = ?", (op_id,))
+            lease = self._parse_lease(row["outcome"]) if row else None
+            if lease is None or lease.get("kind") != "abandoned_handler":
+                return
+            owner = str(lease["owner"])
+        if token.handler_finished:
+            # Finished before the heartbeat started: no renewal
+            # needed, and recovery need not wait out the lease.
+            try:
+                self._expire_abandoned_lease(op_id, owner)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "abandoned lease expiry failed for op %s: %s",
+                    op_id, exc)
+            return
+        with self._abandoned_lock:
+            existing = self._abandoned_heartbeats.get(op_id)
+            if existing is not None and existing[0].is_alive() \
+                    and not existing[1].handler_finished:
+                return
+            thread = threading.Thread(
+                target=self._abandoned_heartbeat_loop,
+                args=(op_id, owner, token),
+                name=f"nova-abandoned-lease-{op_id[:8]}", daemon=True)
+            self._abandoned_heartbeats[op_id] = (thread, token, owner)
+        thread.start()
+
+    def _expire_abandoned_lease(self, op_id: str, owner: str) -> None:
+        """Handler finished: no effect can still arrive from it, so
+        shorten its abandoned lease to expire now instead of leaving
+        recovery/review blocked for a full lease period.  Only ever
+        shortens, and only our own abandoned lease."""
+        now = _dt.datetime.now(_dt.timezone.utc).timestamp()
+        with self.db.tx() as conn:
+            row = conn.execute(
+                "SELECT state, outcome FROM operations WHERE id = ?",
+                (op_id,)).fetchone()
+            if row is None or row[0] not in ("running", "interrupted"):
+                return
+            lease = self._parse_lease(row[1])
+            if lease is None or lease.get("owner") != owner \
+                    or lease.get("kind") != "abandoned_handler" \
+                    or float(lease["expires_at"]) <= now:
+                return
+            conn.execute(
+                "UPDATE operations SET outcome = ?, updated_at = ?"
+                " WHERE id = ?",
+                (self._lease_outcome("abandoned_handler", owner, now,
+                                     row[1]),
+                 _now(), op_id))
+
+    def _abandoned_heartbeat_loop(self, op_id: str, owner: str,
+                                  token: CancellationToken) -> None:
+        interval = max(0.02, min(30.0, self._lease_seconds() / 3.0))
+        next_renew = time.monotonic() + interval
+        try:
+            while not token.handler_finished:
+                # Poll liveness in short slices so the thread exits
+                # promptly when the handler finishes (no leaked
+                # threads), renewing well before lease expiry.
+                time.sleep(min(0.05, interval))
+                if token.handler_finished:
+                    break
+                if time.monotonic() < next_renew:
+                    continue
+                try:
+                    renewed = self._renew_lease(op_id, owner)
+                except Exception as exc:  # noqa: BLE001 -- keep trying
+                    # A transient DB failure must not silently drop
+                    # the only thing preventing re-execution of a
+                    # live handler; retry at the next interval.
+                    logger.warning(
+                        "abandoned lease renewal failed for op %s: %s",
+                        op_id, exc)
+                    next_renew = time.monotonic() + interval
+                    continue
+                if not renewed:
+                    # Lease lost / op resolved by someone else: that
+                    # owner is responsible for resolution now.
+                    return
+                next_renew = time.monotonic() + interval
+            # Handler finished while we owned the lease.
+            try:
+                self._expire_abandoned_lease(op_id, owner)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "abandoned lease expiry failed for op %s: %s",
+                    op_id, exc)
+        finally:
+            with self._abandoned_lock:
+                entry = self._abandoned_heartbeats.get(op_id)
+                if entry is not None and entry[0] is threading.current_thread():
+                    del self._abandoned_heartbeats[op_id]
+
     async def _finish_cancelled(self, spec: ToolSpec, op_id: str, actor: str,
                                 exc: OperationCancelled,
                                 lease_owner: str | None = None,
-                                abandoned: bool = False) -> dict:
+                                abandoned: bool = False,
+                                token: CancellationToken | None = None) -> dict:
         if exc.effect_may_have_occurred:
             return await self._finish_interrupted(
                 spec, op_id, actor, lease_owner, str(exc),
-                abandoned=abandoned)
+                abandoned=abandoned, token=token)
         self._update_op(
             op_id, "cancelled",
             {"cancelled": str(exc), "effect_may_have_occurred": False},
@@ -1219,7 +1486,8 @@ class ToolRegistry:
     async def _finish_interrupted(self, spec: ToolSpec, op_id: str, actor: str,
                                   lease_owner: str | None, reason: str,
                                   abandoned: bool = False,
-                                  timed_out: bool = False) -> dict:
+                                  timed_out: bool = False,
+                                  token: CancellationToken | None = None) -> dict:
         """Record interrupted, then promptly verify-resolve when safe.
 
         Verify 'done' resolves to done immediately (no restart needed).
@@ -1238,6 +1506,11 @@ class ToolRegistry:
             abandoned=abandoned)
         self._audit(actor, "operation_interrupted",
                     f"{spec.name} op={op_id}: {reason}")
+        if abandoned:
+            # M16: keep the abandoned lease fresh while the handler
+            # is actually alive; renewal is owner/state-checked, so
+            # racing the prompt verify below cannot corrupt it.
+            self._start_abandoned_heartbeat(op_id, lease_owner, token)
         result = {"op_id": op_id, "state": "interrupted",
                   "effect_may_have_occurred": True}
         if timed_out:
@@ -1352,7 +1625,23 @@ class ToolRegistry:
                     None, ctx.run, _call_sync)
                 if inspect.isawaitable(result):
                     awaitable_phase = True
-                    result = await result
+                    # Wrap so handler_finished tracks the awaitable's
+                    # real completion (M16 heartbeat liveness): if
+                    # this task is cancelled but the awaitable
+                    # suppresses it and runs on, the callback fires
+                    # only when it truly stops; if it is cancelled,
+                    # it fires promptly instead of leaving the token
+                    # unfinished (and the lease renewed) forever.
+                    inner = asyncio.ensure_future(result)
+
+                    def _awaitable_done(done_task,
+                                        _token=token) -> None:
+                        if not done_task.cancelled():
+                            done_task.exception()  # retrieve, no warning
+                        _token.mark_handler_finished()
+
+                    inner.add_done_callback(_awaitable_done)
+                    result = await inner
             token.mark_handler_finished()
             return result
         except BaseException as exc:
@@ -1700,6 +1989,10 @@ class ToolRegistry:
                 raise ToolError(f"no operation {op_id!r} in needs_review")
             lease = self._parse_lease(row[1])
             now = _dt.datetime.now(_dt.timezone.utc).timestamp()
+            if self._abandoned_handler_alive(op_id):
+                raise ToolError(
+                    f"operation {op_id!r} has a live abandoned handler; "
+                    "retry review resolution after it finishes")
             if lease is not None and float(lease["expires_at"]) > now:
                 # A live lease (e.g. an abandoned handler thread that may
                 # still produce its effect, or a recoverer mid-flight)

@@ -64,6 +64,7 @@ import os
 import uuid
 import sqlite3
 import json
+import threading
 import time
 from pathlib import Path
 from typing import Any, Optional
@@ -76,7 +77,8 @@ from nova.coding.policy import ApprovalPolicy, EarnedTrustTracker
 from nova.coding.tools import CodingTools, register_coding_tools
 from nova.config import AgentConfig
 from nova.core.tools import (
-    ApprovalRequired, EmergencyStopped, ToolError, ToolRegistry)
+    ApprovalRequired, EmergencyStopped, ToolError, ToolRegistry,
+    unwrap_operation_outcome)
 from nova.db import Database
 
 # Tools a plan step may name.  Push/install are absent by policy;
@@ -97,6 +99,15 @@ FORBIDDEN_STEP_TOOLS = frozenset({
     "coding_git_push", "coding_deps_install", "coding_worktree_create",
     "coding_worktree_remove", "coding_undo", "coding_venv_create",
     "coding_git_stash", "coding_index_build",
+})
+# Step tools whose completion is an edit rollback must undo.  Counted
+# exactly once per effected edit: a fresh non-duplicate ``done`` in
+# ``_implement``, or the approval effect in ``approve`` (resuming then
+# replays the step as duplicate-done, which must not recount).
+EDIT_TOOLS = frozenset({
+    "coding_create_file", "coding_replace_block", "coding_insert_lines",
+    "coding_delete_lines", "coding_apply_diff", "coding_multi_edit",
+    "coding_delete_file",
 })
 
 # Privacy classes that must never reach a cloud/unknown model.  A
@@ -383,6 +394,15 @@ class CodingLoop:
         self._leases: dict = {}            # job_id -> owner token
         self._checkpoint_versions: dict = {}
         self._lease_lost: set = set()
+        # M12: in-process per-job execution slot.  Lease owner tokens
+        # are shared per job on one instance (approve -> run handoff
+        # and sequential resume reuse them), so the store's same-owner
+        # renew path cannot distinguish two concurrent run()/approve()
+        # coroutines on THIS instance.  The slot can: exactly one
+        # execution per job per instance; approve/run_next hold it
+        # across their internal run() handoff.
+        self._active_jobs: set = set()
+        self._active_lock = threading.Lock()
 
     def _sync_routing_versions(self) -> None:
         """Version change resets trust; drift state is per version.
@@ -452,6 +472,22 @@ class CodingLoop:
         self._leases.pop(job_id, None)
         self._checkpoint_versions.pop(job_id, None)
 
+    def _acquire_active(self, job_id: str) -> bool:
+        """Take this instance's per-job execution slot (M12).
+
+        Synchronous check-and-add under a threading lock, so it is
+        atomic across coroutines and across threads/event loops
+        sharing one CodingLoop."""
+        with self._active_lock:
+            if job_id in self._active_jobs:
+                return False
+            self._active_jobs.add(job_id)
+            return True
+
+    def _release_active(self, job_id: str) -> None:
+        with self._active_lock:
+            self._active_jobs.discard(job_id)
+
     async def approve(self, job_id: str) -> Job:
         """Operator step-up: approve the pending op, then resume the job.
 
@@ -459,47 +495,197 @@ class CodingLoop:
         cannot both resume it; the same owner token carries into
         ``run``.  Emergency stop is checked before the approval
         effect and again inside ``run`` before any model spend.
+
+        M11: cancellation is checked before the approval effect (a
+        cancelled job winds down to ``cancelled``, the op never
+        executes); re-entry after an effect whose checkpoint/
+        transition failed clears an already-terminal ``pending_op``
+        and resumes instead of re-approving a non-awaiting op
+        forever; the lease is released in ``finally`` on every
+        non-handoff exit.  M12: the per-job execution slot is held
+        across the internal ``run`` handoff.
         """
-        job = self.store.get(job_id)
-        pending = (job.checkpoint or {}).get("pending_op")
-        if job.state != "awaiting_approval" or not pending:
-            raise LoopError("job %s is not awaiting approval" % job_id)
-        owner = self._leases.get(job_id) or self._new_owner()
-        claimed = self.store.claim_job(
-            job_id, owner, self.lease_seconds, allow_parked=True)
-        if claimed is None:
+        if not self._acquire_active(job_id):
             raise LoopError(
                 "job %s is being executed by another worker" % job_id)
-        self._track_lease(claimed, owner)
-        job = claimed
-        pending = (job.checkpoint or {}).get("pending_op")
-        if job.state != "awaiting_approval" or not pending:
-            self.store.release_lease(job_id, owner)
-            self._untrack_lease(job_id)
-            raise LoopError("job %s is not awaiting approval" % job_id)
-        if self._emergency_stopped(job):
-            self.store.release_lease(job_id, owner)
-            self._untrack_lease(job_id)
-            raise LoopError("emergency stop active")
-        registry, db, _coding = self._open_runtime(job)
         try:
-            outcome = await registry.approve_operation(pending["op_id"])
+            return await self._approve(job_id)
         finally:
-            db.close()
-        checkpoint = dict(job.checkpoint)
+            self._release_active(job_id)
+
+    def _cancel_parked(self, job: Job, owner: str) -> Job:
+        """Wind a cancel-requested parked job down without executing
+        its pending op (M11).  Caller holds the lease; the terminal
+        transition releases it."""
+        checkpoint = dict(job.checkpoint or {})
         checkpoint["pending_op"] = None
-        checkpoint["approved_outcome"] = outcome
-        self._checkpoint(job_id, checkpoint)
-        self.store.record_event(job_id, "approval_granted",
-                                {"op_id": pending["op_id"]})
-        # Move out of awaiting_approval so run() can resume.  The
-        # lease survives this transition (only parked/terminal/
-        # queued moves release it) and run() re-claims as same owner.
-        resume_state = pending.get("resume_state", "implementing")
-        self.store.transition(job_id, resume_state, lease_owner=owner)
-        return await self.run(job_id)
+        updated = self.store.transition(
+            job.id, "cancelled", checkpoint=checkpoint,
+            error="cancelled by operator", lease_owner=owner)
+        self._event(job.id, "approval_refused_cancelled", {})
+        return updated
+
+    async def _approve(self, job_id: str) -> Job:
+        owner = None
+        handed_off = False
+        try:
+            job = self.store.get(job_id)
+            pending = (job.checkpoint or {}).get("pending_op")
+            # Checkpoint-cleared but transition-failed re-entry: the
+            # approval already effected and was recorded; just resume.
+            recorded_resume = bool(
+                job.state == "awaiting_approval" and not pending
+                and (job.checkpoint or {}).get("approved_outcome"))
+            if job.state != "awaiting_approval" \
+                    or (not pending and not recorded_resume):
+                raise LoopError(
+                    "job %s is not awaiting approval" % job_id)
+            candidate = self._leases.get(job_id) or self._new_owner()
+            claimed = self.store.claim_job(
+                job_id, candidate, self.lease_seconds, allow_parked=True)
+            if claimed is None:
+                raise LoopError(
+                    "job %s is being executed by another worker" % job_id)
+            owner = candidate
+            self._track_lease(claimed, owner)
+            job = claimed
+            pending = (job.checkpoint or {}).get("pending_op")
+            recorded_resume = bool(
+                job.state == "awaiting_approval" and not pending
+                and (job.checkpoint or {}).get("approved_outcome"))
+            if job.state != "awaiting_approval" \
+                    or (not pending and not recorded_resume):
+                raise LoopError(
+                    "job %s is not awaiting approval" % job_id)
+            # M11(b): cancellation first -- never execute the op of a
+            # job the operator cancelled while it was parked.
+            if job.cancel_requested:
+                return self._cancel_parked(job, owner)
+            if self._emergency_stopped(job):
+                raise LoopError("emergency stop active")
+            if recorded_resume:
+                resume_state = (job.checkpoint or {}).get(
+                    "approved_resume_state") or (
+                        job.checkpoint or {}).get("stage") \
+                    or "implementing"
+                if resume_state not in ("implementing", "testing",
+                                        "verifying", "debugging",
+                                        "planning"):
+                    resume_state = "implementing"
+                self.store.transition(job_id, resume_state,
+                                      lease_owner=owner)
+                handed_off = True
+                return await self.run(job_id, _handoff=True)
+            registry, db, _coding = self._open_runtime(job)
+            recovered_terminal = False
+            op_tool = pending.get("tool")
+            try:
+                # Re-check immediately before the effect: cancel/stop
+                # may have landed (another thread) since the claim.
+                if self.store.is_cancel_requested(job_id):
+                    return self._cancel_parked(
+                        self.store.get(job_id), owner)
+                if self._emergency_stopped(job):
+                    raise LoopError("emergency stop active")
+                row = db.query_one(
+                    "SELECT id, state, tool_name, outcome"
+                    " FROM operations WHERE id = ?",
+                    (pending["op_id"],))
+                op_state = row["state"] if row else "missing"
+                if row and row.get("tool_name"):
+                    op_tool = row["tool_name"]
+                if op_state == "awaiting_approval":
+                    outcome = await registry.approve_operation(
+                        pending["op_id"])
+                elif op_state in ("done", "failed", "cancelled",
+                                  "missing"):
+                    # M11(a): the effect already happened (or the op
+                    # terminally did not) but clearing pending_op
+                    # failed.  Do not re-approve a non-awaiting op;
+                    # record its durable outcome and resume below.
+                    # Resume re-asks the step/test intent, which
+                    # replays done, re-parks for approval after
+                    # failed/cancelled, or re-creates a missing op.
+                    result, _completed = unwrap_operation_outcome(
+                        row["outcome"]) if row else (None, False)
+                    outcome = {"op_id": pending["op_id"],
+                               "state": op_state, "result": result,
+                               "duplicate": True,
+                               "recovered_terminal": True}
+                    recovered_terminal = True
+                else:
+                    # running/interrupted/needs_review: effect may
+                    # have occurred; operator review resolves the op,
+                    # then approve() re-entry clears it as terminal.
+                    raise LoopError(
+                        "pending op %s is %s; resolve it (review/"
+                        "recovery) then approve again"
+                        % (pending["op_id"], op_state))
+            finally:
+                db.close()
+            if not isinstance(outcome, dict) \
+                    or outcome.get("state") != "done":
+                if recovered_terminal:
+                    # Terminal non-done: clear pending_op and resume;
+                    # the resumed stage re-asks the intent (above).
+                    pass
+                else:
+                    # Keep pending_op: the op is now non-awaiting, so
+                    # the next approve() takes the terminal re-entry
+                    # path once it resolves.  Lease released below.
+                    raise LoopError(
+                        "approved op %s ended in state %r; job remains "
+                        "awaiting approval for review/re-entry"
+                        % (pending["op_id"],
+                           outcome.get("state")
+                           if isinstance(outcome, dict) else None))
+            checkpoint = dict(job.checkpoint)
+            checkpoint["pending_op"] = None
+            checkpoint["approved_outcome"] = outcome
+            resume_state = pending.get("resume_state", "implementing")
+            checkpoint["approved_resume_state"] = resume_state
+            if outcome.get("state") == "done" \
+                    and op_tool in EDIT_TOOLS \
+                    and (recovered_terminal
+                         or not outcome.get("duplicate")):
+                # The approval effect is the one counted completion;
+                # resume replays the step as duplicate-done (M10),
+                # which must not recount.  On terminal re-entry the
+                # pending_op still being present proves this count
+                # was never checkpointed.
+                checkpoint["edits_made"] = int(
+                    checkpoint.get("edits_made", 0)) + 1
+            self._checkpoint(job_id, checkpoint)
+            self.store.record_event(
+                job_id, "approval_granted",
+                {"op_id": pending["op_id"],
+                 "recovered_terminal": recovered_terminal})
+            # Move out of awaiting_approval so run() can resume.  The
+            # lease survives this transition (only parked/terminal/
+            # queued moves release it) and run() re-claims as same owner.
+            self.store.transition(job_id, resume_state, lease_owner=owner)
+            handed_off = True
+            return await self.run(job_id, _handoff=True)
+        finally:
+            # M11(c): every non-handoff exit releases the lease and
+            # local tracking, including approve_operation raising and
+            # checkpoint/transition failures after the effect.
+            if owner is not None and not handed_off:
+                try:
+                    self.store.release_lease(job_id, owner)
+                finally:
+                    self._untrack_lease(job_id)
 
     async def rollback(self, job_id: str) -> dict:
+        if not self._acquire_active(job_id):
+            raise LoopError(
+                "job %s is being executed by another worker" % job_id)
+        try:
+            return await self._rollback(job_id)
+        finally:
+            self._release_active(job_id)
+
+    async def _rollback(self, job_id: str) -> dict:
         """Undo edits made by the job (operator action, actor=user).
 
         A non-terminal job must be claimable first: rolling back
@@ -653,9 +839,39 @@ class CodingLoop:
         if claimed is None:
             return None
         self._track_lease(claimed, owner)
-        return await self.run(claimed.id)
+        if not self._acquire_active(claimed.id):
+            # Same instance already executing it (M12): hand the
+            # claim back; the job stays reclaimable, never double-run.
+            self.store.release_lease(claimed.id, owner)
+            self._untrack_lease(claimed.id)
+            return None
+        try:
+            return await self.run(claimed.id, _handoff=True)
+        finally:
+            self._release_active(claimed.id)
 
-    async def run(self, job_id: str) -> Job:
+    async def run(self, job_id: str, *, _handoff: bool = False) -> Job:
+        """Execute/resume one job exactly once (M12).
+
+        Cross-instance exactly-once is the store lease claim in
+        ``_run_once``.  Same-instance exactly-once is the per-job
+        execution slot: concurrent ``run``/``approve``/``rollback``
+        on this instance share the lease owner token, so without the
+        slot the store's same-owner renew would let both through.
+        The loser returns the job untouched, as a refused claim does.
+        ``_handoff`` is internal: approve/run_next already hold the
+        slot and hand execution to ``run`` inside it."""
+        if not _handoff and not self._acquire_active(job_id):
+            self._event(job_id, "claim_refused",
+                        {"reason": "already executing on this instance"})
+            return self.store.get(job_id)
+        try:
+            return await self._run_once(job_id)
+        finally:
+            if not _handoff:
+                self._release_active(job_id)
+
+    async def _run_once(self, job_id: str) -> Job:
         job = self.store.get(job_id)
         if job.state in ("done", "failed", "cancelled"):
             return job
@@ -746,7 +962,9 @@ class CodingLoop:
         except LoopError as exc:
             return self._finish(
                 job, checkpoint, success=False, error=str(exc),
-                escalate="emergency stop" in str(exc))
+                escalate="emergency stop" in str(exc)
+                or ("tool outcome" in str(exc)
+                    and "cancelled by operator" not in str(exc)))
         except Exception as exc:  # noqa: BLE001 -- truthful terminal state
             return self._finish(
                 job, checkpoint, success=False,
@@ -1643,6 +1861,25 @@ class CodingLoop:
         self._checkpoint(job.id, checkpoint)
         return plan
 
+    def _tool_outcome_error(self, job: Job, tool: str,
+                            state: Any) -> LoopError:
+        """M10: a returned non-``done`` outcome is not a completed
+        step and not a test failure.  interrupted/needs_review/
+        running mean the effect may have occurred or is in flight:
+        stop and escalate for review instead of advancing/debugging
+        as if the edit/test landed.  A cancelled outcome under an
+        operator cancel winds down as cancelled."""
+        if state == "cancelled" \
+                and self.store.is_cancel_requested(job.id):
+            prefix = "cancelled by operator: "
+        elif self._emergency_stopped(job):
+            prefix = "emergency stop active: "
+        else:
+            prefix = ""
+        return LoopError(
+            "%stool outcome %r for %s; step/test not completed, "
+            "not advancing" % (prefix, state, tool))
+
     async def _implement(self, registry: ToolRegistry, job: Job,
                          checkpoint: dict) -> str:
         plan = checkpoint.get("plan") or {}
@@ -1671,6 +1908,7 @@ class CodingLoop:
             except ApprovalRequired as exc:
                 checkpoint["pending_op"] = {
                     "op_id": exc.op_id, "step_index": index,
+                    "tool": step["tool"],
                     "resume_state": "implementing"}
                 checkpoint["stage"] = "implementing"
                 self._checkpoint(job.id, checkpoint)
@@ -1696,18 +1934,36 @@ class CodingLoop:
                     "output_excerpt": "step %s (%s) failed: %s"
                                       % (step["id"], step["tool"], exc)}
                 return "step_failed"
-            if step["tool"] in ("coding_create_file",
-                                "coding_replace_block",
-                                "coding_insert_lines",
-                                "coding_delete_lines",
-                                "coding_apply_diff", "coding_multi_edit",
-                                "coding_delete_file"):
+            state = outcome.get("state") \
+                if isinstance(outcome, dict) else None
+            if state != "done":
+                # M10: registry returns (not raises) interrupted/
+                # cancelled/needs_review/duplicate-running.  Do not
+                # count the edit, record the step done, or advance.
+                checkpoint.setdefault("step_outcomes", []).append({
+                    "step": step["id"], "tool": step["tool"],
+                    "state": state})
+                checkpoint.setdefault("step_errors", []).append({
+                    "step": step["id"], "tool": step["tool"],
+                    "error": "tool outcome %r" % (state,)})
+                checkpoint["step_index"] = index
+                self._checkpoint(job.id, checkpoint)
+                self._event(job.id, "step_not_done",
+                            {"step": step["id"], "tool": step["tool"],
+                             "state": state})
+                raise self._tool_outcome_error(job, step["tool"], state)
+            if step["tool"] in EDIT_TOOLS \
+                    and not outcome.get("duplicate"):
+                # Duplicate-done replay: the edit was already counted
+                # at its one fresh completion (here or in approve());
+                # recounting would make rollback undo one too many.
                 checkpoint["edits_made"] = int(
                     checkpoint.get("edits_made", 0)) + 1
             checkpoint.setdefault("step_outcomes", []).append({
                 "step": step["id"], "tool": step["tool"],
-                "outcome_keys": sorted(outcome.keys())
-                if isinstance(outcome, dict) else []})
+                "state": state,
+                "duplicate": bool(outcome.get("duplicate")),
+                "outcome_keys": sorted(outcome.keys())})
             index += 1
             checkpoint["step_index"] = index
             self._checkpoint(job.id, checkpoint)  # after effect
@@ -1737,7 +1993,8 @@ class CodingLoop:
                     int(checkpoint.get("test_intent_epoch") or 0)))
         except ApprovalRequired as exc:
             checkpoint["pending_op"] = {
-                "op_id": exc.op_id, "resume_state": "testing"}
+                "op_id": exc.op_id, "tool": "coding_test_run",
+                "resume_state": "testing"}
             checkpoint["stage"] = "testing"
             # Clear any synthetic step failure so resume runs real tests.
             checkpoint.pop("test_result", None)
@@ -1748,7 +2005,17 @@ class CodingLoop:
             self._event(job.id, "awaiting_approval",
                         {"op_id": exc.op_id, "tool": "coding_test_run"})
             return "awaiting_approval"
-        result = outcome.get("result") if isinstance(outcome, dict) else None
+        state = outcome.get("state") \
+            if isinstance(outcome, dict) else None
+        if state != "done":
+            # M10: interrupted/cancelled/needs_review/running is not
+            # a test failure; never feed it to the debugging loop.
+            # (Duplicate-done is fine: its recorded result is the
+            # approved test run's real outcome.)
+            self._event(job.id, "tests_not_done", {"state": state})
+            raise self._tool_outcome_error(
+                job, "coding_test_run", state)
+        result = outcome.get("result")
         if not isinstance(result, dict):
             result = outcome if isinstance(outcome, dict) else {}
         self._event(job.id, "tests_run",

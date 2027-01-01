@@ -68,34 +68,75 @@ def sandbox_available() -> bool:
     return ok
 
 
-def _map_program(argv0: str, workspace: Path) -> tuple:
-    """Return (in-sandbox program path, extra ro-binds)."""
+def _within(path: Path, root: Path) -> bool:
+    try:
+        path.relative_to(root)
+        return True
+    except ValueError:
+        return False
+
+
+def _dir_bind_forbidden(src: Path, protected) -> bool:
+    """A directory bind is refused when it is, or is an ancestor of,
+    a protected tree ($HOME, the workspace, or a caller-supplied
+    data dir): binding it would expose that whole tree (M2)."""
+    return any(src == root or src in root.parents for root in protected)
+
+
+def _map_program(argv0: str, workspace: Path, protected_paths=()) -> tuple:
+    """Return (in-sandbox program path, extra ro-binds, notes).
+
+    Extra binds are minimal (M2): the single program file, or the
+    venv interpreter prefix when the program lives in the running
+    venv (stdlib/site-packages/shebangs resolve identically). The
+    program's parent directory is never bound: a tool at ~/tool or
+    ~/.local/bin/foo must not expose all of $HOME / its siblings.
+    Directory binds of $HOME, the workspace, a supplied data dir,
+    or any ancestor of those are refused (single-file fallback).
+    """
     resolved = shutil.which(argv0) if "/" not in argv0 else argv0
     if not resolved:
-        return argv0, []
+        return argv0, [], []
     p = Path(resolved)
+    real = p.resolve()
+    workspace = workspace.resolve()
     try:
-        rel = p.resolve().relative_to(workspace.resolve())
-        return "/workspace/" + str(rel), []
+        rel = real.relative_to(workspace)
+        return "/workspace/" + str(rel), [], []
     except ValueError:
         pass
-    for d in _SYSTEM_DIRS:
-        if str(p).startswith(d + "/"):
-            return str(p), []
-    # e.g. a venv python under $HOME: bind its prefix read-only at
-    # the same path so shebangs / stdlib resolve identically.
+    protected = [Path.home().resolve(), workspace]
+    protected += [Path(x).resolve() for x in protected_paths]
+    notes = []
+    # Venv interpreter/console script: bind the venv prefix only.
+    # Checked on the unresolved path: venv python is usually a
+    # symlink into a system dir, and resolving it would lose the venv.
     prefix = Path(sys.prefix)
-    binds = []
-    if str(p).startswith(str(prefix) + "/"):
-        binds.append((str(prefix), str(prefix)))
-    else:
-        binds.append((str(p.parent), str(p.parent)))
-    return str(p), binds
+    if sys.prefix != sys.base_prefix and p != prefix and (
+            _within(p, prefix) or _within(real, prefix.resolve())):
+        if _dir_bind_forbidden(prefix.resolve(), protected):
+            notes.append(
+                f"venv prefix bind {prefix} refused (would expose "
+                "$HOME/workspace/data dir); single program file only")
+        else:
+            return str(p), [(str(prefix), str(prefix))], notes
+    for d in _SYSTEM_DIRS:
+        if _within(p, Path(d)):
+            return str(p), [], notes
+        if _within(real, Path(d)):
+            return str(real), [], notes
+    if not p.is_file():
+        # Missing/dir program: bind nothing; exec fails honestly.
+        return str(p), [], notes
+    # Single program file (bind the symlink target at the program's
+    # path so the in-sandbox path is a real file, not a dangling link).
+    return str(p), [(str(real), str(p))], notes
 
 
 def wrap_argv(argv: Sequence[str], workspace, cwd, env: dict,
               network: bool = False,
-              proxy_url: Optional[str] = None) -> SandboxResult:
+              proxy_url: Optional[str] = None,
+              protected_paths=()) -> SandboxResult:
     """Wrap argv in bubblewrap. Caller must check availability."""
     bwrap = bubblewrap_path()
     if not bwrap:
@@ -108,7 +149,8 @@ def wrap_argv(argv: Sequence[str], workspace, cwd, env: dict,
                                        if str(cwd_rel) != "." else "")
     except ValueError:
         sandbox_cwd = "/workspace"
-    program, extra_binds = _map_program(str(argv[0]), workspace)
+    program, extra_binds, bind_notes = _map_program(
+        str(argv[0]), workspace, protected_paths=protected_paths)
     def _translate(arg: str) -> str:
         # Host workspace paths in argv (venv target, git hooks dir,
         # -c core.hooksPath=...) must point at the /workspace bind.
@@ -134,7 +176,7 @@ def wrap_argv(argv: Sequence[str], workspace, cwd, env: dict,
     # under /tmp must not be hidden by the tmpfs overmount.
     cmd += ["--dev", "/dev", "--tmpfs", "/tmp"]
     for src, dst in extra_binds:
-        if os.path.isdir(src):
+        if os.path.exists(src):
             cmd += ["--ro-bind", src, dst]
     cmd += ["--bind", str(workspace), "/workspace",
             "--chdir", sandbox_cwd, "--clearenv"]
@@ -153,6 +195,12 @@ def wrap_argv(argv: Sequence[str], workspace, cwd, env: dict,
         cmd += ["--setenv", k, str(v)]
     cmd += ["--"] + inner
     egress = "proxy-cooperative" if network else "netns-blocked"
+    binds_text = ("; extra read-only binds: " + ", ".join(
+        src if src == dst else f"{src} -> {dst}"
+        for src, dst in extra_binds) if extra_binds
+        else "; no extra binds")
+    if bind_notes:
+        binds_text += "; " + "; ".join(bind_notes)
     disclosure = (
         "isolation_tier=sandbox (bubblewrap namespaces; workspace "
         "writable at /workspace, system read-only, "
@@ -160,7 +208,7 @@ def wrap_argv(argv: Sequence[str], workspace, cwd, env: dict,
            "raw sockets are NOT blocked in this mode"
            if network else
            "network namespace isolated: no egress")
-        + ")")
+        + binds_text + ")")
     return SandboxResult(argv=cmd, cwd=str(workspace), env={},
                          tier="sandbox", egress_mode=egress,
                          disclosure=disclosure)
@@ -177,14 +225,21 @@ def gate_only_result(argv, cwd, env) -> SandboxResult:
 
 def apply_policy(policy: str, argv, workspace, cwd, env,
                  network: bool = False,
-                 proxy_url: Optional[str] = None) -> SandboxResult:
-    """policy: on|auto|off. 'on' raises RuntimeError if unavailable."""
+                 proxy_url: Optional[str] = None,
+                 protected_paths=()) -> SandboxResult:
+    """policy: on|auto|off. 'on' raises RuntimeError if unavailable.
+
+    protected_paths: extra trees (e.g. the data dir) whose ancestors
+    must never be directory-bound into the sandbox (M2); $HOME and
+    the workspace are always protected.
+    """
     policy = (policy or "auto").lower()
     if policy == "off":
         return gate_only_result(argv, cwd, env)
     if sandbox_available():
         return wrap_argv(argv, workspace, cwd, env, network=network,
-                         proxy_url=proxy_url)
+                         proxy_url=proxy_url,
+                         protected_paths=protected_paths)
     if policy == "on":
         raise RuntimeError(
             "sandbox policy=on but bubblewrap namespaces unavailable "

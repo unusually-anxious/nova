@@ -347,7 +347,9 @@ class TestLowItems:
         assert len(client.get("/api/goals?limit=2").json()) == 2
         assert len(client.get("/api/goals?limit=2&offset=2").json()) == 1
 
-    def test_operations_args_redacted_and_capped(self, client):
+    def test_operations_args_redacted_and_fully_shown(self, client):
+        # M5: approver sees exact parameters -- redacted, but no
+        # 1000-char display cap (was test_..._redacted_and_capped).
         _login(client)
         core = _core()
         core.db.execute(
@@ -360,7 +362,9 @@ class TestLowItems:
              dt.datetime.now(dt.timezone.utc).isoformat()))
         ops = client.get("/api/operations").json()["awaiting_approval"]
         assert "sekrit" not in ops[0]["args_json"]
-        assert len(ops[0]["args_json"]) <= 1000
+        assert "t" * 2000 in ops[0]["args_json"]
+        assert ops[0]["args_json_truncated"] is False
+        assert ops[0]["args_json_length"] == len(ops[0]["args_json"])
 
 
 # -- B12/B14/B15 db + credentials -----------------------------------------------

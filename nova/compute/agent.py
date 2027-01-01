@@ -215,8 +215,8 @@ class Agent:
         # fails closed, auto labels gate-only honestly.
         self.sandbox_policy = (sandbox_policy
                                or policy_from_env()).lower()
-        self._egress_proxy = None
-        self._egress_proxy_lock = threading.Lock()
+        # M6: no persistent egress proxy; one authenticated proxy
+        # per network command, stopped when the command ends.
 
     # ------------------------------------------------------------------
     # Handshake / capabilities
@@ -861,6 +861,7 @@ class Agent:
         exit_code = None
         state = "failed"
         detail = ""
+        egress_proxy = None
         try:
             if not shell and argv and os.path.basename(
                     argv[0]).lower() in ("git", "git.exe"):
@@ -880,7 +881,11 @@ class Agent:
                 network = op.category.startswith("network")
                 proxy_url = None
                 if network and self.egress_allowlist:
-                    proxy_url = self._ensure_egress_proxy()
+                    # Per-command proxy (M6): random credential in
+                    # the URL reaches only this child (via sandbox
+                    # env); stopped in the finally below.
+                    egress_proxy = EgressProxy(self.egress_allowlist)
+                    proxy_url = egress_proxy.start()
                 shell_argv = (["/bin/sh", "-c", argv[0]] if shell
                               else argv)
                 try:
@@ -943,6 +948,8 @@ class Agent:
             detail = f"{type(exc).__name__}: {exc}"
             state = "failed"
         finally:
+            if egress_proxy is not None:
+                egress_proxy.stop()
             self._semaphore.release()
         stdout, out_trunc = stdout_buf.text()
         stderr, err_trunc = stderr_buf.text()
@@ -1086,13 +1093,6 @@ class Agent:
         if result:
             evidence["exit_status"] = result.get("exit_code")
         return {"state": state, "evidence": evidence}
-
-    def _ensure_egress_proxy(self) -> str:
-        with self._egress_proxy_lock:
-            if self._egress_proxy is None:
-                self._egress_proxy = EgressProxy(self.egress_allowlist)
-                self._egress_proxy.start()
-            return self._egress_proxy.url
 
     def emergency_stop(self) -> dict:
         """Cancel every in-flight op (process-group kill); audited (C.8)."""
