@@ -282,3 +282,23 @@ def test_m5_frontend_expands_full_args():
     assert "expand to review exact" in html
     assert 'approvalTextBlock(op, "args_json", "Arguments")' in html
     assert "innerHTML" not in html
+
+
+def test_m5_dev_approvals_show_full_redacted_args(seeded):
+    import datetime as dt
+    with _client() as c:
+        assert c.get("/api/settings").status_code == 200  # auto-session
+        core = dashboard_module._STATE.core
+        now = dt.datetime.now(dt.timezone.utc).isoformat()
+        core.db.execute(
+            "INSERT INTO operations(id, intent_id, tool_name, args_json, "
+            "idempotency_key, state, risk_class, created_at, updated_at) "
+            "VALUES('op-dev','i-dev','note_write',?,'k-dev',"
+            "'awaiting_approval','sensitive',?,?)",
+            (json.dumps({"api_key": "sekrit", "title": "t" * 25000}),
+             now, now))
+        ops = c.get("/api/dev/approvals").json()["operations"]
+        assert "sekrit" not in ops[0]["args_json"]
+        assert "t" * 25000 in ops[0]["args_json"]
+        assert ops[0]["args_json_truncated"] is False
+        assert ops[0]["args_json_length"] == len(ops[0]["args_json"])
