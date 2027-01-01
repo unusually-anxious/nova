@@ -60,6 +60,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sse_starlette.sse import EventSourceResponse
@@ -252,6 +253,10 @@ class AuthorizationService:
         sensitive = False
         if method == "PATCH" and r in ("settings", "personality", "personality/traits"):
             sensitive = True
+        elif r in ("settings/api-key", "settings/api-key/test",
+                   "settings/api-key/clear") \
+                and method in ("PUT", "POST", "DELETE"):
+            sensitive = True  # API-key settings: secret + endpoint change
         elif method == "PATCH" and parts[:1] == ["tools"]:
             sensitive = True
         elif method == "PATCH" and parts[:1] == ["memories"] and len(parts) == 2:
@@ -1058,6 +1063,18 @@ class SettingsBody(BaseModel):
         return value
 
 
+class ApiKeySettingsBody(BaseModel):
+    # api_key is write-only: accepted here, never returned by any
+    # endpoint. Empty means "keep the existing stored key" on save,
+    # or "test with the configured key" on test.
+    model_config = ConfigDict(extra="forbid")
+    provider: str = Field(min_length=1, max_length=64)
+    base_url: str = Field(min_length=1, max_length=2048)
+    model: str = Field(min_length=1, max_length=200)
+    api_key: str = Field(default="", max_length=4096)
+    vision: bool = False
+
+
 class TraitBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
     trait: str = Field(min_length=1, max_length=64)
@@ -1289,6 +1306,16 @@ def create_app() -> FastAPI:
     static_dir = Path(__file__).parent / "static"
 
     # -- error mapping (L6): known errors are JSON, never bare 500s -----------
+
+    @app.exception_handler(RequestValidationError)
+    async def _validation_error(request: Request,
+                                exc: RequestValidationError):
+        # Strip "input"/"url" from pydantic errors: the default 422
+        # body echoes submitted values, which would bounce a
+        # write-only API key (or dashboard token) back to the client.
+        detail = [{"loc": list(e.get("loc", ())), "msg": e.get("msg", ""),
+                   "type": e.get("type", "")} for e in exc.errors()]
+        return JSONResponse({"detail": detail}, status_code=422)
 
     @app.exception_handler(ApprovalRequired)
     async def _approval_required(request: Request, exc: ApprovalRequired):
@@ -1976,6 +2003,90 @@ def create_app() -> FastAPI:
                    f"{old} -> {body.autonomy_level}")
         return {"autonomy_level": body.autonomy_level}
 
+    # -- API-key settings (write-only key; sensitive mutations) -----------------
+    # Direct-loopback auto-session: no token popup (audited instead).
+    # Proxied / non-loopback / NOVA_REQUIRE_LOGIN=1 sessions never carry
+    # auto_session, so AuthorizationService.check demands the existing
+    # step-up nonce bound to binding_params() (key presence, never the
+    # key itself). Status shows configured/provider/model only.
+
+    @app.get("/api/settings/api-key")
+    async def get_api_key_settings(actor: dict = Depends(get_actor),
+                                   core: AgentCore = Depends(get_core)):
+        from nova import api_key_settings
+        return api_key_settings.settings_status(core.config, core.secrets)
+
+    @app.put("/api/settings/api-key")
+    async def put_api_key_settings(body: ApiKeySettingsBody,
+                                   request: Request,
+                                   actor: dict = Depends(get_actor),
+                                   core: AgentCore = Depends(get_core),
+                                   auth: AuthorizationService = Depends(get_auth)):
+        from nova import api_key_settings
+        auth.check("PUT", "settings/api-key", actor, _stepup(request),
+                   force_sensitive=True,
+                   params=api_key_settings.binding_params(
+                       body.provider, body.base_url, body.model,
+                       body.api_key, body.vision))
+        _require_not_emergency(core, "API-key settings changes")
+        try:
+            status = api_key_settings.save_settings(
+                core, body.provider, body.base_url, body.model,
+                body.api_key, vision=body.vision)
+        except api_key_settings.ApiKeySettingsError as exc:
+            raise HTTPException(400, str(exc)) from None
+        auth.audit(actor["session_hash"], "api_key_settings_saved",
+                   f"provider={status['provider']} model={status['model']} "
+                   f"key_updated={bool(body.api_key.strip())}")
+        return status
+
+    @app.post("/api/settings/api-key/test")
+    async def test_api_key_settings(body: ApiKeySettingsBody,
+                                    request: Request,
+                                    actor: dict = Depends(get_actor),
+                                    core: AgentCore = Depends(get_core),
+                                    auth: AuthorizationService = Depends(get_auth)):
+        from nova import api_key_settings
+        auth.check("POST", "settings/api-key/test", actor,
+                   _stepup(request), force_sensitive=True,
+                   params=api_key_settings.binding_params(
+                       body.provider, body.base_url, body.model,
+                       body.api_key, body.vision))
+        _require_not_emergency(core, "API-key connection tests")
+        key = body.api_key.strip()
+        if not key:
+            # Test with the configured key (env wins over stored).
+            try:
+                key = core.secrets.get_api_key()
+            except Exception:
+                raise HTTPException(
+                    400, "no API key configured: enter one to test, "
+                         "or save one first") from None
+        try:
+            result = await api_key_settings.test_connection(
+                body.provider, body.base_url, body.model, key)
+        except api_key_settings.ApiKeySettingsError as exc:
+            raise HTTPException(400, str(exc)) from None
+        auth.audit(actor["session_hash"], "api_key_tested",
+                   f"provider={result['provider']} "
+                   f"model={result['model']} ok={result['ok']}")
+        return result
+
+    @app.post("/api/settings/api-key/clear")
+    async def clear_api_key_settings(request: Request,
+                                     actor: dict = Depends(get_actor),
+                                     core: AgentCore = Depends(get_core),
+                                     auth: AuthorizationService = Depends(get_auth)):
+        from nova import api_key_settings
+        auth.check("POST", "settings/api-key/clear", actor,
+                   _stepup(request), force_sensitive=True, params={})
+        _require_not_emergency(core, "API-key settings changes")
+        status = api_key_settings.clear_stored_key(core)
+        auth.audit(actor["session_hash"], "api_key_cleared",
+                   f"removed_stored_key={status['removed_stored_key']} "
+                   f"key_source={status['key_source']}")
+        return status
+
     # -- goals & autonomy ------------------------------------------------------------
 
     @app.get("/api/goals")
@@ -2631,6 +2742,10 @@ def create_app() -> FastAPI:
         stepup_header=_stepup, emergency_active=_emergency_active)
     from nova.dev_dashboard import register_dev_routes
     register_dev_routes(
+        app, get_actor=get_actor, get_core=get_core, get_auth=get_auth,
+        stepup_header=_stepup, emergency_active=_emergency_active)
+    from nova.code_dashboard import register_code_routes
+    register_code_routes(
         app, get_actor=get_actor, get_core=get_core, get_auth=get_auth,
         stepup_header=_stepup, emergency_active=_emergency_active)
 

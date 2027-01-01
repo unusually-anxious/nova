@@ -40,6 +40,7 @@ import httpx
 from nova.config import AgentConfig
 from nova.credentials import MissingCredential as StoreMissingCredential
 from nova.credentials import SecretStore
+from nova.core.chat_extras import messages_for_model, model_supports_vision
 from nova.db import Database
 
 logger = logging.getLogger(__name__)
@@ -68,12 +69,28 @@ def estimate_tokens(text: str) -> int:
     return max(1, (len(text) + 3) // 4)
 
 
+# Rough per-image prompt cost for budget reservation. Image data URIs
+# must NOT be estimated by length (a 2 MiB image would reserve ~700k
+# tokens); providers bill vision by tiles/tokens, not base64 chars.
+IMAGE_TOKEN_ESTIMATE = 1024
+
+
 def _estimate_messages_tokens(messages: list[dict]) -> int:
     total = 0
     for m in messages:
         content = m.get("content") or ""
         if isinstance(content, str):
             total += estimate_tokens(content) + 4  # role/framing overhead
+        elif isinstance(content, list):
+            for part in content:
+                if isinstance(part, dict) and part.get("type") == "image_url":
+                    total += IMAGE_TOKEN_ESTIMATE
+                elif isinstance(part, dict) and part.get("type") == "text":
+                    total += estimate_tokens(str(part.get("text") or ""))
+                else:
+                    total += estimate_tokens(
+                        json.dumps(part, default=str))
+            total += 4
         else:
             total += estimate_tokens(json.dumps(content, default=str)) + 4
     return total
@@ -144,6 +161,15 @@ class ModelManager:
     async def aclose(self) -> None:
         await self._client.aclose()
 
+    def set_endpoint(self, endpoint: str) -> None:
+        """Point the client at a new base URL live (API-key settings).
+
+        Caller validates the URL (nova.api_key_settings); in-flight
+        requests keep the URL they were built with.
+        """
+        self.config.endpoint = endpoint
+        self._client.base_url = httpx.URL(endpoint)
+
     def _api_key(self) -> str:
         try:
             return self.secrets.get_api_key()
@@ -173,6 +199,22 @@ class ModelManager:
                 f"temperature must be a finite number, got {temperature!r}")
 
     # -- budgets ---------------------------------------------------------------
+
+    def _messages_for_candidate(self, messages, model: str):
+        """Per-candidate payload: image bytes only to vision models.
+
+        Fallback candidates that are not allowlisted in
+        ``vision_models`` get the image parts replaced by a text note,
+        so a primary failure never leaks image bytes to a model the
+        operator did not verify for vision.
+        """
+        try:
+            return messages_for_model(
+                messages,
+                vision_capable=model_supports_vision(self.config, model),
+                model=model)
+        except ValueError as exc:
+            raise InvalidModelRequest(str(exc)) from exc
 
     def _today(self) -> str:
         tz_name = getattr(self.config, "timezone", "UTC") or "UTC"
@@ -634,11 +676,13 @@ class ModelManager:
             # empty (live-verified). Floor the budget; accounting
             # reserves the floored amount, so budgets stay honest.
             effective_max = max(effective_max, 2000)
-        prompt_estimate = _estimate_messages_tokens(messages)
+        wire_messages = self._messages_for_candidate(messages, model)
+        prompt_estimate = _estimate_messages_tokens(wire_messages)
         reservation = self._reserve_full(prompt_estimate + effective_max)
         attempt = _Attempt(self, reservation, model, prompt_estimate)
         body: dict[str, Any] = {
-            "model": model, "messages": messages, "max_tokens": effective_max}
+            "model": model, "messages": wire_messages,
+            "max_tokens": effective_max}
         if temperature is not None:
             body["temperature"] = temperature
         if tools:
@@ -824,11 +868,12 @@ class ModelManager:
             # empty (live-verified). Floor the budget; accounting
             # reserves the floored amount, so budgets stay honest.
             effective_max = max(effective_max, 2000)
-        prompt_estimate = _estimate_messages_tokens(messages)
+        wire_messages = self._messages_for_candidate(messages, model)
+        prompt_estimate = _estimate_messages_tokens(wire_messages)
         reservation = self._reserve_full(prompt_estimate + effective_max)
         attempt = _Attempt(self, reservation, model, prompt_estimate)
         body: dict[str, Any] = {
-            "model": model, "messages": messages,
+            "model": model, "messages": wire_messages,
             "max_tokens": effective_max, "stream": True,
         }
         if include_stream_options:

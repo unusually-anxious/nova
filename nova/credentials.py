@@ -152,6 +152,60 @@ class SecretStore:
     def has_api_key(self) -> bool:
         return bool(self._configured_api_key())
 
+    def api_key_source(self) -> str:
+        """Where the effective key comes from: environment|stored|none.
+
+        Precedence (unchanged): a non-empty ``NOVA_API_KEY`` environment
+        variable wins over the stored key in ``config/secrets.json``.
+        Only the source is reported, never the key itself.
+        """
+        if str(os.environ.get("NOVA_API_KEY") or "").strip():
+            return "environment"
+        stored = self._read().get("api_key")
+        if stored and str(stored).strip():
+            return "stored"
+        return "none"
+
+    def has_stored_api_key(self) -> bool:
+        stored = self._read().get("api_key")
+        return bool(stored and str(stored).strip())
+
+    def set_api_key(self, api_key: str) -> None:
+        """Store *api_key* write-only (0600 via _write), preserving
+        other secrets-file fields such as the dashboard token hash.
+
+        The key is never logged or echoed; validation errors do not
+        include the submitted value.
+        """
+        if not isinstance(api_key, str):
+            raise ValueError("api_key must be a string")
+        key = api_key.strip()
+        if not key:
+            raise ValueError("api_key must not be empty")
+        if len(key) > 4096:
+            raise ValueError("api_key is too long")
+        if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F
+               for ch in key):
+            raise ValueError(
+                "api_key must not contain whitespace or control characters")
+        data = self._read()
+        data["api_key"] = key
+        self._write(data)
+
+    def clear_api_key(self) -> bool:
+        """Remove the stored key. Returns True if one was present.
+
+        Does not affect ``NOVA_API_KEY``: if the environment variable
+        is set it still wins (see api_key_source), which callers must
+        surface rather than claiming the key is gone.
+        """
+        data = self._read()
+        if "api_key" not in data:
+            return False
+        del data["api_key"]
+        self._write(data)
+        return True
+
     def get_api_key(self) -> str:
         key = self._configured_api_key()
         if not key:

@@ -702,6 +702,51 @@
     #collapse-btn { display: grid; }
     .chat-wrap { max-width: min(768px, 100%); }
   }
+
+  /* ---------- Code section (contained; other sections unchanged) ---------- */
+  #tab-code.page { max-width: 1180px; }
+  .code-head { display: flex; flex-wrap: wrap; gap: 10px;
+    align-items: center; margin-bottom: 12px; }
+  .code-head > * { min-width: 0; }
+  .code-head select { flex: 1 1 220px; width: auto; }
+  .code-head input { flex: 0 1 180px; width: auto; }
+  .code-head button { flex: 0 0 auto; }
+  .code-layout { display: grid; gap: 14px; align-items: start;
+    grid-template-columns: minmax(0, 1fr) 330px; }
+  .code-main { min-width: 0; display: flex; flex-direction: column; }
+  #code-transcript { overflow-y: auto; overflow-x: hidden;
+    min-height: 300px; max-height: calc(100dvh - 330px);
+    display: flex; flex-direction: column; gap: 10px; padding: 4px 2px; }
+  .code-event { border: 1px solid var(--line); border-radius: var(--radius-sm);
+    background: var(--surface); padding: 10px 12px; overflow-wrap: anywhere; }
+  .code-event.user { background: var(--elevated); align-self: flex-end;
+    max-width: 92%; }
+  .code-event.error { border-color: var(--bad); }
+  .code-event details summary { cursor: pointer; min-height: 36px;
+    display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+    font-size: 13.5px; }
+  .code-event pre, .code-side pre { max-height: 320px; overflow: auto; }
+  .code-side { display: flex; flex-direction: column; gap: 14px;
+    min-width: 0; }
+  .code-side .card { margin-bottom: 0; }
+  .code-composer-zone { position: sticky; bottom: 0; z-index: 4;
+    background: var(--bg);
+    padding: 10px 0 calc(10px + env(safe-area-inset-bottom)); }
+  .code-composer { display: flex; gap: 8px; align-items: flex-end;
+    background: var(--surface); border: 1px solid var(--line-strong);
+    border-radius: 18px; padding: 8px 8px 8px 14px;
+    box-shadow: var(--shadow); }
+  #code-input { flex: 1; min-width: 0; border: none; background: transparent;
+    resize: none; padding: 8px 0; font-size: 15.5px; max-height: 160px; }
+  #code-input:focus { box-shadow: none; }
+  .code-usage { font-size: 12.5px; color: var(--dim); }
+  @media (max-width: 860px) {
+    .code-layout { grid-template-columns: minmax(0, 1fr); }
+    #code-transcript { max-height: none; min-height: 240px;
+      overflow-y: visible; }
+    .code-head select, .code-head input { flex: 1 1 100%; width: 100%; }
+    #code-input { font-size: 16px; } /* prevent iOS zoom */
+  }
 </style>
 </head>
 <body>
@@ -1170,6 +1215,59 @@
       <div class="card"><h3>History &amp; benchmarks</h3><div id="dev-history"></div></div>
     </section>
 
+    <section id="tab-code" class="hidden page" aria-label="Code">
+      <h2>Code</h2><p class="lede">Prompt, plan, tool calls, diffs, tests,
+        and approvals in one transcript.</p>
+      <div class="code-head">
+        <label class="sr-only" for="code-workspace-select">Workspace</label>
+        <select id="code-workspace-select" aria-label="Workspace"></select>
+        <span id="code-git-pill" class="status-pill" role="status"></span>
+        <span id="code-model-pill" class="status-pill"></span>
+        <span id="code-usage" class="code-usage" role="status"></span>
+        <span class="meter" style="flex:0 1 120px;margin:0" aria-hidden="true"><span id="code-usage-fill" style="display:block;height:100%;width:0;background:var(--accent)"></span></span>
+        <button id="code-stop-btn" class="danger">Stop</button>
+      </div>
+      <div class="code-head">
+        <label class="sr-only" for="code-session-select">Session</label>
+        <select id="code-session-select" aria-label="Session"></select>
+        <button id="code-new-session-btn">New session</button>
+        <label class="sr-only" for="code-new-workspace-name">New workspace name</label>
+        <input id="code-new-workspace-name" placeholder="new workspace name"
+               aria-label="New workspace name" autocomplete="off">
+        <button id="code-new-workspace-btn">Create workspace</button>
+      </div>
+      <div class="code-layout">
+        <div class="code-main">
+          <div id="code-transcript" role="log" aria-live="polite"
+               aria-label="Code session transcript"></div>
+          <div class="code-composer-zone">
+            <div id="code-mention-box" class="mention-box hidden"
+                 role="listbox" aria-label="File mention suggestions"></div>
+            <div class="code-composer">
+              <label class="sr-only" for="code-input">Code task or command</label>
+              <textarea id="code-input" rows="2" enterkeyhint="send"
+                autocomplete="off"
+                placeholder="Describe a task, @mention files, or /plan /test /diff /status /commit /push /stop"
+                aria-describedby="code-composer-hint"></textarea>
+              <button class="primary" id="code-send-btn"
+                      aria-label="Send code task">Send</button>
+            </div>
+            <p class="muted" id="code-composer-hint">Enter to send ·
+              Shift+Enter new line · Non-trivial tasks plan first;
+              nothing runs until you approve the plan.</p>
+          </div>
+        </div>
+        <aside class="code-side" aria-label="Code session panels">
+          <div class="card"><h3>Files changed</h3>
+            <div id="code-changes"></div></div>
+          <div class="card"><h3>Tests</h3>
+            <div id="code-tests"></div></div>
+          <div class="card"><h3>Approvals</h3>
+            <div id="code-approvals"></div></div>
+        </aside>
+      </div>
+    </section>
+
     <section id="tab-settings" class="hidden page" aria-label="Settings">
       <h2>Settings</h2><p class="lede">Chat preferences, tools, and safety controls.</p>
       <div class="card">
@@ -1184,6 +1282,7 @@
           <button data-tab="reminders"><span class="settings-row-title">Reminders</span><span class="settings-row-desc">Things NOVA should bring up later</span></button>
           <button data-tab="files"><span class="settings-row-title">Files</span><span class="settings-row-desc">Notes and uploaded files</span></button>
           <button data-tab="dev"><span class="settings-row-title">Developer</span><span class="settings-row-desc">Workspaces, jobs, and checks</span></button>
+          <button data-tab="code"><span class="settings-row-title">Code</span><span class="settings-row-desc">Plan, diffs, tests, and approvals</span></button>
           <button data-tab="tools"><span class="settings-row-title">Extensions</span><span class="settings-row-desc">Skills and connected tools</span></button>
           <button data-tab="ops"><span class="settings-row-title">Approvals</span><span class="settings-row-desc">Actions waiting for your confirmation</span></button>
           <button data-tab="activity"><span class="settings-row-title">Activity</span><span class="settings-row-desc">Recent actions and events</span></button>
@@ -1211,6 +1310,40 @@
           <button class="primary" id="autonomy-apply-btn">Apply</button>
         </div>
         <p class="muted">Levels 3 and 4 use the same tool gates. Sensitive tools always need approval. Level 4 does not grant extra permissions.</p>
+      </div>
+      <div class="card" id="api-key-card">
+        <h3>Model API key</h3>
+        <p class="muted" id="api-key-status" role="status" aria-live="polite">Loading…</p>
+        <p><label for="api-key-provider">Provider</label>
+          <select id="api-key-provider" style="width:100%"></select></p>
+        <p><label for="api-key-base-url">Base URL</label>
+          <input id="api-key-base-url" type="url" inputmode="url"
+            autocomplete="off" autocapitalize="off" spellcheck="false"
+            placeholder="https://api.tokenlab.amd.com/v1" style="width:100%"></p>
+        <p><label for="api-key-model">Model</label>
+          <input id="api-key-model" autocomplete="off" autocapitalize="off"
+            spellcheck="false" placeholder="DeepSeek-V4.1-Flash"
+            style="width:100%"></p>
+        <p><label><input type="checkbox" id="api-key-vision">
+          This model supports vision (photos are sent to the provider
+          only when this is checked)</label></p>
+        <p><label for="api-key-key">API key (write-only, never shown again)</label>
+          <input id="api-key-key" type="password" autocomplete="new-password"
+            autocapitalize="off" spellcheck="false"
+            placeholder="leave blank to keep the saved key"
+            style="width:100%"></p>
+        <p class="row" style="flex-wrap:wrap">
+          <button class="primary" id="api-key-save-btn">Save</button>
+          <button id="api-key-test-btn">Test connection</button>
+          <button class="danger" id="api-key-clear-btn">Clear saved key</button>
+        </p>
+        <p class="muted" id="api-key-result" role="status" aria-live="polite"></p>
+        <p class="muted">The key is stored only in config/secrets.json
+          (mode 600) and is never displayed or returned. A
+          NOVA_API_KEY environment variable, if set, takes precedence
+          over the saved key. Saving sets the primary and structured
+          model; fallback/reasoning models stay as configured.
+          Plain http is allowed only for the localhost provider.</p>
       </div>
       <div class="card">
         <h3>Custom instructions</h3>
@@ -1919,6 +2052,9 @@ async function sendChat() {
       incognitoHistory.push({ role: "user", content: text },
                             { role: "assistant", content: out.reply || acc });
     }
+    if (out.attachments) out.attachments.forEach((a) => {
+      if (a.warning) toast(a.name + ": " + a.warning);
+    });
     if (out.artifacts) out.artifacts.forEach(renderArtifactCard);
     if (out.goal_proposal) {
       toast("Goal proposal created — approve in Goals");
@@ -2758,6 +2894,114 @@ async function setAutonomy() {
     loadHealth();
   } catch (e) { reportError(e); }
 }
+/* ---- API-key settings (write-only key; step-up via sensitiveApi) ---- */
+let apiKeyPresets = [];
+function apiKeyBody() {
+  return { provider: $("api-key-provider").value,
+    base_url: $("api-key-base-url").value.trim(),
+    model: $("api-key-model").value.trim(),
+    vision: !!$("api-key-vision").checked,
+    api_key: $("api-key-key").value.trim() };
+}
+function apiKeyBinding(body) {
+  /* Step-up binds exact non-secret params + key presence, never the
+     key itself (matches nova.api_key_settings.binding_params). */
+  return { provider: body.provider, base_url: body.base_url,
+    model: body.model, api_key_set: !!body.api_key,
+    vision: !!body.vision };
+}
+function renderApiKeyStatus(d) {
+  if (!d) return;
+  apiKeyPresets = d.providers || [];
+  const select = $("api-key-provider");
+  clear(select);
+  let known = false;
+  apiKeyPresets.forEach((preset) => {
+    const opt = document.createElement("option");
+    opt.value = preset.id; opt.textContent = preset.label;
+    if (preset.id === d.provider) known = true;
+    select.appendChild(opt);
+  });
+  if (!known && d.provider) {
+    const opt = document.createElement("option");
+    opt.value = d.provider; opt.textContent = d.provider;
+    select.appendChild(opt);
+  }
+  select.value = d.provider;
+  $("api-key-base-url").value = d.base_url || "";
+  $("api-key-model").value = d.model || "";
+  $("api-key-key").value = "";
+  $("api-key-vision").checked = !!d.vision_supported;
+  let text = d.configured
+    ? "Configured: " + d.provider + " · " + d.model
+    : "No API key configured yet (" + d.provider + " · " + d.model + ")";
+  if (d.env_key_overrides) {
+    text += " — using the NOVA_API_KEY environment variable, which " +
+      "takes precedence over any saved key.";
+  } else if (d.stored_key_configured) {
+    text += " — saved key in config/secrets.json.";
+  }
+  $("api-key-status").textContent = text;
+}
+async function loadApiKeySettings() {
+  try { renderApiKeyStatus(await api("/api/settings/api-key")); }
+  catch (e) { $("api-key-status").textContent = "Could not load API-key settings."; }
+}
+async function saveApiKeySettings() {
+  const body = apiKeyBody();
+  try {
+    const d = await sensitiveApi("/api/settings/api-key", "PUT", body,
+      apiKeyBinding(body));
+    $("api-key-key").value = "";
+    renderApiKeyStatus(d);
+    $("api-key-result").textContent = "Saved.";
+    toast("API-key settings saved");
+    loadHealth();
+  } catch (e) { $("api-key-key").value = ""; reportError(e); }
+}
+async function testApiKeySettings() {
+  const body = apiKeyBody();
+  $("api-key-result").textContent = "Testing…";
+  try {
+    const d = await sensitiveApi("/api/settings/api-key/test", "POST",
+      body, apiKeyBinding(body));
+    $("api-key-key").value = "";
+    $("api-key-result").textContent = d.ok
+      ? "Connection ok (" + d.provider + " · " + d.model + ", " +
+        d.latency_ms + " ms)."
+      : "Test failed: " + d.detail;
+  } catch (e) {
+    $("api-key-key").value = "";
+    $("api-key-result").textContent = "";
+    reportError(e);
+  }
+}
+async function clearApiKeySettings() {
+  if (!inlineConfirm($("api-key-clear-btn"), "Click again to clear")) return;
+  try {
+    const d = await sensitiveApi("/api/settings/api-key/clear", "POST", {});
+    renderApiKeyStatus(d);
+    $("api-key-result").textContent = d.env_key_overrides
+      ? "Saved key cleared. NOVA_API_KEY is still set in the " +
+        "environment and remains in effect."
+      : "Saved key cleared.";
+    loadHealth();
+  } catch (e) { reportError(e); }
+}
+function wireApiKeySettings() {
+  const select = $("api-key-provider");
+  if (!select) return;
+  select.addEventListener("change", () => {
+    const preset = apiKeyPresets.find((x) => x.id === select.value);
+    if (!preset) return;
+    if (preset.base_url) $("api-key-base-url").value = preset.base_url;
+    if (preset.model) $("api-key-model").value = preset.model;
+  });
+  $("api-key-save-btn").addEventListener("click", saveApiKeySettings);
+  $("api-key-test-btn").addEventListener("click", testApiKeySettings);
+  $("api-key-clear-btn").addEventListener("click", clearApiKeySettings);
+}
+wireApiKeySettings();
 async function loadPersonality() {
   const p = await api("/api/personality");
   const root = $("traits");
@@ -3193,7 +3437,393 @@ async function loadDevProposals() {
   } catch (e) { /* proposals are optional */ }
 }
 
+/* ---- Code section (textContent only, like everything else) ---- */
+let codeSessionId = null;
+let codePoll = null;
+let codeBusy = false;
+
+async function loadCode() {
+  try {
+    const [wsData, sessData] = await Promise.all([
+      api("/api/code/workspaces"), api("/api/code/sessions")]);
+    const wsSelect = $("code-workspace-select");
+    const currentWs = wsSelect.value;
+    clear(wsSelect);
+    (wsData.workspaces || []).forEach((ws) => {
+      const opt = el("option", "", (ws.name || ws.root) + " — " + ws.root +
+        (ws.branch ? " (" + ws.branch + (ws.dirty ? ", dirty" : "") + ")" : ""));
+      opt.value = ws.root;
+      wsSelect.appendChild(opt);
+    });
+    if (currentWs) wsSelect.value = currentWs;
+    const sessSelect = $("code-session-select");
+    clear(sessSelect);
+    (sessData.sessions || []).forEach((s) => {
+      const opt = el("option", "", (s.workspace_name || "session") + " · " +
+        s.status + " · " + (s.updated_at || ""));
+      opt.value = s.id;
+      sessSelect.appendChild(opt);
+    });
+    if (codeSessionId) sessSelect.value = codeSessionId;
+    const target = codeSessionId ||
+      ((sessData.sessions || [])[0] || {}).id;
+    if (target) {
+      renderCodeSession(await api("/api/code/sessions/" +
+        encodeURIComponent(target)));
+    } else {
+      renderCodeEmpty(wsData.workspaces || []);
+    }
+  } catch (e) { reportError(e); }
+}
+
+function renderCodeEmpty(workspaces) {
+  codeSessionId = null;
+  const root = $("code-transcript"); clear(root);
+  const d = el("div", "code-event", workspaces.length
+    ? "Pick a workspace and start a new session, then describe a task. " +
+      "Non-trivial tasks plan first; nothing runs until you approve."
+    : "No allowlisted workspace yet. Create one above, or register a " +
+      "project workspace, then start a session.");
+  root.appendChild(d);
+  emptyNote($("code-changes"), "No file changes yet.");
+  emptyNote($("code-tests"), "No test run yet. Use /test.");
+  emptyNote($("code-approvals"), "Nothing awaiting approval.");
+  $("code-git-pill").textContent = "";
+  $("code-usage").textContent = "";
+}
+
+function codeDetails(summaryText, bodyText) {
+  const details = el("details", "");
+  details.append(el("summary", "", summaryText),
+                 el("pre", "", bodyText || ""));
+  return details;
+}
+
+async function decideCodePlan(approved) {
+  try {
+    renderCodeSession(await sensitiveApi(
+      "/api/code/sessions/" + encodeURIComponent(codeSessionId) +
+      "/plan/decide", "POST", { approved: approved }));
+    loadCodeSessionsOnly();
+  } catch (e) { reportError(e); loadCode(); }
+}
+
+async function loadCodeSessionsOnly() {
+  try {
+    const data = await api("/api/code/sessions");
+    const sessSelect = $("code-session-select");
+    clear(sessSelect);
+    (data.sessions || []).forEach((s) => {
+      const opt = el("option", "", (s.workspace_name || "session") +
+        " · " + s.status + " · " + (s.updated_at || ""));
+      opt.value = s.id;
+      sessSelect.appendChild(opt);
+    });
+    if (codeSessionId) sessSelect.value = codeSessionId;
+  } catch (e) { /* session list is additive */ }
+}
+
+function renderCodeEvent(ev, session) {
+  const p = ev.payload || {};
+  const d = el("div", "code-event " + ev.kind);
+  if (ev.kind === "tool") {
+    const label = (p.name || "tool") + (p.target ? " · " + p.target : "") +
+      (p.duration_s !== null && p.duration_s !== undefined
+        ? " · " + p.duration_s + "s" : "") +
+      (p.exit_code !== null && p.exit_code !== undefined
+        ? " · exit " + p.exit_code : "");
+    d.appendChild(codeDetails(label, p.detail || ""));
+    return d;
+  }
+  if (ev.kind === "plan") {
+    d.appendChild(el("b", "", "Plan — awaiting review"));
+    const list = el("ol", "");
+    (p.steps || []).forEach((step) => list.appendChild(el("li", "", step)));
+    d.append(list, el("div", "muted", p.text || ""));
+    if (session.pending_plan &&
+        session.pending_plan.goal_id === p.goal_id) {
+      d.append(button("Approve plan", () => decideCodePlan(true), "primary"),
+               button("Reject plan", () => decideCodePlan(false), "danger"));
+    }
+    return d;
+  }
+  if (ev.kind === "diff") {
+    d.appendChild(el("b", "", "Diff"));
+    if (p.text) d.appendChild(codeDetails("Unified diff", p.text));
+    (p.changes || []).forEach((change) => {
+      d.appendChild(codeDetails(
+        change.path + " (" + change.change_kind + ", " +
+        change.status + ")", change.diff || ""));
+    });
+    return d;
+  }
+  if (ev.kind === "tests") {
+    const panel = p.panel || {};
+    d.appendChild(el("b", "", "Tests — " + (panel.passed || 0) +
+      " passed, " + (panel.failed || 0) + " failed, exit " +
+      panel.exit_code));
+    d.appendChild(codeDetails("Real test output",
+                              panel.output_tail || ""));
+    return d;
+  }
+  if (ev.kind === "approval") {
+    d.append(el("b", "", "Approval needed"),
+             el("div", "", p.text || ""));
+    if (p.params) {
+      d.appendChild(codeDetails("Exact parameters",
+        JSON.stringify(p.params, null, 2)));
+    }
+    return d;
+  }
+  d.appendChild(el("div", "", p.text || JSON.stringify(p)));
+  return d;
+}
+
+function renderCodeChanges(changes) {
+  const root = $("code-changes"); clear(root);
+  if (!changes.length) {
+    emptyNote(root, "No file changes yet."); return;
+  }
+  changes.slice().reverse().forEach((change) => {
+    const d = item();
+    d.append(el("b", "", change.path),
+      tag(change.change_kind),
+      tag(change.status, change.status === "approved" ? "ok" :
+          change.status === "pending" ? "warn" : "bad"));
+    d.appendChild(codeDetails("Diff" +
+      (change.diff_truncated ? " (truncated)" : ""), change.diff || ""));
+    if (change.status === "pending") {
+      const decide = (label, approved, cls) => button(label, async () => {
+        try {
+          renderCodeSession(await sensitiveApi(
+            "/api/code/sessions/" + encodeURIComponent(codeSessionId) +
+            "/diffs/" + encodeURIComponent(change.id) + "/decide",
+            "POST", { approved: approved }));
+        } catch (e) { reportError(e); loadCode(); }
+      }, cls);
+      d.append(decide("Approve", true, "primary"),
+               decide("Reject (revert)", false, "danger"));
+    }
+    root.appendChild(d);
+  });
+}
+
+function renderCodeTests(panel) {
+  const root = $("code-tests"); clear(root);
+  if (!panel) { emptyNote(root, "No test run yet. Use /test."); return; }
+  kv(root, "Exit code", panel.exit_code);
+  kv(root, "Passed / failed / errors / skipped",
+     [panel.passed || 0, panel.failed || 0, panel.errors || 0,
+      panel.skipped || 0].join(" / "));
+  if (panel.path) kv(root, "Path", panel.path);
+  root.appendChild(codeDetails("Real output tail",
+                               panel.output_tail || ""));
+}
+
+function renderCodeApprovals(session) {
+  const root = $("code-approvals"); clear(root);
+  let shown = 0;
+  if (session.pending_plan) {
+    const d = item();
+    d.append(el("b", "", "Plan awaiting review"),
+             el("div", "muted", session.pending_plan.task || ""));
+    const list = el("ol", "");
+    (session.pending_plan.steps || []).forEach((step) =>
+      list.appendChild(el("li", "", step)));
+    d.append(list,
+      button("Approve plan", () => decideCodePlan(true), "primary"),
+      button("Reject plan", () => decideCodePlan(false), "danger"));
+    root.appendChild(d); shown += 1;
+  }
+  (session.approvals || []).forEach((approval) => {
+    if (approval.status !== "pending") return;
+    const d = item();
+    d.append(el("b", "", approval.kind || "approval"),
+      tag(approval.risk_class || approval.status, "warn"));
+    if (approval.approval_summary) {
+      d.appendChild(el("div", "muted", approval.approval_summary));
+    }
+    d.appendChild(approvalTextBlock({
+      params_text: approval.params_text ||
+        JSON.stringify(approval.params || {}, null, 2),
+      params_text_length: (approval.params_text || "").length,
+      params_text_truncated: !!approval.params_truncated,
+    }, "params_text", "Exact parameters"));
+    const decide = (label, approved, cls) => button(label, async () => {
+      try {
+        renderCodeSession(await sensitiveApi(
+          "/api/code/sessions/" + encodeURIComponent(codeSessionId) +
+          "/approvals/" + encodeURIComponent(approval.id) + "/decide",
+          "POST", { approved: approved }));
+      } catch (e) { reportError(e); loadCode(); }
+    }, cls);
+    d.append(decide("Approve", true, "primary"),
+             decide("Deny", false, "danger"));
+    root.appendChild(d); shown += 1;
+  });
+  if (!shown) emptyNote(root, "Nothing awaiting approval.");
+}
+
+function renderCodeSession(session) {
+  if (!session) return;
+  codeSessionId = session.id;
+  const wsSelect = $("code-workspace-select");
+  if (session.workspace_root) wsSelect.value = session.workspace_root;
+  const sessSelect = $("code-session-select");
+  if (sessSelect.querySelector("option[value='" + session.id + "']")) {
+    sessSelect.value = session.id;
+  }
+  const git = session.git || {};
+  $("code-git-pill").textContent = git.is_git
+    ? (git.branch || "detached") + (git.dirty ? " · dirty" : " · clean")
+    : "not a git repo";
+  $("code-model-pill").textContent = session.model || "";
+  const usage = session.usage || {};
+  $("code-usage").textContent = (usage.tokens || 0) + " tokens · $" +
+    Number(usage.cost_usd || 0).toFixed(6) + " · " +
+    (usage.model_calls || 0) + " model call(s) · " + session.status;
+  $("code-usage-fill").style.width =
+    Math.min(100, (usage.tokens || 0) / 600) + "%";
+  const root = $("code-transcript"); clear(root);
+  (session.events || []).forEach((ev) =>
+    root.appendChild(renderCodeEvent(ev, session)));
+  root.scrollTop = root.scrollHeight;
+  renderCodeChanges(session.changes || []);
+  renderCodeTests(session.tests || null);
+  renderCodeApprovals(session);
+  const running = session.status === "running" ||
+    session.status === "stop_requested";
+  $("code-stop-btn").disabled = !running && !session.pending_plan;
+  if (running) startCodePoll();
+  else if (codePoll && !codeBusy) {
+    clearInterval(codePoll); codePoll = null;
+  }
+}
+
+function startCodePoll() {
+  if (codePoll) return;
+  codePoll = setInterval(async () => {
+    if (document.hidden || $("tab-code").classList.contains("hidden")) {
+      return;
+    }
+    try {
+      renderCodeSession(await api("/api/code/sessions/" +
+        encodeURIComponent(codeSessionId)));
+    } catch (e) { /* transient; next poll retries */ }
+  }, 2000);
+}
+
+async function ensureCodeSession() {
+  if (codeSessionId) return codeSessionId;
+  const root = $("code-workspace-select").value;
+  if (!root) throw new Error("Create or pick a workspace first");
+  const session = await api("/api/code/sessions", "POST",
+                            { workspace_root: root });
+  renderCodeSession(session);
+  loadCodeSessionsOnly();
+  return session.id;
+}
+
+async function sendCode() {
+  const input = $("code-input");
+  const text = input.value.trim();
+  if (!text || codeBusy) return;
+  codeBusy = true;
+  $("code-send-btn").disabled = true;
+  try {
+    await ensureCodeSession();
+    $("code-stop-btn").disabled = false;
+    startCodePoll();
+    const command = text.split(/\s+/)[0].toLowerCase();
+    const sensitive = !command.startsWith("/") || command === "/test";
+    const path = "/api/code/sessions/" +
+      encodeURIComponent(codeSessionId) + "/message";
+    const session = sensitive
+      ? await sensitiveApi(path, "POST", { text: text })
+      : await api(path, "POST", { text: text });
+    input.value = "";
+    $("code-mention-box").classList.add("hidden");
+    renderCodeSession(session);
+    loadCodeSessionsOnly();
+  } catch (e) { reportError(e); loadCode(); }
+  finally {
+    codeBusy = false;
+    $("code-send-btn").disabled = false;
+  }
+}
+
+function wireCode() {
+  $("code-send-btn").addEventListener("click", sendCode);
+  $("code-input").addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+      e.preventDefault(); sendCode();
+    }
+  });
+  $("code-stop-btn").addEventListener("click", async () => {
+    if (!codeSessionId) return;
+    try {
+      renderCodeSession(await api("/api/code/sessions/" +
+        encodeURIComponent(codeSessionId) + "/stop", "POST", {}));
+    } catch (e) { reportError(e); }
+  });
+  $("code-new-session-btn").addEventListener("click", async () => {
+    const root = $("code-workspace-select").value;
+    if (!root) { toast("Create or pick a workspace first", true); return; }
+    try {
+      codeSessionId = null;
+      renderCodeSession(await api("/api/code/sessions", "POST",
+                                  { workspace_root: root }));
+      loadCodeSessionsOnly();
+      $("code-input").focus();
+    } catch (e) { reportError(e); }
+  });
+  $("code-new-workspace-btn").addEventListener("click", async () => {
+    const name = $("code-new-workspace-name").value.trim();
+    if (!name) { toast("Name the new workspace first", true); return; }
+    try {
+      const ws = await sensitiveApi("/api/code/workspaces", "POST",
+                                    { name: name });
+      $("code-new-workspace-name").value = "";
+      await loadCode();
+      $("code-workspace-select").value = ws.root;
+      toast("Workspace created: " + ws.name);
+    } catch (e) { reportError(e); }
+  });
+  $("code-session-select").addEventListener("change", async (e) => {
+    if (!e.target.value) return;
+    try {
+      renderCodeSession(await api("/api/code/sessions/" +
+        encodeURIComponent(e.target.value)));
+    } catch (err) { reportError(err); }
+  });
+  const mentionSearch = debounce(async () => {
+    const input = $("code-input");
+    const box = $("code-mention-box");
+    const match = input.value.match(/@([A-Za-z0-9_./-]*)$/);
+    if (!match || !codeSessionId) { box.classList.add("hidden"); return; }
+    try {
+      const data = await api("/api/code/sessions/" +
+        encodeURIComponent(codeSessionId) + "/files?q=" +
+        encodeURIComponent(match[1]));
+      clear(box);
+      (data.files || []).slice(0, 8).forEach((file) => {
+        const b = button("@" + file, () => {
+          input.value = input.value.replace(/@([A-Za-z0-9_./-]*)$/,
+                                            "@" + file + " ");
+          box.classList.add("hidden");
+          input.focus();
+        }, "ghost");
+        b.setAttribute("role", "option");
+        box.appendChild(b);
+      });
+      box.classList.toggle("hidden", !(data.files || []).length);
+    } catch (e) { box.classList.add("hidden"); }
+  }, 250);
+  $("code-input").addEventListener("input", mentionSearch);
+}
+
 /* ---- wiring ---- */
+wireCode();
 $("login-btn").addEventListener("click", login);
 $("login-token").addEventListener("keydown", (e) => { if (e.key === "Enter") login(); });
 $("logout-btn").addEventListener("click", logout);
@@ -3599,10 +4229,17 @@ function renderAttachRow() {
   const row = $("attach-row");
   clear(row);
   pendingAttachments.forEach((a, i) => {
+    const isImage = (a.mime || "").startsWith("image/") ||
+      /\.(png|jpe?g|gif|webp|bmp)$/i.test(a.name || "");
     const chip = el("span", "attach-chip",
       a.name + " (" + Math.round(a.size / 1024) + " KiB)" +
-      (a.remote_send ? " · text sent to remote model" :
+      (isImage ? " · image sent to remote model only if it is " +
+         "vision-capable, otherwise metadata only" :
+       a.remote_send ? " · text sent to remote model" :
        " · metadata only"));
+    if (isImage) chip.title = "Image bytes go to the remote model " +
+      "provider only when the configured model is in vision_models; " +
+      "otherwise only metadata is sent. No OCR is performed.";
     chip.appendChild(button("✕", () => {
       pendingAttachments.splice(i, 1); renderAttachRow();
     }, "ghost mini"));
@@ -3943,7 +4580,9 @@ const tabLoaders = {
   tools: loadTools,
   files: loadFiles,
   dev: loadDev,
+  code: loadCode,
   settings: () => { loadPersonality(); loadHealth(); loadObservability();
+    loadApiKeySettings();
     api("/api/custom-instructions").then((d) => {
       const t = $("custom-instructions");
       if (t && d) t.value = d.custom_instructions || "";
@@ -3974,6 +4613,7 @@ function switchTab(name) {
   } else if (name === "dash") loadOverview();
   else if (name === "files") loadFiles();
   else if (name === "tools") loadExtensions();
+  else if (name === "code") loadCode();
   if (name === "chat") scrollChat(false);
 }
 
