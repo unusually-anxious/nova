@@ -204,6 +204,48 @@ def _running_python_layout() -> dict:
     }
 
 
+def _derived_python_layout(interpreter: Path) -> dict:
+    prefix = _prefix_from_interpreter(interpreter)
+    if prefix is None:
+        return {}
+    libdir = prefix / "lib"
+    stdlib = ""
+    if libdir.is_dir():
+        for child in sorted(libdir.glob("python*")):
+            if child.is_dir():
+                stdlib = str(child)
+                break
+    return {
+        "prefix": str(prefix),
+        "base_prefix": str(prefix),
+        "exec_prefix": str(prefix),
+        "LIBDIR": str(libdir) if libdir.is_dir() else "",
+        "stdlib": stdlib,
+        "platstdlib": stdlib,
+    }
+
+
+def _layout_belongs_to_interpreter(layout: dict, interpreter: Path) -> bool:
+    """True when sysconfig paths describe this interpreter's install.
+
+    A copied binary may still report the original prefix (hostedtoolcache
+    on CI). Those paths must not replace the prefix of the program
+    actually being mapped.
+    """
+    try:
+        real = interpreter.resolve()
+    except OSError:
+        real = interpreter
+    for key in ("base_prefix", "prefix", "exec_prefix"):
+        value = layout.get(key) or ""
+        if not value:
+            continue
+        root = Path(value)
+        if _within(real, root) or _within(interpreter, root):
+            return True
+    return False
+
+
 def _layout_for_interpreter(interpreter: Path) -> dict:
     try:
         real = interpreter.resolve()
@@ -216,19 +258,9 @@ def _layout_for_interpreter(interpreter: Path) -> dict:
     if real == running or interpreter == Path(sys.executable):
         return _running_python_layout()
     layout = _query_python_layout(real if real.is_file() else interpreter)
-    if layout:
+    if layout and _layout_belongs_to_interpreter(layout, interpreter):
         return layout
-    prefix = _prefix_from_interpreter(interpreter)
-    if prefix is None:
-        return {}
-    libdir = prefix / "lib"
-    return {
-        "prefix": str(prefix),
-        "base_prefix": str(prefix),
-        "LIBDIR": str(libdir) if libdir.is_dir() else "",
-        "stdlib": "",
-        "platstdlib": "",
-    }
+    return _derived_python_layout(interpreter)
 
 
 def _dedupe_binds(binds):
@@ -321,10 +353,11 @@ def _python_runtime_binds(interpreter: Path, protected, extra_paths=()) -> tuple
                 prefixes.append(unresolved_parent.parent)
         except Exception:
             pass
-    for key in ("base_prefix", "prefix", "exec_prefix"):
-        value = layout.get(key) or ""
-        if value:
-            prefixes.append(Path(value))
+    if _layout_belongs_to_interpreter(layout, interpreter):
+        for key in ("base_prefix", "prefix", "exec_prefix"):
+            value = layout.get(key) or ""
+            if value:
+                prefixes.append(Path(value))
 
     seen_prefixes = []
     prefix_bound = False
