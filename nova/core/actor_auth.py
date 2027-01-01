@@ -45,6 +45,24 @@ from pathlib import Path
 ACTOR_KINDS = ("user", "user_delegated", "agent", "system")
 PRIVILEGED_KINDS = ("user", "user_delegated")
 DEFAULT_TTL_SECONDS = 3600
+_HEX_DIGITS = frozenset(b"0123456789abcdefABCDEF")
+
+
+def _hex_text_secret(data: bytes) -> bytes | None:
+    """Return hex/text secret bytes, stripping only a trailing newline.
+
+    New secret files store ``secrets.token_hex(...)`` plus a newline.
+    Raw binary secrets from older installs are left unchanged.
+    """
+    text = data
+    if text.endswith(b"\n"):
+        text = text[:-1]
+        if text.endswith(b"\r"):
+            text = text[:-1]
+    if len(text) >= 64 and len(text) % 2 == 0 and all(
+            b in _HEX_DIGITS for b in text):
+        return text
+    return None
 
 
 class ActorAuthError(PermissionError):
@@ -87,13 +105,18 @@ class ActorAuthority:
         """Load or create a 0600 secret file (Termux-safe, no /tmp)."""
         p = Path(path)
         if p.exists():
-            secret = p.read_bytes().strip()
+            data = p.read_bytes()
+            hex_secret = _hex_text_secret(data)
+            # Existing raw-byte installs must keep the exact file
+            # contents: strip() would drop leading/trailing whitespace
+            # bytes and invalidate tokens minted before reload.
+            secret = hex_secret if hex_secret is not None else data
             if len(secret) >= 32:
                 return cls(secret)
         p.parent.mkdir(parents=True, exist_ok=True)
-        secret = secrets.token_bytes(48)
+        secret = secrets.token_bytes(48).hex().encode("ascii")
         tmp = p.with_suffix(p.suffix + ".tmp")
-        tmp.write_bytes(secret)
+        tmp.write_bytes(secret + b"\n")
         try:
             tmp.chmod(0o600)
         except OSError:
