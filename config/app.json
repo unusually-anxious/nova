@@ -11,6 +11,7 @@
   "fallback_model": "GLM-5.3-Flash",
   "max_tokens": 1500,
   "primary_model": "DeepSeek-V4.1-Flash",
+  "provider": "amd-tokenlab",
   "quiet_hours": null,
   "reasoning_model": "GLM-5.3-Flash",
   "scoring_weights": {

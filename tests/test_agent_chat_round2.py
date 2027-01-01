@@ -173,7 +173,8 @@ class TestRound2:
         assert "Hello PDF" in parsed["text"]
         img = parse_attachment({
             "name": "x.png", "mime": "image/png",
-            "data_base64": base64.b64encode(b"\x89PNG....").decode()})
+            "data_base64": base64.b64encode(
+                b"\x89PNG\r\n\x1a\n....").decode()})
         assert img["kind"] == "image" and not img["remote_send"]
         assert "no OCR" in img["note"]
         with pytest.raises(ValueError):

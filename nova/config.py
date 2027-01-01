@@ -161,9 +161,34 @@ class ScoringWeights:
             raise ConfigError(f"scoring weights must sum to 1.0, got {total}")
 
 
+_PROVIDER_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+
+
+def validate_provider(value: Any) -> str:
+    """Provider id slug (amd-tokenlab, openai, localhost, custom, ...).
+
+    The provider only labels which OpenAI-compatible endpoint the
+    settings UI configured; routing still uses endpoint + model names.
+    """
+    provider = _require_nonempty_str("provider", value).strip()
+    if not _PROVIDER_RE.fullmatch(provider):
+        raise ConfigError(
+            "provider must be a slug of letters/digits/._- (max 64 chars)")
+    return provider
+
+
+def validate_endpoint(value: Any) -> str:
+    """Public wrapper for endpoint validation (settings UI reuse)."""
+    return _validate_endpoint(value)
+
+
 @dataclass
 class AgentConfig:
     endpoint: str = "https://api.tokenlab.amd.com/v1"
+    # Provider label for the configured endpoint (settings UI). The
+    # endpoint + model fields remain the routing truth; existing
+    # configs without a provider default to the TokenLab endpoint's.
+    provider: str = "amd-tokenlab"
     # DeepSeek is primary for chat/structured output: live verification
     # showed GLM-5.3-Flash reasoning overhead truncates/empties small
     # completions, while DeepSeek answered cleanly with 0 reasoning
@@ -199,8 +224,16 @@ class AgentConfig:
     # commands. Empty = exact-argv approval authorises that host;
     # non-empty = host must match (exact or *.domain) even approved.
     egress_allowlist: tuple = ()
+    # Photo vision allowlist: model names the operator has verified
+    # accept OpenAI-compatible image_url data-URI parts at the
+    # configured endpoint. Empty (default) = no model is assumed
+    # vision-capable, so uploaded image bytes are never sent remotely
+    # (metadata-only fallback with an honest note). Add e.g.
+    # "vision_models": ["<model>"] only after verifying the provider.
+    vision_models: tuple = ()
 
     def __post_init__(self) -> None:
+        self.provider = validate_provider(self.provider)
         self.endpoint = _validate_endpoint(self.endpoint)
         self.primary_model = _require_nonempty_str("primary_model", self.primary_model)
         self.fallback_model = _require_nonempty_str("fallback_model", self.fallback_model)
@@ -247,6 +280,17 @@ class AgentConfig:
                 raise ConfigError(f"egress_allowlist entry {h!r} is not a hostname")
             hosts.append(h.strip().lower())
         self.egress_allowlist = tuple(hosts)
+        if isinstance(self.vision_models, (str, bytes)) or not isinstance(
+                self.vision_models, (list, tuple)):
+            raise ConfigError("vision_models must be a list of model names")
+        vision = []
+        for m in self.vision_models:
+            if not isinstance(m, str) or not m.strip():
+                raise ConfigError(
+                    f"vision_models entry {m!r} is not a model name")
+            if m.strip() not in vision:
+                vision.append(m.strip())
+        self.vision_models = tuple(vision)
         if not isinstance(self.weights, ScoringWeights):
             raise ConfigError(f"weights must be ScoringWeights, got {self.weights!r}")
 
@@ -259,6 +303,7 @@ class AgentConfig:
 
     def to_dict(self) -> dict[str, Any]:
         return {
+            "provider": self.provider,
             "endpoint": self.endpoint,
             "primary_model": self.primary_model,
             "fallback_model": self.fallback_model,
@@ -266,6 +311,7 @@ class AgentConfig:
             "reasoning_model": self.reasoning_model,
             "autonomy_level": self.autonomy_level,
             "egress_allowlist": list(self.egress_allowlist),
+            "vision_models": list(self.vision_models),
             "daily_model_calls": self.daily_model_calls,
             "daily_model_requests": self.daily_model_requests,
             "daily_successful_model_calls": self.daily_successful_model_calls,
@@ -291,7 +337,7 @@ class AgentConfig:
             raise ConfigError("config must be a JSON object")
         kwargs: dict[str, Any] = {}
         simple = {
-            "endpoint", "primary_model", "fallback_model",
+            "provider", "endpoint", "primary_model", "fallback_model",
             "structured_model", "reasoning_model", "autonomy_level",
             "daily_model_calls", "daily_model_requests",
             "daily_successful_model_calls", "daily_token_budget",
@@ -304,17 +350,19 @@ class AgentConfig:
         # leaves the operator believing a setting took effect when the
         # default is actually in force. Forward compatibility is via an
         # explicit code change adding the key here, not silent acceptance.
-        unknown = sorted(set(raw) - simple - {"quiet_hours", "scoring_weights", "egress_allowlist"})
+        unknown = sorted(set(raw) - simple - {"quiet_hours", "scoring_weights", "egress_allowlist", "vision_models"})
         if unknown:
             raise ConfigError(
                 f"unknown config key(s): {', '.join(unknown)}; "
-                f"known keys are: {', '.join(sorted(simple | {'quiet_hours', 'scoring_weights'}))}"
+                f"known keys are: {', '.join(sorted(simple | {'quiet_hours', 'scoring_weights', 'egress_allowlist', 'vision_models'}))}"
             )
         for key in simple:
             if key in raw:
                 kwargs[key] = raw[key]
         if "egress_allowlist" in raw:
             kwargs["egress_allowlist"] = raw["egress_allowlist"]
+        if "vision_models" in raw:
+            kwargs["vision_models"] = raw["vision_models"]
         if "quiet_hours" in raw:
             # Pass through (including None); __post_init__ validates/normalizes.
             kwargs["quiet_hours"] = raw["quiet_hours"]

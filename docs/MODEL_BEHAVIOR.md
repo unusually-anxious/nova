@@ -28,6 +28,20 @@ absent. To adopt the new routing on an existing install, set
 `primary_model` and `structured_model` to `DeepSeek-V4.1-Flash` and
 `fallback_model`/`reasoning_model` to `GLM-5.3-Flash`.
 
+## Photo vision (`vision_models`)
+
+Uploaded images are sent to the provider as OpenAI-compatible
+`image_url` data-URI content parts **only** for models named in the
+config `vision_models` allowlist, e.g. `"vision_models": ["<model>"]`
+in `config/app.json`. The default is empty: neither DeepSeek-V4.1-Flash
+nor GLM-5.3-Flash is assumed vision-capable on TokenLab until verified
+live and allowlisted by the operator. With no allowlisted model, image
+attachments are metadata-only and the reply metadata says so honestly.
+Fallback candidates that are not allowlisted never receive image bytes
+(the parts are replaced with a text note). Only inline
+png/jpeg/gif/webp data URIs (magic-byte validated, ≤2 MiB) are sent;
+remote image URLs are refused. Image bytes are not persisted or logged.
+
 ## Behavior prompt
 
 The system prompt now carries explicit behavior rules: concise by

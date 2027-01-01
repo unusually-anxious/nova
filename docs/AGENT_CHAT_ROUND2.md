@@ -29,8 +29,13 @@ the clock-boundary CI failure). The pasted analysis predated those merges.
   curiosity questions, completed goals, daily briefing; ack/dismiss.
 - Attachments: drag/drop/paste/picker, ≤5 files, ≤2 MiB each, parsed
   locally (text/code/log, best-effort PDF text extraction), marked
-  "text sent to remote model" vs metadata-only; images are metadata
-  only — no OCR/vision on the current provider path (honest label).
+  "text sent to remote model" vs metadata-only. Images (png/jpeg/
+  gif/webp, magic-byte validated, ≤2 MiB) are sent as OpenAI-compatible
+  `image_url` data URIs only when the chosen model is allowlisted in
+  config `vision_models` (empty by default — no model is assumed
+  vision-capable); otherwise metadata-only with an honest note, and
+  image bytes are withheld from non-vision fallbacks. Image bytes are
+  never persisted (metadata only in message meta); no OCR is performed.
   Attachment/mention/tool/MCP/file content is framed as untrusted data.
 - Slash commands (deterministic, local, offline-safe): `/help /status
   /stop /remember /note /goal /memories /reminders`; `@note: @tool:

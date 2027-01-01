@@ -21,6 +21,94 @@ TEXT_EXTS = {".txt", ".md", ".py", ".js", ".ts", ".tsx", ".jsx", ".json",
              ".sh", ".html", ".css", ".rs", ".go", ".java", ".c", ".cpp",
              ".h", ".sql", ".xml"}
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"}
+# Image types that may be sent to a vision-capable model. Determined by
+# magic bytes, never by the claimed name/mime alone.
+VISION_IMAGE_MIMES = {"image/png", "image/jpeg", "image/gif", "image/webp"}
+_EXT_IMAGE_MIME = {".png": "image/png", ".jpg": "image/jpeg",
+                   ".jpeg": "image/jpeg", ".gif": "image/gif",
+                   ".webp": "image/webp", ".bmp": "image/bmp"}
+
+
+def sniff_image_mime(data: bytes) -> str | None:
+    """Image mime from magic bytes (png/jpeg/gif/webp/bmp), else None."""
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    if data.startswith(b"BM"):
+        return "image/bmp"
+    return None
+
+
+def model_supports_vision(config, model) -> bool:
+    """True only when *model* is explicitly allowlisted in config.
+
+    ``vision_models`` in config is the operator's assertion that the
+    provider/model accepts OpenAI-compatible ``image_url`` parts. No
+    model is assumed vision-capable by name (the default TokenLab
+    DeepSeek/GLM models are NOT allowlisted until Kai verifies and
+    adds them), so image bytes are never sent on a guess.
+    """
+    if not model:
+        return False
+    allowed = getattr(config, "vision_models", ()) or ()
+    return str(model) in {str(m) for m in allowed}
+
+
+def messages_for_model(messages, *, vision_capable: bool, model: str):
+    """Copy of *messages* safe to send to *model*.
+
+    Image parts pass through only for a vision-capable model; for any
+    other model they are replaced by an honest text note (bytes never
+    sent). Remote image URLs are refused outright: only inline
+    ``data:image/<png|jpeg|gif|webp>;base64,...`` URIs are allowed, so
+    a crafted message cannot make the provider fetch a URL or smuggle
+    another content type. Raises ValueError on a disallowed image part.
+    """
+    out = []
+    for m in messages:
+        content = m.get("content") if isinstance(m, dict) else None
+        if not isinstance(content, list):
+            out.append(dict(m) if isinstance(m, dict) else m)
+            continue
+        parts, kept_image = [], False
+        for part in content:
+            if isinstance(part, dict) and part.get("type") == "image_url":
+                url = str((part.get("image_url") or {}).get("url") or "")
+                mime = url[5:].split(";", 1)[0] if url.startswith("data:") else ""
+                if mime not in VISION_IMAGE_MIMES or ";base64," not in url:
+                    raise ValueError(
+                        "image_url parts must be inline data URIs of type "
+                        "png/jpeg/gif/webp; remote URLs are not sent")
+                if vision_capable:
+                    parts.append({"type": "image_url",
+                                  "image_url": {"url": url}})
+                    kept_image = True
+                else:
+                    parts.append({"type": "text", "text": (
+                        f"[image omitted: model {model} is not configured "
+                        "as vision-capable (vision_models), so the image "
+                        "bytes were not sent; metadata only]")})
+            elif isinstance(part, dict) and part.get("type") == "text":
+                parts.append({"type": "text",
+                              "text": str(part.get("text") or "")})
+            else:
+                parts.append(part)
+        msg = dict(m)
+        if kept_image:
+            msg["content"] = parts
+        else:
+            # Flatten to a plain string: text-only models/providers are
+            # not assumed to accept content-part lists.
+            msg["content"] = "\n".join(
+                str(p.get("text") or "") for p in parts
+                if isinstance(p, dict) and p.get("type") == "text")
+        out.append(msg)
+    return out
 
 
 def redact_value(value, depth=0):
@@ -135,7 +223,13 @@ def parse_attachment(item: dict) -> dict:
     data_b64 = item.get("data_base64")
     size = item.get("size")
     parsed, kind, note = "", "binary", ""
+    image_data_uri = None
+    vision_mime = None
     if isinstance(text, str) and text:
+        if ext in IMAGE_EXTS or mime.startswith("image/"):
+            raise ValueError(
+                f"{name}: claimed image but text content provided; "
+                "attachment refused")
         raw = text.encode("utf-8", "replace")
         if len(raw) > MAX_ATTACHMENT_BYTES:
             raise ValueError(f"{name}: attachment exceeds 2 MiB cap")
@@ -151,16 +245,50 @@ def parse_attachment(item: dict) -> dict:
         if len(data) > MAX_ATTACHMENT_BYTES:
             raise ValueError(f"{name}: attachment exceeds 2 MiB cap")
         size = len(data)
-        if ext == ".pdf" or mime == "application/pdf":
+        if (ext == ".pdf" or mime == "application/pdf") \
+                and sniff_image_mime(data) is not None:
+            raise ValueError(
+                f"{name}: claimed PDF but content is an image "
+                f"({sniff_image_mime(data)}); attachment refused")
+        elif ext == ".pdf" or mime == "application/pdf":
             parsed, kind = _pdf_text(data), "pdf"
             note = ("text extracted locally (best-effort); scanned/"
                     "image PDFs may yield no text" if not parsed
                     else "text extracted locally")
-        elif ext in IMAGE_EXTS or mime.startswith("image/"):
+        elif ext in IMAGE_EXTS or mime.startswith("image/") \
+                or sniff_image_mime(data) is not None:
             kind = "image"
-            note = ("image received; current provider path does not "
-                    "send image bytes to the model (no OCR/vision) — "
-                    "metadata only, describe it or paste text instead")
+            sniffed = sniff_image_mime(data)
+            claimed = mime.split(";", 1)[0].strip().lower()
+            ext_mime = _EXT_IMAGE_MIME.get(ext)
+            if sniffed is None:
+                raise ValueError(
+                    f"{name}: claimed image but content is not a "
+                    "png/jpeg/gif/webp/bmp image (magic-byte check "
+                    "failed); attachment refused")
+            if claimed.startswith("image/") and claimed != sniffed:
+                raise ValueError(
+                    f"{name}: claimed mime {claimed} does not match "
+                    f"content ({sniffed}); attachment refused")
+            if ext_mime and ext_mime != sniffed:
+                raise ValueError(
+                    f"{name}: extension implies {ext_mime} but content "
+                    f"is {sniffed}; attachment refused")
+            if sniffed in VISION_IMAGE_MIMES:
+                vision_mime = sniffed
+                # Internal only: stripped before persistence/logging;
+                # conversation decides remote-send by vision allowlist.
+                image_data_uri = (
+                    f"data:{sniffed};base64,"
+                    + base64.b64encode(data).decode("ascii"))
+                note = (f"image validated ({sniffed}); bytes are sent "
+                        "to the remote model only if the configured "
+                        "model is vision-capable (vision_models), "
+                        "otherwise metadata only; no OCR is performed")
+            else:
+                note = (f"image received ({sniffed}); this format is "
+                        "not sent to the model (png/jpeg/gif/webp "
+                        "only) — metadata only, no OCR")
         elif ext in TEXT_EXTS or mime.startswith("text/"):
             parsed = data.decode("utf-8", "replace")[:MAX_ATTACHMENT_TEXT]
             kind = "text"
@@ -168,12 +296,17 @@ def parse_attachment(item: dict) -> dict:
             note = "binary file: metadata only, content not parsed"
     else:
         raise ValueError(f"{name}: no content provided")
-    return {"name": name, "mime": mime, "size": int(size or 0),
+    return {"name": name, "mime": vision_mime or mime,
+            "size": int(size or 0),
             "kind": kind, "text": parsed, "note": note,
             "remote_send": bool(parsed),
+            "vision_mime": vision_mime,
+            "_image_data_uri": image_data_uri,
             "warning": ("parsed text will be sent to the remote model "
                         "provider with your message" if parsed else
-                        "nothing from this file is sent to the model")}
+                        "nothing from this file is sent to the model "
+                        "unless the configured model is vision-capable "
+                        "(image bytes then go to the remote provider)")}
 
 
 def parse_attachments(items) -> list[dict]:

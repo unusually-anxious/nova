@@ -23,7 +23,8 @@ from nova.core.memory import MemoryStore
 from nova.core.model_manager import ModelError, ModelManager, MissingCredential
 from nova.core.personality import Personality
 from nova.core.retrieval import Retriever
-from nova.core.chat_extras import (SLASH_HELP, TurnGuard, parse_attachments,
+from nova.core.chat_extras import (SLASH_HELP, TurnGuard,
+                                   model_supports_vision, parse_attachments,
                                    parse_slash, redact_value, untrusted_block)
 from nova.db import Database
 
@@ -602,6 +603,9 @@ class ConversationEngine:
             cid = self._ensure_conversation(cid)
         started = time.monotonic()
         parsed_attachments = parse_attachments(attachments)
+        chosen_model = self.resolve_chat_model(model, thinking)
+        image_uris = self._apply_vision_decision(
+            parsed_attachments, chosen_model)
         slash = parse_slash(text) if not attachments else None
         if slash and not is_crisis(text):
             cmd, arg = slash
@@ -755,7 +759,8 @@ class ConversationEngine:
                 if isinstance(row, dict) and row.get("role") in ("user", "assistant"):
                     messages.append({"role": row["role"],
                                      "content": str(row.get("content") or "")[:20000]})
-            messages.append({"role": "user", "content": model_text})
+            messages.append({"role": "user", "content":
+                             self._user_content(model_text, image_uris)})
         else:
             history = self.db.query(
                 "SELECT role, content, meta FROM messages"
@@ -797,7 +802,7 @@ class ConversationEngine:
             for i, row in enumerate(rows):  # chronological (C3)
                 content = row["content"]
                 if i == len(rows) - 1 and row["role"] == "user":
-                    content = model_text
+                    content = self._user_content(model_text, image_uris)
                 messages.append({"role": row["role"], "content": content})
 
         artifacts: list[dict] = []
@@ -805,7 +810,7 @@ class ConversationEngine:
         try:
             result = await self._chat_with_tools(
                 messages, tool_defs, artifacts, tool_events,
-                model=self.resolve_chat_model(model, thinking))
+                model=chosen_model)
         except ModelError as exc:
             self._check_emergency()
             # Missing credential / budget / provider failure: graceful reply,
@@ -885,12 +890,11 @@ class ConversationEngine:
             "confidence": m.get("confidence")} for m in retrieved]
         approvals = [{"op_id": e["approval_required"], "tool": e["tool"]}
                      for e in tool_events if e.get("approval_required")]
+        self._finalize_vision_meta(parsed_attachments,
+                                   result.get("model"))
         meta = {"telemetry": telemetry, "memories": memory_pills,
                 "tool_events": tool_events, "approvals": approvals,
-                "attachments": [{k: a[k] for k in
-                                 ("name", "kind", "size", "note",
-                                  "remote_send", "warning")}
-                                for a in parsed_attachments]}
+                "attachments": self._attachment_meta(parsed_attachments)}
         reply_id = None if incognito else self._add_message(
             cid, "assistant", reply, emotion, meta)
         _state["persisted"] = True
@@ -933,6 +937,84 @@ class ConversationEngine:
         "run_command", "run_tests",
     )
     MAX_TOOL_ROUNDS = 6
+
+    def _apply_vision_decision(self, parsed_attachments, chosen_model):
+        """Decide remote-send for validated images; return data URIs.
+
+        Bytes leave this process only when the chosen model is in the
+        config ``vision_models`` allowlist. Either way the internal
+        data URI is removed from the parsed dicts so it cannot reach
+        persistence, logs, or the response; only metadata remains.
+        """
+        vision = model_supports_vision(self.config, chosen_model)
+        uris = []
+        for a in parsed_attachments:
+            uri = a.pop("_image_data_uri", None)
+            if a.get("kind") != "image":
+                a.setdefault("vision_status", None)
+                continue
+            if uri and vision:
+                uris.append(uri)
+                a["remote_send"] = True
+                a["vision_status"] = "sent_to_vision_model"
+                a["note"] = (
+                    f"image ({a.get('vision_mime')}) sent to "
+                    f"vision-capable model {chosen_model}; no OCR is "
+                    "performed locally")
+                a["warning"] = (
+                    "original image bytes (including any embedded "
+                    "metadata such as EXIF) will be sent to the remote "
+                    f"model provider (model {chosen_model}) with your "
+                    "message")
+            elif uri:
+                a["remote_send"] = False
+                a["vision_status"] = "not_sent_non_vision_model"
+                a["note"] = (
+                    f"image ({a.get('vision_mime')}) NOT sent: model "
+                    f"{chosen_model} is not configured as "
+                    "vision-capable (add it to vision_models only if "
+                    "the provider supports vision) — metadata only, "
+                    "no OCR; describe it or paste text instead")
+                a["warning"] = (
+                    "image bytes were NOT sent to the remote model "
+                    f"provider: {chosen_model} is not in vision_models")
+            else:
+                a["vision_status"] = "not_sent_unsupported_format"
+        return uris
+
+    @staticmethod
+    def _attachment_meta(parsed_attachments):
+        """Persistable/returnable attachment metadata (never bytes)."""
+        return [{k: a.get(k) for k in
+                 ("name", "mime", "kind", "size", "note", "remote_send",
+                  "warning", "vision_mime", "vision_status")}
+                for a in parsed_attachments]
+
+    def _finalize_vision_meta(self, parsed_attachments, result_model):
+        """Correct the sent-claim if a non-vision fallback served."""
+        if not result_model or model_supports_vision(
+                self.config, result_model):
+            return
+        for a in parsed_attachments:
+            if a.get("vision_status") == "sent_to_vision_model":
+                a["remote_send"] = False
+                a["vision_status"] = "not_sent_fallback_non_vision"
+                a["note"] = (
+                    "image NOT sent to the model that replied: "
+                    f"fallback {result_model} is not configured as "
+                    "vision-capable, so image bytes were withheld "
+                    "from it — metadata only, no OCR")
+                a["warning"] = (
+                    "image bytes were withheld from the non-vision "
+                    f"fallback model {result_model}")
+
+    @staticmethod
+    def _user_content(model_text, image_uris):
+        if not image_uris:
+            return model_text
+        return ([{"type": "text", "text": model_text}] +
+                [{"type": "image_url", "image_url": {"url": uri}}
+                 for uri in image_uris])
 
     def _chat_capability_block(self, tool_defs: list[dict]) -> str:
         if not tool_defs:
@@ -1852,6 +1934,19 @@ class ConversationEngine:
                                         _state: dict):
         # Caller holds the conversation lock; delegated turns call
         # the locked handle body directly (no re-acquire).
+        # Image-only attachments stream natively (vision parts on the
+        # streamed request); text/pdf/mixed attachments delegate to
+        # the non-streaming body, which parses them locally.
+        raw_attachments = attachments
+        parsed_attachments = parse_attachments(attachments)
+        image_uris = []
+        if parsed_attachments and all(
+                a["kind"] == "image" for a in parsed_attachments) \
+                and not parse_slash(text) and not is_crisis(text):
+            image_uris = self._apply_vision_decision(
+                parsed_attachments,
+                self.resolve_chat_model(model, thinking))
+            attachments = None  # handled here; do not delegate
         if attachments or parse_slash(text):
             _state["delegated"] = True
             out = await self._handle_user_message_locked(
@@ -1882,6 +1977,14 @@ class ConversationEngine:
             return
         emotion = detect_emotion(text)
         _state["emotion"] = emotion
+        model_text = text
+        if parsed_attachments:
+            model_text = text + "\n\n" + "\n\n".join(
+                untrusted_block(
+                    f"attachment {a['name']}",
+                    {"kind": a["kind"], "size": a["size"],
+                     "note": a["note"], "text": a["text"]})
+                for a in parsed_attachments)
         user_id = None
         if not incognito:
             user_id = self._add_message(cid, "user", text, emotion)
@@ -1907,7 +2010,8 @@ class ConversationEngine:
                 if isinstance(row, dict) and row.get("role") in ("user", "assistant"):
                     messages.append({"role": row["role"],
                                      "content": str(row.get("content") or "")[:20000]})
-            messages.append({"role": "user", "content": text})
+            messages.append({"role": "user", "content":
+                             self._user_content(model_text, image_uris)})
         else:
             pinned = self.db.query(
                 "SELECT role, content FROM messages WHERE "
@@ -1921,9 +2025,12 @@ class ConversationEngine:
                 "SELECT role, content FROM messages WHERE "
                 "conversation_id = ? ORDER BY id DESC LIMIT ?",
                 (cid, self.config.context_messages))
-            for row in reversed(history):
-                messages.append({"role": row["role"],
-                                 "content": row["content"]})
+            rows = list(reversed(history))
+            for i, row in enumerate(rows):
+                content = row["content"]
+                if i == len(rows) - 1 and row["role"] == "user":
+                    content = self._user_content(model_text, image_uris)
+                messages.append({"role": row["role"], "content": content})
         retrieved = [] if incognito else self.retriever.relevant(
             text, limit=6)
         if retrieved:
@@ -1984,6 +2091,7 @@ class ConversationEngine:
                     text, cid, incognito=incognito,
                     ephemeral_history=ephemeral_history,
                     _regenerate=not incognito,
+                    attachments=raw_attachments,
                     model=model, thinking=thinking)
                 _state["persisted"] = True
                 yield {"type": "delta", "delta": out["reply"]}
@@ -2075,12 +2183,15 @@ class ConversationEngine:
                 "confidence": m.get("confidence")} for m in retrieved]
             approvals = [{"op_id": e["approval_required"], "tool": e["tool"]}
                          for e in tool_events if e.get("approval_required")]
+            self._finalize_vision_meta(parsed_attachments, stream_model)
             reply_id = None
             if not incognito:
                 reply_id = self._add_message(
                     cid, "assistant", reply, emotion,
                     {"telemetry": telemetry, "memories": memory_pills,
-                     "tool_events": tool_events, "approvals": approvals})
+                     "tool_events": tool_events, "approvals": approvals,
+                     "attachments": self._attachment_meta(
+                         parsed_attachments)})
                 _state["persisted"] = True
                 self.db.execute(
                     "UPDATE conversations SET updated_at = ? WHERE id = ?",
@@ -2099,6 +2210,9 @@ class ConversationEngine:
                          "truncated": False, "pinned": 0}}
             if artifacts:
                 done["artifacts"] = artifacts
+            if parsed_attachments:
+                done["attachments"] = self._attachment_meta(
+                    parsed_attachments)
             if tool_events:
                 done["tool_events"] = tool_events
             if not parts:
@@ -2114,11 +2228,14 @@ class ConversationEngine:
         memory_pills = [{"id": m.get("id"), "content": str(
             m.get("content") or "")[:300], "origin": m.get("origin"),
             "confidence": m.get("confidence")} for m in retrieved]
+        self._finalize_vision_meta(parsed_attachments, stream_model)
         reply_id = None
         if not incognito:
             reply_id = self._add_message(
                 cid, "assistant", reply, emotion,
-                {"telemetry": telemetry, "memories": memory_pills})
+                {"telemetry": telemetry, "memories": memory_pills,
+                 "attachments": self._attachment_meta(
+                     parsed_attachments)})
             _state["persisted"] = True
             self.db.execute(
                 "UPDATE conversations SET updated_at = ? WHERE id = ?",
@@ -2130,6 +2247,7 @@ class ConversationEngine:
                "message_id": reply_id, "incognito": incognito,
                "ai_generated": True, "telemetry": telemetry,
                "memories": memory_pills,
+               "attachments": self._attachment_meta(parsed_attachments),
                "model": stream_model,
                "context": self.context_status(cid) if not incognito else
                    {"total_messages": len(ephemeral_history or []) + 2,
