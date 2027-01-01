@@ -6,6 +6,7 @@ No test needs external network: webhook transport/resolver are
 mocked; proxy upstream is a loopback capture server via a patched
 address lookup.
 """
+import shutil
 import socket
 import subprocess
 import sys
@@ -129,6 +130,106 @@ def test_m2_sandboxed_tool_cannot_read_sibling(tmp_path):
     assert "ran" in proc.stdout
     assert "secret-blocked" in proc.stdout
     assert "sibling-secret" not in proc.stdout
+
+
+def _fake_python_prefix(root: Path, version="3.12"):
+    """Minimal non-system CPython layout for bind tests."""
+    bindir = root / "bin"
+    libdir = root / "lib"
+    stdlib = libdir / f"python{version}"
+    bindir.mkdir(parents=True)
+    stdlib.mkdir(parents=True)
+    interpreter = bindir / "python3"
+    shutil.copy2(sys.executable, interpreter)
+    interpreter.chmod(0o755)
+    (libdir / f"libpython{version}.so.1.0").write_bytes(b"fake-libpython")
+    (stdlib / "os.py").write_text("# simulated stdlib\n")
+    (root / "sibling-secret.txt").write_text("should-not-bind-parent")
+    return interpreter
+
+
+def test_non_system_python_binds_runtime_prefix(tmp_path):
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    prefix = tmp_path / "standalone-python"
+    interpreter = _fake_python_prefix(prefix)
+    program, binds, _ = sb._map_program(str(interpreter), ws)
+    assert program == str(interpreter)
+    bind_srcs = [src for src, _ in binds]
+    bind_dsts = [dst for _, dst in binds]
+    assert str(prefix) in bind_srcs or str(prefix.resolve()) in bind_srcs
+    assert str(prefix) in bind_dsts or str(prefix.resolve()) in bind_dsts
+    assert str(prefix.parent) not in bind_srcs
+    assert str(tmp_path) not in bind_srcs
+
+
+def test_non_system_python_runtime_refused_when_prefix_is_home(
+        tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    interpreter = _fake_python_prefix(home)
+    (home / "lib").mkdir(exist_ok=True)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    _, binds, notes = sb._map_program(str(interpreter), ws)
+    bind_srcs = [src for src, _ in binds]
+    assert str(home) not in bind_srcs
+    assert str(home.resolve()) not in bind_srcs
+    assert any("refused" in n or "fell back" in n for n in notes)
+    # Fallback may bind lib/stdlib under home, never home itself.
+    assert str(home / "lib") in bind_srcs or any(
+        src.startswith(str(home / "lib")) for src in bind_srcs)
+
+
+def test_non_system_python_runtime_refused_for_workspace_ancestor(
+        tmp_path):
+    prefix = tmp_path / "pyroot"
+    interpreter = _fake_python_prefix(prefix)
+    ws = prefix / "ws"
+    ws.mkdir()
+    _, binds, notes = sb._map_program(str(interpreter), ws)
+    bind_srcs = [src for src, _ in binds]
+    assert str(prefix) not in bind_srcs
+    assert str(prefix.resolve()) not in bind_srcs
+    assert any("refused" in n for n in notes)
+    assert str(prefix / "lib") in bind_srcs or str(
+        (prefix / "lib").resolve()) in bind_srcs
+
+
+def test_venv_binds_non_system_base_runtime(tmp_path, monkeypatch):
+    base = tmp_path / "base-python"
+    _fake_python_prefix(base)
+    venv = tmp_path / "venv"
+    venv_bin = venv / "bin"
+    venv_bin.mkdir(parents=True)
+    venv_python = venv_bin / "python"
+    venv_python.write_text("#!/bin/sh\necho venv-python\n")
+    venv_python.chmod(0o755)
+    monkeypatch.setattr(sys, "prefix", str(venv))
+    monkeypatch.setattr(sys, "base_prefix", str(base))
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    _, binds, _ = sb._map_program(str(venv_python), ws)
+    bind_srcs = [src for src, _ in binds]
+    assert str(venv) in bind_srcs
+    assert str(base) in bind_srcs or str(base.resolve()) in bind_srcs
+    assert str(tmp_path) not in bind_srcs
+
+
+@requires_sandbox
+def test_running_python_starts_inside_sandbox(tmp_path):
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "hi.py").write_text("print('sandbox-python-ok')\n")
+    wrapped = sb.wrap_argv([sys.executable, "hi.py"], ws, ws, {})
+    proc = subprocess.run(wrapped.argv, capture_output=True,
+                          text=True, timeout=30)
+    assert proc.returncode == 0, proc.stderr
+    assert "sandbox-python-ok" in proc.stdout
+    home = str(Path.home().resolve())
+    bind_srcs = [wrapped.argv[i + 1] for i, a in enumerate(wrapped.argv)
+                 if a == "--ro-bind"]
+    assert home not in bind_srcs
 
 
 # -- M3: webhook pinning / trust_env / streaming cap ------------------
