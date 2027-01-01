@@ -728,8 +728,35 @@ class Database:
                 target = current + 1
                 self._apply_migration(target)
                 current = target
+            self._install_memory_dedupe_index()
             _install_memory_fts_triggers(self._conn)
             self._repair_memory_fts()
+
+    def _install_memory_dedupe_index(self) -> None:
+        """Partial unique index: at most one ACTIVE memory per
+        (content_hash, kind) — the invariant MemoryStore.add() dedupes
+        on. Quarantined/deleted/superseded copies stay allowed.
+
+        Idempotent and installed on every open after migrations, so no
+        schema-version bump: content_hash only exists from v2, hence
+        this cannot live in the base _SCHEMA (which runs pre-migration
+        on fresh databases). If legacy duplicate active rows already
+        exist, creation fails; warn and continue without the index
+        rather than bricking open or silently deleting memories —
+        add()'s transaction still serialises dedupe, and the index
+        installs on a later open once duplicates are resolved.
+        """
+        try:
+            self._conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS"
+                " idx_memories_active_hash_kind"
+                " ON memories(content_hash, kind)"
+                " WHERE status = 'active'")
+        except sqlite3.IntegrityError:
+            logger.warning(
+                "duplicate active memories exist; dedupe unique index "
+                "not installed (resolve the duplicates and it will "
+                "install on next open)")
 
     def _repair_memory_fts(self) -> None:
         """Purge stale FTS entries (non-active/missing rows) if present."""
@@ -870,6 +897,14 @@ class Database:
                     logger.warning("retention prune %s skipped: %s", name, exc)
                     counts[name] = 0
             if include_messages:
+                # message_feedback references messages(id) with no
+                # ON DELETE CASCADE and FKs are on: delete feedback
+                # for the cutoff set first, in this same transaction,
+                # or one feedback row aborts the whole prune.
+                counts["message_feedback"] = self._conn.execute(
+                    "DELETE FROM message_feedback WHERE message_id IN"
+                    " (SELECT id FROM messages WHERE created_at < ?)",
+                    (cutoff,)).rowcount
                 counts["messages"] = self._conn.execute(
                     "DELETE FROM messages WHERE created_at < ?",
                     (cutoff,)).rowcount

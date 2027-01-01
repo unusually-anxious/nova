@@ -2,8 +2,17 @@
 
 Default-deny: only exact or *.suffix allowlisted hosts are tunnelled.
 Resolved private/loopback/link-local addresses are refused even for
-allowlisted names (DNS-rebinding guard; resolution is re-checked at
-connect time, though a TOCTOU window remains and is documented).
+allowlisted names (DNS-rebinding guard; the validated address is the
+one connected to).
+
+M6 hardening: every proxy instance carries a random per-instance
+credential; clients must present it as Proxy-Authorization (the
+credential travels only in the proxy URL handed to the approved
+child). CONNECT is tunnelled only to port 443, plain HTTP is
+forwarded only to port 80 and only for GET/HEAD. Callers run one
+proxy per command and stop it when the command ends, so no
+unauthenticated, persistent loopback proxy is left for other local
+processes to use.
 
 Honest scope: this enforces egress for proxy-aware tools when the
 sandbox shares the host network namespace ("proxy-cooperative").
@@ -13,12 +22,20 @@ sandbox default: no network namespace access at all
 """
 from __future__ import annotations
 
+import base64
+import hmac
 import ipaddress
+import secrets
 import select
 import socket
 import socketserver
 import threading
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
+
+_PROXY_USER = "nova"
+_CONNECT_PORT = 443
+_PLAIN_PORT = 80
+_PLAIN_METHODS = ("GET", "HEAD")
 
 
 def host_allowed(host: str, allowlist) -> bool:
@@ -63,13 +80,41 @@ class _Handler(socketserver.BaseRequestHandler):
             if len(parts) < 2:
                 return self._deny(proxy, "", "malformed request")
             method, target = parts[0].upper(), parts[1]
+            headers = {}
+            for line in lines[1:]:
+                name, sep, value = line.partition(":")
+                if sep:
+                    headers[name.strip().lower()] = value.strip()
+            # Auth first: no allowlist/DNS oracle for unauthenticated
+            # local processes (M6).
+            if not proxy._authorized(headers.get("proxy-authorization")):
+                return self._deny(proxy, "", "proxy authentication "
+                                  "required or failed", status=407)
             if method == "CONNECT":
                 host, _, port_s = target.rpartition(":")
+                host = host.strip("[]")
                 port = int(port_s) if port_s.isdigit() else 443
-            else:
+                if port != _CONNECT_PORT:
+                    return self._deny(
+                        proxy, host,
+                        f"CONNECT only allowed to port {_CONNECT_PORT}")
+            elif method in _PLAIN_METHODS:
                 parsed = urlparse(target)
-                host = parsed.hostname or ""
-                port = parsed.port or 80
+                if parsed.scheme != "http" or not parsed.hostname:
+                    return self._deny(proxy, parsed.hostname or "",
+                                      "plain forwarding needs an "
+                                      "absolute http URL")
+                host = parsed.hostname
+                port = parsed.port or _PLAIN_PORT
+                if port != _PLAIN_PORT:
+                    return self._deny(
+                        proxy, host,
+                        f"plain HTTP only allowed to port {_PLAIN_PORT}")
+            else:
+                return self._deny(
+                    proxy, "",
+                    f"method {method} not forwarded "
+                    "(CONNECT/GET/HEAD only)")
             if not host_allowed(host, proxy.allowlist):
                 return self._deny(proxy, host, "not in egress allowlist")
             info = _public_address(host, port)
@@ -86,16 +131,35 @@ class _Handler(socketserver.BaseRequestHandler):
                 if rest:
                     upstream.sendall(rest)
             else:
-                upstream.sendall(data)
+                upstream.sendall(self._forward_head(
+                    method, parsed, lines[1:]) + b"\r\n\r\n" + rest)
             self._tunnel(upstream)
         except (OSError, ValueError):
             return
 
-    def _deny(self, proxy, host, reason):
+    @staticmethod
+    def _forward_head(method, parsed, header_lines) -> bytes:
+        """Origin-form request head with proxy headers stripped, so
+        the proxy credential never leaks to the origin (M6)."""
+        path = parsed.path or "/"
+        if parsed.query:
+            path += "?" + parsed.query
+        kept = [line for line in header_lines
+                if line.split(":", 1)[0].strip().lower()
+                not in ("proxy-authorization", "proxy-connection")]
+        return "\r\n".join(
+            [f"{method} {path} HTTP/1.1"] + kept).encode("iso-8859-1")
+
+    def _deny(self, proxy, host, reason, status=403):
         proxy._log(host, 0, False, reason)
+        label = {403: "Forbidden",
+                 407: "Proxy Authentication Required"}[status]
+        extra = (b"Proxy-Authenticate: Basic realm=\"nova-egress\"\r\n"
+                 if status == 407 else b"")
         try:
             self.request.sendall(
-                b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+                f"HTTP/1.1 {status} {label}\r\n".encode()
+                + extra + b"Content-Length: 0\r\n\r\n")
         except OSError:
             pass
 
@@ -123,14 +187,20 @@ class _Handler(socketserver.BaseRequestHandler):
 
 
 class EgressProxy:
-    """Loopback allowlist proxy; start()/stop(), decision log kept."""
+    """Loopback allowlist proxy; start()/stop(), decision log kept.
 
-    def __init__(self, allowlist):
+    One instance per approved command (context manager supported);
+    ``url`` embeds the per-instance random credential and is the
+    only place it should be handed out (approved child env only).
+    """
+
+    def __init__(self, allowlist, auth_token=None):
         self.allowlist = tuple(h.lower() for h in allowlist)
         self.decisions: list = []
         self._lock = threading.Lock()
         self._server = None
         self._thread = None
+        self.auth_token = auth_token or secrets.token_urlsafe(24)
 
     def _log(self, host, port, allowed, reason):
         with self._lock:
@@ -140,11 +210,25 @@ class EgressProxy:
             del self.decisions[:-1000]
 
     @property
+    def proxy_authorization(self) -> str:
+        raw = f"{_PROXY_USER}:{self.auth_token}".encode()
+        return "Basic " + base64.b64encode(raw).decode()
+
+    def _authorized(self, header) -> bool:
+        return bool(header) and hmac.compare_digest(
+            header.strip(), self.proxy_authorization)
+
+    @property
     def url(self) -> str:
+        if self._server is None:
+            raise RuntimeError("egress proxy not started")
         port = self._server.server_address[1]
-        return f"http://127.0.0.1:{port}"
+        return (f"http://{_PROXY_USER}:{quote(self.auth_token, safe='')}"
+                f"@127.0.0.1:{port}")
 
     def start(self) -> str:
+        if self._server is not None:
+            return self.url
         server = socketserver.ThreadingTCPServer(
             ("127.0.0.1", 0), _Handler)
         server.daemon_threads = True
@@ -158,6 +242,15 @@ class EgressProxy:
 
     def stop(self):
         if self._server is not None:
-            self._server.shutdown()
+            if self._thread is not None and self._thread.is_alive():
+                self._server.shutdown()
             self._server.server_close()
             self._server = None
+            self._thread = None
+
+    def __enter__(self) -> "EgressProxy":
+        self.start()
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.stop()

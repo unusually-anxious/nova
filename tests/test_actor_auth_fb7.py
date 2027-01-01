@@ -56,6 +56,31 @@ def test_secret_file_created_0600(tmp_path):
     assert (path.stat().st_mode & 0o777) == 0o600
 
 
+def test_secret_file_whitespace_bytes_survive_reload(tmp_path, monkeypatch):
+    path = tmp_path / "actor_secret"
+    raw = b"\n" + b"k" * 46 + b" "
+    monkeypatch.setattr(
+        "nova.core.actor_auth.secrets.token_bytes", lambda n: raw)
+    a1 = ActorAuthority.from_secret_file(path)
+    tok = a1.mint("user", "dashboard")
+    stored = path.read_bytes()
+    assert stored.endswith(b"\n")
+    assert stored.strip() == raw.hex().encode("ascii")
+    a2 = ActorAuthority.from_secret_file(path)
+    assert a2.verify(tok).is_user
+
+
+def test_existing_raw_secret_file_still_verifies(tmp_path):
+    path = tmp_path / "actor_secret"
+    raw = b"\t" + b"r" * 46 + b"\n"
+    path.write_bytes(raw)
+    a1 = ActorAuthority.from_secret_file(path)
+    tok = a1.mint("user", "dashboard")
+    a2 = ActorAuthority.from_secret_file(path)
+    assert a2.verify(tok).is_user
+    assert path.read_bytes() == raw
+
+
 def _registry(tmp_path, authority):
     db = Database(str(tmp_path / "t.db"))
     reg = ToolRegistry(AgentConfig(), db)

@@ -161,35 +161,47 @@ def parse_pip_install(argv):
     return specs
 
 
-def classify_chat_command(argv):
+def classify_chat_command(argv, cwd=None):
     """(category, summary, hosts) for chat exec approval display.
 
     category: read|build|test|network|install|sensitive|None.
+    The network/install summary names the exact cwd the command
+    will run in (project workspace root when cwd is omitted), so
+    the approver reviews the same parameters that execute.
     """
     if not isinstance(argv, (list, tuple)) or not argv:
         return None, "invalid argv", ()
     argv = [str(a) for a in argv]
+    cwd_label = str(cwd) if cwd else ". (project workspace root)"
     specs = parse_pip_install(argv)
     if specs is not None:
         return ("install",
                 "INSTALL: pip install " + " ".join(specs) +
-                " into project-local .nova_packages (not system-wide); "
-                "network egress to pypi.org/files.pythonhosted.org; "
-                "downloaded package code will run on import",
+                " into project-local .nova_packages (not system-wide), "
+                f"cwd {cwd_label}; "
+                "wheels only (--only-binary=:all:): no sdist build "
+                "code runs during install, and the install fails if "
+                "no wheel exists; transitive dependencies of these "
+                "specs (not listed here) will also be downloaded "
+                "and installed; network egress to "
+                "pypi.org/files.pythonhosted.org; downloaded package "
+                "code (including transitive deps) will run on import",
                 _PIP_HOSTS)
     cls = classify_declared(argv)
     if cls.category == "network" and cls.violation is None:
         url = next((a for a in argv[1:] if a.startswith(("http://", "https://"))), "")
         host = (urlparse(url).hostname or "").lower()
         return ("network",
-                f"NETWORK: {cls.program} GET {url} (egress to {host}); "
+                f"NETWORK: {cls.program} GET {url} (egress to {host}), "
+                f"cwd {cwd_label}; "
                 "response body returned to the model",
                 (host,) if host else ())
     return cls.category, "", ()
 
 
 def _dynamic_risk(args: dict):
-    category, summary, _hosts = classify_chat_command(args.get("argv") or [])
+    category, summary, _hosts = classify_chat_command(
+        args.get("argv") or [], cwd=args.get("cwd"))
     if category in ("network", "install"):
         return "sensitive", category, summary
     if category in ("read", "build", "test"):
@@ -241,7 +253,7 @@ class ExecutionTools:
                 or not all(isinstance(a, str) and a for a in argv):
             raise ExecToolError("argv must be a non-empty list of strings")
         argv = [str(a) for a in argv]
-        category, summary, hosts = classify_chat_command(argv)
+        category, summary, hosts = classify_chat_command(argv, cwd=cwd)
         specs = parse_pip_install(argv)
         cls = classify_declared(argv)
         approved = False
@@ -251,7 +263,8 @@ class ExecutionTools:
             approved_args = approved_operation_args("run_command")
             if not approved_args or \
                     [str(a) for a in approved_args.get("argv") or []] != argv or \
-                    approved_args.get("project_id") != project_id:
+                    approved_args.get("project_id") != project_id or \
+                    (approved_args.get("cwd") or None) != (cwd or None):
                 raise ExecToolError(
                     f"{category} command requires Kai's explicit "
                     "per-action approval of the exact argv; it has "
@@ -280,8 +293,13 @@ class ExecutionTools:
         program = cls.program
         if specs is not None:
             target = root / ".nova_packages"
+            # Wheels only: an sdist would run arbitrary build-backend
+            # code during install (with egress open), which the
+            # approval summary does not cover. Transitive deps still
+            # install; that is disclosed in the summary.
             resolved = [sys.executable, "-m", "pip", "install",
                         "--no-cache-dir", "--disable-pip-version-check",
+                        "--only-binary=:all:",
                         "--target", str(target)] + specs
             program = "pip"
         elif program in ("python", "python3"):

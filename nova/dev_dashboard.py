@@ -989,9 +989,12 @@ def register_dev_routes(app, *, get_actor, get_core, get_auth, stepup_header,
         now = datetime.now(timezone.utc)
         ops = []
         for op in core.tools.pending_approvals()[:100]:
-            item = dict(op)
-            if isinstance(item.get("args_json"), str):
-                item["args_json"] = item["args_json"][:1000]
+            # M5: exact-parameter review applies here too -- full
+            # redacted args, no 1000-char cap (the generic _cap
+            # below would also truncate at _MAX_TEXT, so operations
+            # bypass it after explicit redaction).
+            from nova.dashboard import _redact_op
+            item = _redact_op(dict(op))
             try:
                 created = datetime.fromisoformat(
                     str(item.get("created_at")).replace("Z", "+00:00"))
@@ -1004,11 +1007,12 @@ def register_dev_routes(app, *, get_actor, get_core, get_auth, stepup_header,
             ops.append(item)
         parked = [_job_summary(j) for j in load_jobs(core)
                   if j["state"] == "awaiting_approval"]
-        return _cap({
-            "operations": ops, "jobs_awaiting_approval": parked,
+        return {
+            "operations": ops,
+            "jobs_awaiting_approval": _cap(parked),
             "note": "Approve/decline operations via the step-up-gated "
                     "/api/operations endpoints (Reviews tab). Resuming a "
-                    "parked job runs the model and stays a worker action."})
+                    "parked job runs the model and stays a worker action."}
 
     # -- developer-memory curation --------------------------------------------
 
