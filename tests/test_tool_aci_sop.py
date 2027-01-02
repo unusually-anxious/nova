@@ -20,6 +20,7 @@ from nova.core.tools import ToolRegistry
 from nova.db import Database
 from nova.exec_tools import register_execution_tools
 from nova.files import FileManager, register_file_tools
+from nova.phone_control import PhoneControlManager, register_phone_tools
 
 MIN_DESC = 120
 MIN_PARAM_DESC = 15
@@ -61,6 +62,7 @@ def test_chat_tools_registered_documented(tmp_path):
         files = FileManager(tmp_path / "files")
         register_file_tools(reg, files)
         register_execution_tools(reg, files)
+        register_phone_tools(reg, PhoneControlManager(tmp_path, db))
         infos = {i["name"]: i for i in reg.list_tools()}
         for name in ConversationEngine.CHAT_TOOL_NAMES:
             info = infos[name]

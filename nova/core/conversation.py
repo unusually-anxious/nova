@@ -935,6 +935,11 @@ class ConversationEngine:
         "move_file", "rename_file", "list_files", "search_files",
         "export_project", "note_write", "note_read", "note_list",
         "run_command", "run_tests",
+        # Phone control: visible in chat only when Kai enabled the
+        # tools in Extensions (they seed disabled); toggle/session/
+        # blocklist gates still apply at call time.
+        "phone_session", "phone_screen", "phone_tap", "phone_type",
+        "phone_swipe", "phone_open_app", "phone_key", "phone_stop",
     )
     MAX_TOOL_ROUNDS = 6
 
