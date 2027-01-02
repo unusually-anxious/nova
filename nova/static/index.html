@@ -1345,6 +1345,34 @@
           model; fallback/reasoning models stay as configured.
           Plain http is allowed only for the localhost provider.</p>
       </div>
+      <div class="card" id="phone-control-card">
+        <h3>Phone control</h3>
+        <p class="muted" id="phone-status" role="status" aria-live="polite">Loading…</p>
+        <p class="muted">Three switches must all be on before NOVA can
+          touch your phone: Android Accessibility for the companion
+          app, the companion master switch, and this NOVA switch.
+          Any one off stops everything. Default off. Banking,
+          password-manager and authenticator apps are blocked, and
+          NOVA can never type passwords or one-time codes.</p>
+        <p><label><input type="checkbox" id="phone-enabled">
+          <strong>Allow phone control (NOVA switch)</strong></label></p>
+        <p><label for="phone-token">Companion pairing token (write-only)</label>
+          <input id="phone-token" type="password" autocomplete="new-password"
+            autocapitalize="off" spellcheck="false"
+            placeholder="leave blank to keep the saved token"
+            style="width:100%"></p>
+        <p><label for="phone-bridge-url">Companion bridge URL (loopback only)</label>
+          <input id="phone-bridge-url" autocomplete="off" autocapitalize="off"
+            spellcheck="false" placeholder="http://127.0.0.1:8718"
+            style="width:100%"></p>
+        <p><label for="phone-blocklist">Blocked apps (one package/keyword per line)</label>
+          <textarea id="phone-blocklist" rows="5" style="width:100%"></textarea></p>
+        <p class="row" style="flex-wrap:wrap">
+          <button class="primary" id="phone-save-btn">Save</button>
+          <button class="danger" id="phone-stop-btn">Stop phone control now</button>
+        </p>
+        <p class="muted" id="phone-result" role="status" aria-live="polite"></p>
+      </div>
       <div class="card">
         <h3>Custom instructions</h3>
         <p class="muted">Standing rules applied to every chat (tone, format, constraints).</p>
@@ -3016,6 +3044,55 @@ function wireApiKeySettings() {
   $("api-key-clear-btn").addEventListener("click", clearApiKeySettings);
 }
 wireApiKeySettings();
+
+/* ---- phone control settings (NOVA switch of the triple toggle) ---- */
+function renderPhoneStatus(d) {
+  if (!d) return;
+  $("phone-enabled").checked = !!d.enabled;
+  $("phone-token").value = "";
+  $("phone-bridge-url").value = d.bridge_url || "http://127.0.0.1:8718";
+  $("phone-blocklist").value = (d.blocklist || []).join("\n");
+  let text = d.enabled ? "NOVA switch ON" : "NOVA switch OFF";
+  text += d.token_configured ? " · token paired" : " · no token paired";
+  if (d.session) text += " · session: " + d.session.goal;
+  if (d.config_error) text += " · config error: " + d.config_error;
+  $("phone-status").textContent = text;
+}
+async function loadPhoneSettings() {
+  try { renderPhoneStatus(await api("/api/settings/phone-control")); }
+  catch (e) { $("phone-status").textContent = "Could not load phone-control settings."; }
+}
+function wirePhoneSettings() {
+  const save = $("phone-save-btn");
+  if (!save) return;
+  save.addEventListener("click", async () => {
+    const body = { enabled: !!$("phone-enabled").checked,
+      token: $("phone-token").value.trim(),
+      bridge_url: $("phone-bridge-url").value.trim(),
+      blocklist: $("phone-blocklist").value.split("\n")
+        .map((v) => v.trim()).filter(Boolean) };
+    try {
+      const d = await sensitiveApi("/api/settings/phone-control", "PUT",
+        body, { enabled: body.enabled, token_set: !!body.token,
+          bridge_url: body.bridge_url, blocklist: body.blocklist });
+      $("phone-token").value = "";
+      renderPhoneStatus(d);
+      $("phone-result").textContent = "Saved.";
+      toast("Phone-control settings saved");
+    } catch (e) { $("phone-token").value = ""; reportError(e); }
+  });
+  $("phone-stop-btn").addEventListener("click", async () => {
+    try {
+      const d = await sensitiveApi(
+        "/api/settings/phone-control/stop", "POST", {});
+      renderPhoneStatus(d);
+      $("phone-result").textContent =
+        "Stopped: NOVA switch off, session cleared, tools disabled.";
+      toast("Phone control stopped");
+    } catch (e) { reportError(e); }
+  });
+}
+wirePhoneSettings();
 async function loadPersonality() {
   const p = await api("/api/personality");
   const root = $("traits");
@@ -4623,6 +4700,7 @@ const tabLoaders = {
   code: loadCode,
   settings: () => { loadPersonality(); loadHealth(); loadObservability();
     loadApiKeySettings();
+    loadPhoneSettings();
     api("/api/custom-instructions").then((d) => {
       const t = $("custom-instructions");
       if (t && d) t.value = d.custom_instructions || "";

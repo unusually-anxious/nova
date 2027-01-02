@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">NOVA Companion</string>
+    <string name="service_name">NOVA phone control</string>
+    <string name="service_description">Lets NOVA (running on this phone) read the screen and tap/type when you turn on all three switches: this Accessibility service, the companion master switch, and the NOVA Settings switch. Password fields are never read or typed into. Turn any switch off to stop immediately.</string>
+</resources>

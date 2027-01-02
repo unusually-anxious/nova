@@ -108,6 +108,13 @@ class AgentCore:
         register_file_tools(self.tools, self.files)
         from nova.exec_tools import register_execution_tools
         register_execution_tools(self.tools, self.files)
+        # Phone control (Android accessibility companion): toggle +
+        # session + blocklist gates live in PhoneControlManager;
+        # tools seed disabled, Kai enables them when pairing.
+        from nova.phone_control import (PhoneControlManager,
+                                        register_phone_tools)
+        self.phone = PhoneControlManager(self.base_dir, self.db)
+        register_phone_tools(self.tools, self.phone)
         # F-B7 actor authentication: one server-side authority for the
         # tool registry, memory boundaries, and conversation.  Secret
         # lives in the data dir (0600), never in model/tool context.
@@ -377,6 +384,11 @@ class AgentCore:
         summary["compute_propagation"] = status
         # Match the dashboard stop: no session survives an emergency.
         self.db.execute("UPDATE sessions SET revoked = 1 WHERE revoked = 0")
+        # Phone control too: toggle off + phone session cleared.
+        try:
+            self.phone.stop(actor="system")
+        except Exception:  # noqa: BLE001 -- stop must not fail on this
+            logger.exception("phone stop during emergency stop failed")
         return summary
 
     async def shutdown(self) -> None:

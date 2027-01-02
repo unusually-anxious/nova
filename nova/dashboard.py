@@ -263,9 +263,11 @@ class AuthorizationService:
         if method == "PATCH" and r in ("settings", "personality", "personality/traits"):
             sensitive = True
         elif r in ("settings/api-key", "settings/api-key/test",
-                   "settings/api-key/clear") \
+                   "settings/api-key/clear",
+                   "settings/phone-control",
+                   "settings/phone-control/stop") \
                 and method in ("PUT", "POST", "DELETE"):
-            sensitive = True  # API-key settings: secret + endpoint change
+            sensitive = True  # secret/endpoint + phone-control changes
         elif method == "PATCH" and parts[:1] == ["tools"]:
             sensitive = True
         elif method == "PATCH" and parts[:1] == ["memories"] and len(parts) == 2:
@@ -1089,6 +1091,16 @@ class ApiKeySettingsBody(BaseModel):
     model: str = Field(min_length=1, max_length=200)
     api_key: str = Field(default="", max_length=4096)
     vision: bool = False
+
+
+class PhoneControlBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    enabled: bool = False
+    # token write-only: empty keeps saved token, never returned.
+    token: str = Field(default="", max_length=512)
+    bridge_url: str = Field(default="http://127.0.0.1:8718",
+                            max_length=300)
+    blocklist: list[str] = Field(default_factory=list, max_length=200)
 
 
 class TraitBody(BaseModel):
@@ -2101,6 +2113,64 @@ def create_app() -> FastAPI:
         auth.audit(actor["session_hash"], "api_key_cleared",
                    f"removed_stored_key={status['removed_stored_key']} "
                    f"key_source={status['key_source']}")
+        return status
+
+
+    # -- phone control settings (triple toggle: this is NOVA's switch) --
+    @app.get("/api/settings/phone-control")
+    async def get_phone_control(actor: dict = Depends(get_actor),
+                                core: AgentCore = Depends(get_core)):
+        return core.phone.status()
+
+    @app.put("/api/settings/phone-control")
+    async def put_phone_control(body: PhoneControlBody, request: Request,
+                                actor: dict = Depends(get_actor),
+                                core: AgentCore = Depends(get_core),
+                                auth: AuthorizationService = Depends(get_auth)):
+        from nova.phone_control import PHONE_TOOL_NAMES, PhoneControlError
+        auth.check("PUT", "settings/phone-control", actor,
+                   _stepup(request), force_sensitive=True,
+                   params={"enabled": body.enabled,
+                           "token_set": bool(body.token.strip()),
+                           "bridge_url": body.bridge_url,
+                           "blocklist": body.blocklist})
+        _require_not_emergency(core, "phone-control settings changes")
+        try:
+            status = core.phone.save_settings(
+                enabled=body.enabled,
+                token=body.token.strip() or None,
+                blocklist=body.blocklist or None,
+                bridge_url=body.bridge_url)
+        except PhoneControlError as exc:
+            raise HTTPException(400, str(exc)) from None
+        # Pairing convenience: NOVA toggle on enables phone tools in
+        # chat; off disables them again. Toggle/session/blocklist
+        # gates in the manager apply regardless of tool permission.
+        for name in PHONE_TOOL_NAMES:
+            try:
+                core.tools.set_permission(name, bool(body.enabled))
+            except Exception:
+                pass
+        auth.audit(actor["session_hash"], "phone_control_settings_saved",
+                   f"enabled={body.enabled} "
+                   f"token_updated={bool(body.token.strip())}")
+        return status
+
+    @app.post("/api/settings/phone-control/stop")
+    async def stop_phone_control(request: Request,
+                                 actor: dict = Depends(get_actor),
+                                 core: AgentCore = Depends(get_core),
+                                 auth: AuthorizationService = Depends(get_auth)):
+        from nova.phone_control import PHONE_TOOL_NAMES
+        auth.check("POST", "settings/phone-control/stop", actor,
+                   _stepup(request), force_sensitive=True, params={})
+        status = core.phone.stop()
+        for name in PHONE_TOOL_NAMES:
+            try:
+                core.tools.set_permission(name, False)
+            except Exception:
+                pass
+        auth.audit(actor["session_hash"], "phone_control_stopped", "")
         return status
 
     # -- goals & autonomy ------------------------------------------------------------
