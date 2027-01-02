@@ -275,8 +275,14 @@ class TestExecutionAndDiffs:
                         if a["status"] == "pending")
         assert approval["kind"] == "commit"
         assert approval["params"]["files"] == ["notes.txt"]
+        # Scoped commit: exactly the approved files, never the
+        # whole index (unrelated staged work stays staged).
         assert approval["params"]["commands"][1] == [
-            "git", "commit", "-m", "add scripted note"]
+            "git", "commit", "-m", "add scripted note",
+            "--only", "--", "notes.txt"]
+        assert approval["params"]["branch"] == "main"
+        assert approval["params"]["head"]
+        assert approval["params"]["file_states"][0]["path"] == "notes.txt"
         out = _decide(
             client,
             f"/api/code/sessions/{sid}/approvals/{approval['id']}/decide",

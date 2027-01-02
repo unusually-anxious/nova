@@ -380,7 +380,17 @@ class TestLimitsAndMasking:
         _login(client)
         resp = client.post("/api/chat", json={"message": "x" * 20_001})
         assert resp.status_code == 422
+        # Chat body cap is sized to the advertised attachments
+        # (5 x 2 MiB base64), so 1.1 MB reaches validation (422
+        # length cap) instead of the old blanket 413 that rejected
+        # ~800 KB photos; beyond the chat cap it is still 413, and
+        # non-chat endpoints keep the 1 MB cap.
         resp = client.post("/api/chat", json={"message": "x" * 1_100_000})
+        assert resp.status_code == 422
+        resp = client.post("/api/chat",
+                           json={"message": "x" * 17_000_000})
+        assert resp.status_code == 413
+        resp = client.post("/api/login", json={"token": "x" * 1_100_000})
         assert resp.status_code == 413
 
 

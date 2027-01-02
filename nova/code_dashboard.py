@@ -484,6 +484,94 @@ def _git_info(ws: CodingWorkspace) -> dict:
                 "entries": [], "error": str(exc)[:500]}
 
 
+def _head_sha(ws: CodingWorkspace) -> Optional[str]:
+    if not ws.is_git_repo():
+        return None
+    out = ws.git("rev-parse", "--verify", "-q", "HEAD", check=False)
+    sha = (out.get("stdout") or "").strip()
+    return sha if out.get("exit_code") == 0 and sha else None
+
+
+def _file_state(ws: CodingWorkspace, path: str) -> dict:
+    """Content binding for one approved file: existence + sha256."""
+    target = ws.resolve(path)
+    if target.is_symlink():
+        return {"path": path, "exists": True,
+                "sha256": hashlib.sha256(
+                    os.readlink(target).encode()).hexdigest()}
+    if not target.is_file():
+        return {"path": path, "exists": False, "sha256": None}
+    return {"path": path, "exists": True,
+            "sha256": hashlib.sha256(target.read_bytes()).hexdigest()}
+
+
+def _verify_commit_binding(ws: CodingWorkspace, params: dict) -> None:
+    """Refuse to commit anything other than what was approved.
+
+    The approval binds branch + HEAD + per-file content hash at
+    proposal time.  A branch switch, a moved HEAD, or a file edited
+    after the proposal refuses the commit (re-request approval)
+    instead of committing unapproved contents.  Approvals created
+    before this binding existed fail closed the same way."""
+    states = params.get("file_states")
+    if not isinstance(states, list) or not states or \
+            "head" not in params or "branch" not in params:
+        raise CodingError(
+            "commit approval has no content binding (created before "
+            "this fix); refusing — run /commit again to re-request "
+            "approval")
+    branch = _git_info(ws).get("branch")
+    if branch != params.get("branch"):
+        raise CodingError(
+            "branch changed since this commit was proposed (%r -> %r); "
+            "refusing — run /commit again to re-request approval"
+            % (params.get("branch"), branch))
+    head = _head_sha(ws)
+    if head != params.get("head"):
+        raise CodingError(
+            "HEAD changed since this commit was proposed; refusing — "
+            "run /commit again to re-request approval")
+    for state in states:
+        current = _file_state(ws, state.get("path") or "")
+        if current["exists"] != bool(state.get("exists")) or \
+                current["sha256"] != state.get("sha256"):
+            raise CodingError(
+                "%s changed since this commit was proposed; refusing "
+                "to commit unapproved contents — run /commit again to "
+                "re-request approval" % state.get("path"))
+
+
+def _restore_index(ws: CodingWorkspace, change: dict) -> None:
+    """Make the index match the reverted worktree for one file, so a
+    staged copy of the rejected version cannot enter a later commit.
+    Other files' staged state is untouched."""
+    if not ws.is_git_repo():
+        return
+    path = change["path"]
+    if change["change_kind"] == "added":
+        ws.git("rm", "--cached", "-q", "--ignore-unmatch", "--", path,
+               check=False)
+        return
+    target = ws.resolve(path)
+    if not target.is_file():
+        ws.git("rm", "--cached", "-q", "--ignore-unmatch", "--", path,
+               check=False)
+        return
+    out = ws.git("hash-object", "-w", "--", path, check=False)
+    blob = (out.get("stdout") or "").strip()
+    if out.get("exit_code") != 0 or not blob:
+        raise CodingError(
+            "could not restore index entry for %s: %s"
+            % (path, (out.get("stderr") or "").strip()[:500]))
+    mode = "100755" if os.access(target, os.X_OK) else "100644"
+    out = ws.git("update-index", "--add", "--cacheinfo",
+                 "%s,%s,%s" % (mode, blob, path), check=False)
+    if out.get("exit_code") != 0:
+        raise CodingError(
+            "could not restore index entry for %s: %s"
+            % (path, (out.get("stderr") or "").strip()[:500]))
+
+
 def _workspace_payload(core, entry: dict) -> dict:
     payload = dict(entry)
     try:
@@ -619,6 +707,7 @@ def _revert_change(ws: CodingWorkspace, change: dict) -> None:
     if change["change_kind"] == "added":
         if target.is_file():
             target.unlink()
+        _restore_index(ws, change)
         return
     before_b64 = change.get("before_b64")
     if before_b64 is None:
@@ -635,6 +724,7 @@ def _revert_change(ws: CodingWorkspace, change: dict) -> None:
         except OSError:
             pass
     os.replace(tmp, target)
+    _restore_index(ws, change)
 
 
 def _usage_from_job(job: dict) -> dict:
@@ -1424,10 +1514,15 @@ def register_code_routes(app, *, get_actor, get_core, get_auth,
                                  or "update")[:120])
             params = {
                 "commands": [["git", "add", "--"] + files,
-                             ["git", "commit", "-m", message]],
+                             ["git", "commit", "-m", message,
+                              "--only", "--"] + files],
                 "message": message, "files": files,
                 "workspace_root": str(ws.root),
                 "branch": _git_info(ws).get("branch"),
+                "head": _head_sha(ws),
+                "file_states": [_file_state(ws, f) for f in files],
+                "scope": ("exactly these files; unrelated staged "
+                          "changes are neither committed nor unstaged"),
             }
             approval = st.add_approval(session["id"], "commit", params)
             add_event(core, session["id"], "approval", {
@@ -1706,9 +1801,17 @@ def register_code_routes(app, *, get_actor, get_core, get_auth,
             if approval["kind"] == "commit":
                 from nova.coding.gitops import GitOps
                 git = GitOps(ws)
-                await asyncio.to_thread(git.add, params.get("files") or [])
+                files = params.get("files") or []
+                # Verify branch/HEAD/content binding first, then
+                # commit exactly the approved paths (--only), so
+                # unrelated pre-staged work stays staged, uncommitted.
+                await asyncio.to_thread(
+                    _verify_commit_binding, ws, params)
+                await asyncio.to_thread(git.add, files)
                 outcome = await asyncio.to_thread(
-                    git.commit, params.get("message") or "Code session")
+                    lambda: git.commit(
+                        params.get("message") or "Code session",
+                        only_paths=files))
             elif approval["kind"] == "push":
                 from nova.coding.gitops import GitOps
                 # Explicit approval just given + step-up; GitOps still

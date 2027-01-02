@@ -316,7 +316,12 @@ class GitOps:
         return {"added": rels, "paths": rels, "evidence_id": evidence_id}
 
     def commit(self, message: str, author_name: Optional[str] = None,
-               author_email: Optional[str] = None) -> Dict[str, Any]:
+               author_email: Optional[str] = None,
+               only_paths: Optional[Sequence[str]] = None) -> Dict[str, Any]:
+        """Commit.  With ``only_paths``, commit exactly those paths
+        (``git commit --only``): unrelated pre-staged changes are
+        neither committed nor unstaged.  Without it, commit the
+        whole index (legacy behaviour for direct callers)."""
         if not isinstance(message, str) or not message.strip():
             raise self._fail("commit", "commit message must be non-empty")
         message = message.strip()
@@ -335,22 +340,31 @@ class GitOps:
         if not isinstance(email, str) or "@" not in email \
                 or any(c in email for c in " \t\n<>"):
             raise self._fail("commit", "invalid author email: %r" % (email,))
-        staged_check = self.ws.git("diff", "--cached", "--quiet", check=False)
-        if staged_check.get("exit_code") == 0:
-            raise self._fail("commit", "nothing staged to commit")
-        if staged_check.get("exit_code") != 1:
-            raise self._fail(
-                "commit",
-                "could not inspect index: %s"
-                % (staged_check.get("stderr") or "").strip()[:1000])
+        rels: List[str] = []
+        if only_paths is not None:
+            if not only_paths:
+                raise self._fail("commit", "no paths given to commit")
+            rels = [self._jailed_rel(p, "commit") for p in only_paths]
+        else:
+            staged_check = self.ws.git("diff", "--cached", "--quiet",
+                                       check=False)
+            if staged_check.get("exit_code") == 0:
+                raise self._fail("commit", "nothing staged to commit")
+            if staged_check.get("exit_code") != 1:
+                raise self._fail(
+                    "commit",
+                    "could not inspect index: %s"
+                    % (staged_check.get("stderr") or "").strip()[:1000])
         # Identity via env, not -c: caller -c is refused by the
         # workspace so neutralisation pins cannot be overridden.
         identity = {"GIT_AUTHOR_NAME": name.strip(),
                     "GIT_AUTHOR_EMAIL": email.strip(),
                     "GIT_COMMITTER_NAME": name.strip(),
                     "GIT_COMMITTER_EMAIL": email.strip()}
-        result = self._git("commit", "commit", "-m", message,
-                           env_extra=identity)
+        argv = ["commit", "-m", message]
+        if rels:
+            argv += ["--only", "--"] + rels
+        result = self._git("commit", *argv, env_extra=identity)
         head = self._git("commit", "rev-parse", "HEAD")
         commit_hash = (head.get("stdout") or "").strip()
         branch = self._current_branch()
@@ -358,9 +372,9 @@ class GitOps:
             "git commit %s on %s: %s" % (commit_hash[:12], branch, first_line),
             result.get("stdout") or "",
             {"operation": "commit", "hash": commit_hash, "branch": branch,
-             "subject": first_line})
+             "subject": first_line, "paths": rels or None})
         return {"hash": commit_hash, "message": message, "branch": branch,
-                "evidence_id": evidence_id}
+                "paths": rels or None, "evidence_id": evidence_id}
 
     def stash_push(self, message: Optional[str] = None) -> Dict[str, Any]:
         args = ["stash", "push"]
