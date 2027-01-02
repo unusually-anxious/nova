@@ -131,8 +131,9 @@ def test_image_disguised_as_text_treated_as_image():
 
 
 def test_oversize_image_refused():
-    big = PNG + b"\x00" * (2 * 1024 * 1024)
-    with pytest.raises(ValueError, match="2 MiB"):
+    # Original photos up to 20 MiB; beyond that refused clearly.
+    big = PNG + b"\x00" * (20 * 1024 * 1024)
+    with pytest.raises(ValueError, match="20 MiB"):
         parse_attachment(att("big.png", "image/png", big))
 
 
