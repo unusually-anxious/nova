@@ -1,12 +1,12 @@
 # Phone control + MCP
 
-Status: **NOVA-side foundation.** This change adds the phone tools,
-gates, Settings switch, audit, and an MCP server. It talks to a
-companion Android Accessibility app over a localhost bridge — **the
-companion app itself is not included in this change**, so phone
-control does not work end-to-end until a companion implementing the
-bridge protocol below is installed and paired. Nothing here is
-device-verified.
+Status: **NOVA side + companion app source.** This change adds the
+phone tools, gates, Settings switch, audit, an MCP server, and the
+companion Android Accessibility app source in
+`android/accessibility-companion/` implementing the bridge protocol
+below. The companion APK was **not compiled or device-verified** in
+the build environment (no Android SDK there): build and install it
+per its README, then pair. Nothing here is device-verified yet.
 
 ## Triple toggle (all three required, default OFF)
 
@@ -47,7 +47,7 @@ returned by any API), bridge URL must be plain http on loopback
 enables the phone tools in chat; off disables them. Toggling,
 token rotation, or bridge-URL change clears any existing session.
 
-## Bridge protocol (companion must implement)
+## Bridge protocol (implemented by android/accessibility-companion)
 
 `POST {bridge_url}/action`, header `X-Nova-Token: <token>`, body:
 
