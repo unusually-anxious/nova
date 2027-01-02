@@ -14,7 +14,14 @@ SECRET_KEY = re.compile(
     r"(?i)(api[_-]?key|token|secret|password|passwd|credential|auth|cookie|"
     r"private[_-]?key|session)")
 MAX_ATTACHMENTS = 5
+# Non-image attachments keep the original 2 MiB cap. Photos are sent
+# ORIGINAL and untouched (Kai's direction, 2027-01-02: no browser
+# resize/compress), so images get a generous but bounded 20 MiB cap
+# each; the chat body cap in nova.dashboard is sized to 5 x 20 MiB
+# base64. Providers may still reject images above their own limits;
+# that rejection is surfaced honestly in chat.
 MAX_ATTACHMENT_BYTES = 2 * 1024 * 1024
+MAX_IMAGE_BYTES = 20 * 1024 * 1024
 MAX_ATTACHMENT_TEXT = 20_000
 TEXT_EXTS = {".txt", ".md", ".py", ".js", ".ts", ".tsx", ".jsx", ".json",
              ".log", ".csv", ".toml", ".yaml", ".yml", ".ini", ".cfg",
@@ -236,15 +243,26 @@ def parse_attachment(item: dict) -> dict:
         parsed, kind = text[:MAX_ATTACHMENT_TEXT], "text"
         size = len(raw)
     elif isinstance(data_b64, str) and data_b64:
-        if len(data_b64) > (MAX_ATTACHMENT_BYTES * 4 // 3 + 1024):
-            raise ValueError(f"{name}: attachment exceeds 2 MiB cap")
+        # Bounded by the larger image cap up front; the tighter
+        # non-image cap is enforced below once content is sniffed,
+        # so a big non-image cannot borrow the photo allowance.
+        if len(data_b64) > (MAX_IMAGE_BYTES * 4 // 3 + 1024):
+            raise ValueError(
+                f"{name}: photo exceeds 20 MiB cap (original photos "
+                "are sent untouched, up to 20 MiB each, max 5)")
         try:
             data = base64.b64decode(data_b64, validate=True)
         except (binascii.Error, ValueError) as exc:
             raise ValueError(f"{name}: invalid base64") from exc
-        if len(data) > MAX_ATTACHMENT_BYTES:
-            raise ValueError(f"{name}: attachment exceeds 2 MiB cap")
+        if len(data) > MAX_IMAGE_BYTES:
+            raise ValueError(
+                f"{name}: photo exceeds 20 MiB cap (original photos "
+                "are sent untouched, up to 20 MiB each, max 5)")
         size = len(data)
+        if sniff_image_mime(data) is None \
+                and len(data) > MAX_ATTACHMENT_BYTES:
+            raise ValueError(f"{name}: attachment exceeds 2 MiB cap "
+                             "(only photos may be up to 20 MiB)")
         if (ext == ".pdf" or mime == "application/pdf") \
                 and sniff_image_mime(data) is not None:
             raise ValueError(
@@ -278,9 +296,11 @@ def parse_attachment(item: dict) -> dict:
                 vision_mime = sniffed
                 # Internal only: stripped before persistence/logging;
                 # conversation decides remote-send by vision allowlist.
-                image_data_uri = (
-                    f"data:{sniffed};base64,"
-                    + base64.b64encode(data).decode("ascii"))
+                # Reuse the client's original base64 verbatim: the
+                # photo bytes are byte-identical to what was picked
+                # (no resize/re-encode anywhere) and we avoid holding
+                # a second encoded copy of a up-to-20 MiB image.
+                image_data_uri = f"data:{sniffed};base64,{data_b64}"
                 note = (f"image validated ({sniffed}); bytes are sent "
                         "to the remote model only if the configured "
                         "model is vision-capable (vision_models), "

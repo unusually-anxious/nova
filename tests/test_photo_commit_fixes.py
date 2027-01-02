@@ -184,7 +184,8 @@ class TestPhotoLimits:
         assert resp.status_code == 200, resp.text[:500]
 
     def test_five_advertised_attachments_fit(self, client):
-        """5 x 2 MiB is the advertised cap; the body limit must fit it."""
+        """5 x 2 MiB fits easily; advertised photo cap is now
+        5 x 20 MiB original (see test_original_photos.py)."""
         _login(client)
         atts = [_photo_attachment(2 * 1024 * 1024) for _ in range(5)]
         resp = client.post("/api/chat", json={
@@ -192,10 +193,11 @@ class TestPhotoLimits:
         assert resp.status_code == 200, resp.text[:500]
 
     def test_oversize_chat_body_still_refused(self, client):
+        # Beyond the advertised 5 x 20 MiB original-photo cap the
+        # chat body limit still refuses (413 before parsing).
         _login(client)
-        atts = [_photo_attachment(2_600_000) for _ in range(5)]
         resp = client.post("/api/chat", json={
-            "message": "too much", "attachments": atts})
+            "message": "x" * 150_000_000, "attachments": []})
         assert resp.status_code == 413
 
     def test_non_chat_endpoint_keeps_1mb_cap(self, client):
@@ -203,11 +205,11 @@ class TestPhotoLimits:
                            json={"token": "x" * 1_100_000})
         assert resp.status_code == 413
 
-    def test_picker_resizes_and_preserves_attachments(self):
-        # Browser-side resize/compress exists and is used by addFiles.
-        assert "resizeImageFile" in HTML
-        assert "createImageBitmap" in HTML or "new Image(" in HTML
-        assert "toBlob" in HTML
+    def test_picker_sends_original_and_preserves_attachments(self):
+        # Kai reversed resize/compress 2027-01-02: original photos,
+        # no resizing at all (caps in test_original_photos.py).
+        assert "resizeImageFile" not in HTML
+        assert "PHOTO_MAX_BYTES = 20 * 1024 * 1024" in HTML
         # HEIC refused honestly in the picker.
         assert "heic" in HTML.lower()
         # Send failure restores attachments for retry, not just text.

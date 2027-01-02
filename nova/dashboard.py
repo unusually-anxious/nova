@@ -137,13 +137,15 @@ LOGIN_MAX_FAILS = 5
 SSE_QUEUE_MAX = 100
 SSE_RECHECK_S = 5.0
 MAX_BODY_BYTES = 1_000_000
-# Chat endpoints carry base64 attachments: the picker advertises up to
-# 5 files x 2 MiB (nova.core.chat_extras MAX_ATTACHMENTS /
-# MAX_ATTACHMENT_BYTES), which base64-inflates to ~14 MB on the wire.
-# The generic 1 MB cap rejected even an ~800 KB photo, so chat gets a
-# limit sized to the advertised attachments (+ JSON overhead); every
-# other endpoint keeps MAX_BODY_BYTES.
-MAX_CHAT_BODY_BYTES = 16 * 1024 * 1024
+# Chat endpoints carry base64 attachments: photos are sent ORIGINAL
+# and untouched (no browser resize), up to 5 x 20 MiB (nova.core.
+# chat_extras MAX_ATTACHMENTS / MAX_IMAGE_BYTES; non-images stay
+# 2 MiB), which base64-inflates to ~134 MiB on the wire. Chat gets a
+# limit sized to exactly that advertised maximum (+ JSON overhead);
+# every other endpoint keeps MAX_BODY_BYTES. This is a large but
+# bounded buffer: the declared Content-Length is checked before
+# reading, and chunks are joined once (no quadratic copying).
+MAX_CHAT_BODY_BYTES = 140 * 1024 * 1024
 
 
 def _env_flag(name: str) -> bool:
@@ -851,7 +853,7 @@ class OriginCheckMiddleware:
 
 
 class BodySizeLimitMiddleware:
-    """Cap request bodies (M12); buffers at most MAX_BODY_BYTES+1."""
+    """Cap request bodies (M12); buffers at most the endpoint limit+1."""
 
     def __init__(self, app, max_bytes: int = MAX_BODY_BYTES) -> None:
         self.app = app
@@ -886,21 +888,26 @@ class BodySizeLimitMiddleware:
                     return
             except ValueError:
                 pass
-        body = b""
+        chunks: list[bytes] = []
+        total = 0
         while True:
             message = await receive()
             if message["type"] == "http.disconnect":
                 return
             if message["type"] != "http.request":
                 continue
-            body += message.get("body", b"")
-            if len(body) > self._limit_for(scope):
+            chunk = message.get("body", b"")
+            chunks.append(chunk)
+            total += len(chunk)
+            if total > self._limit_for(scope):
                 await JSONResponse(
                     {"detail": "request body too large"}, status_code=413
                 )(scope, receive, send)
                 return
             if not message.get("more_body"):
                 break
+        body = b"".join(chunks)
+        chunks.clear()
         sent = False
 
         async def replay():
