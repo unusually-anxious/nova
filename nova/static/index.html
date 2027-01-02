@@ -881,8 +881,8 @@
               <div class="composer-menu-wrap">
                 <button type="button" class="icon-btn ghost" id="plus-btn" title="Add to chat" aria-label="Add to chat" aria-haspopup="menu" aria-controls="plus-menu" aria-expanded="false"><svg class="icon" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M12 5v14M5 12h14"/></svg></button>
                 <div class="composer-menu" id="plus-menu" hidden role="menu" aria-label="Add to chat">
-                  <button type="button" class="ghost" id="upload-file-btn" role="menuitem">Upload a file</button>
-                  <button type="button" class="ghost" id="upload-image-btn" role="menuitem">Upload an image</button>
+                  <button type="button" class="ghost" id="upload-file-btn" role="menuitem">Upload a file (max 5, 2 MiB each)</button>
+                  <button type="button" class="ghost" id="upload-image-btn" role="menuitem">Upload an image (original, max 5, 20 MiB each)</button>
                   <button type="button" class="ghost" id="take-picture-btn" role="menuitem">Take a picture</button>
                 </div>
               </div>
@@ -2080,6 +2080,15 @@ async function sendChat() {
     if (incognito) {
       incognitoHistory.push({ role: "user", content: text },
                             { role: "assistant", content: out.reply || acc });
+    }
+    if (out.degraded && sentAttachments.length) {
+      /* Provider/model failure (e.g. provider rejected an original
+         photo as too large for ITS limit): keep the attachments in
+         the composer so a retry does not need re-picking files. */
+      pendingAttachments = sentAttachments.concat(pendingAttachments)
+        .slice(0, 5);
+      renderAttachRow();
+      toast("Attachments kept for retry", true);
     }
     if (out.attachments) out.attachments.forEach((a) => {
       if (a.warning) toast(a.name + ": " + a.warning);
@@ -4328,69 +4337,16 @@ function renderAttachRow() {
     row.appendChild(chip);
   });
 }
-/* Photos are resized/compressed in the browser before sending:
-   phone photos routinely exceed the 2 MiB attachment cap, and
-   base64 inflates whatever we send by ~4/3.  Max dimension 2048,
-   JPEG/WebP quality stepped down until the result fits the cap.
-   PNG keeps PNG (transparency) unless it still does not fit, then
-   it is flattened onto white as JPEG and renamed honestly.  GIF is
-   sent as-is (canvas would kill animation) within the cap.  HEIC/
-   HEIF is refused honestly: browsers generally cannot decode it
-   and the server does not accept it. */
+/* Photos are sent ORIGINAL and untouched: no resize, no recompress,
+   byte-identical to the file picked (Kai's direction). Bounded caps
+   still apply: up to 5 attachments, photos 20 MiB each, other files
+   2 MiB each; the server enforces the same caps and magic-byte
+   checks images. HEIC/HEIF is refused honestly: browsers generally
+   cannot decode it and the server does not accept it. Original
+   bytes include any embedded EXIF metadata, which goes to the
+   remote provider when the model is vision-capable. */
 const ATTACH_MAX_BYTES = 2 * 1024 * 1024;
-const PHOTO_SOURCE_MAX_BYTES = 32 * 1024 * 1024;
-async function resizeImageFile(f) {
-  const isPng = f.type === "image/png" || /\.png$/i.test(f.name);
-  let bitmap = null;
-  if ("createImageBitmap" in window) {
-    try { bitmap = await createImageBitmap(f); } catch (e) { bitmap = null; }
-  }
-  if (!bitmap) {
-    bitmap = await new Promise((resolve, reject) => {
-      const url = URL.createObjectURL(f);
-      const img = new Image();
-      img.onload = () => { URL.revokeObjectURL(url); resolve(img); };
-      img.onerror = () => { URL.revokeObjectURL(url);
-        reject(new Error("could not decode image")); };
-      img.src = url;
-    });
-  }
-  const srcW = bitmap.width, srcH = bitmap.height;
-  const attempts = [
-    { dim: 2048, quality: 0.85 }, { dim: 2048, quality: 0.7 },
-    { dim: 1600, quality: 0.7 }, { dim: 1280, quality: 0.6 },
-    { dim: 1024, quality: 0.5 }];
-  let best = null;
-  for (const a of attempts) {
-    const scale = Math.min(1, a.dim / Math.max(srcW, srcH));
-    if (scale === 1 && f.size <= ATTACH_MAX_BYTES &&
-        f.type !== "image/bmp") {
-      return { file: f, resized: false };
-    }
-    const canvas = document.createElement("canvas");
-    canvas.width = Math.max(1, Math.round(srcW * scale));
-    canvas.height = Math.max(1, Math.round(srcH * scale));
-    const ctx = canvas.getContext("2d");
-    const wantPng = isPng && a.quality >= 0.7;
-    if (!wantPng) { ctx.fillStyle = "#ffffff";
-      ctx.fillRect(0, 0, canvas.width, canvas.height); }
-    ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
-    const type = wantPng ? "image/png"
-      : (f.type === "image/webp" ? "image/webp" : "image/jpeg");
-    const blob = await new Promise((resolve) =>
-      canvas.toBlob(resolve, type, a.quality));
-    if (!blob) continue;
-    if (!best || blob.size < best.blob.size) best = { blob: blob, type: type };
-    if (blob.size <= ATTACH_MAX_BYTES) break;
-  }
-  if (bitmap.close) bitmap.close();
-  if (!best) throw new Error("could not resize image");
-  const ext = best.type === "image/png" ? ".png"
-    : best.type === "image/webp" ? ".webp" : ".jpg";
-  const name = f.name.replace(/\.[^.]*$/, "") + ext;
-  return { file: new File([best.blob], name, { type: best.type }),
-           resized: true };
-}
+const PHOTO_MAX_BYTES = 20 * 1024 * 1024;
 async function addFiles(fileList) {
   const files = Array.from(fileList || []).slice(0, 5);
   for (const f of files) {
@@ -4402,44 +4358,36 @@ async function addFiles(fileList) {
     }
     const isImage = f.type.startsWith("image/") ||
       /\.(png|jpe?g|gif|webp|bmp)$/i.test(f.name);
-    let file = f;
-    if (isImage && !/\.gif$/i.test(f.name) && f.type !== "image/gif") {
-      if (f.size > PHOTO_SOURCE_MAX_BYTES) {
-        toast(f.name + " exceeds 32 MiB source cap", true); continue;
-      }
-      try {
-        const out = await resizeImageFile(f);
-        file = out.file;
-        if (out.resized) {
-          toast(f.name + " resized to " +
-                Math.round(file.size / 1024) + " KiB for sending");
-        }
-      } catch (e) {
-        toast(f.name + ": " + e.message, true); continue;
-      }
+    const cap = isImage ? PHOTO_MAX_BYTES : ATTACH_MAX_BYTES;
+    if (f.size > cap) {
+      toast(f.name + (isImage
+        ? " exceeds 20 MiB photo cap (original photos, max 5)"
+        : " exceeds 2 MiB cap"), true); continue;
     }
-    if (file.size > ATTACH_MAX_BYTES) {
-      toast(file.name + " exceeds 2 MiB cap", true); continue;
-    }
-    const isText = file.type.startsWith("text/") ||
-      /\.(txt|md|py|js|ts|json|log|csv)$/i.test(file.name);
+    const isText = !isImage && (f.type.startsWith("text/") ||
+      /\.(txt|md|py|js|ts|json|log|csv)$/i.test(f.name));
     if (isText) {
-      pendingAttachments.push({ name: file.name, mime: file.type,
-        size: file.size, text: await file.text(), remote_send: true });
+      pendingAttachments.push({ name: f.name, mime: f.type,
+        size: f.size, text: await f.text(), remote_send: true });
     } else {
-      const buf = new Uint8Array(await file.arrayBuffer());
+      /* Original bytes, base64-encoded in chunks so a 20 MiB photo
+         does not build one giant intermediate string per byte. */
+      const buf = new Uint8Array(await f.arrayBuffer());
       let bin = "";
-      buf.forEach((b) => { bin += String.fromCharCode(b); });
-      pendingAttachments.push({ name: file.name, mime: file.type,
-        size: file.size, data_base64: btoa(bin),
-        remote_send: /\.pdf$/i.test(file.name) });
+      for (let i = 0; i < buf.length; i += 32768) {
+        bin += String.fromCharCode.apply(
+          null, buf.subarray(i, i + 32768));
+      }
+      pendingAttachments.push({ name: f.name, mime: f.type,
+        size: f.size, data_base64: btoa(bin),
+        remote_send: /\.pdf$/i.test(f.name) });
     }
   }
   pendingAttachments = pendingAttachments.slice(0, 5);
   renderAttachRow();
   if (pendingAttachments.length) {
-    toast("Attachment parsed locally; text will be sent to the " +
-          "remote model with your message");
+    toast("Attachment ready; photos are sent original and untouched " +
+          "to the remote model only if it is vision-capable");
   }
 }
 

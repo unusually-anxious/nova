@@ -821,6 +821,22 @@ class ConversationEngine:
                     "configured. Add one in config/secrets.json (or the "
                     "NOVA_API_KEY environment variable) and try again."
                 )
+            elif image_uris and any(
+                    marker in str(exc).lower() for marker in
+                    ("413", "too large", "image", "payload")):
+                # Original photos are sent untouched, so a provider
+                # with a smaller image limit than NOVA's 20 MiB cap
+                # rejects here. Say so plainly; the attachment is
+                # kept in the composer for a retry with a smaller
+                # photo (frontend restores it on degraded replies).
+                reply = (
+                    "The model provider rejected the photo "
+                    f"({exc}). Photos are sent original and untouched, "
+                    "and this provider appears to accept smaller "
+                    "images than NOVA's 20 MiB cap. Your message is "
+                    "saved and the attachment is kept — try a smaller "
+                    "photo, or remove it and resend."
+                )
             else:
                 reply = (
                     "I couldn't reach my language model just now "
