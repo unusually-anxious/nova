@@ -137,6 +137,13 @@ LOGIN_MAX_FAILS = 5
 SSE_QUEUE_MAX = 100
 SSE_RECHECK_S = 5.0
 MAX_BODY_BYTES = 1_000_000
+# Chat endpoints carry base64 attachments: the picker advertises up to
+# 5 files x 2 MiB (nova.core.chat_extras MAX_ATTACHMENTS /
+# MAX_ATTACHMENT_BYTES), which base64-inflates to ~14 MB on the wire.
+# The generic 1 MB cap rejected even an ~800 KB photo, so chat gets a
+# limit sized to the advertised attachments (+ JSON overhead); every
+# other endpoint keeps MAX_BODY_BYTES.
+MAX_CHAT_BODY_BYTES = 16 * 1024 * 1024
 
 
 def _env_flag(name: str) -> bool:
@@ -857,6 +864,8 @@ class BodySizeLimitMiddleware:
                 path.endswith("/upload") or path.endswith("/import-zip")):
             from nova.files import MAX_UPLOAD_BYTES
             return MAX_UPLOAD_BYTES
+        if path in ("/api/chat", "/api/chat/stream"):
+            return MAX_CHAT_BODY_BYTES
         return self.max_bytes
 
     async def __call__(self, scope, receive, send) -> None:
